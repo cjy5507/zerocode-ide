@@ -639,6 +639,34 @@ fn an_agent_call_returns_before_a_slow_worker_start_answers() {
     assert_eq!(receipt["ledgerStart"], json!({"run":"run-1","task":"t-4","retryRequest":start.retry_request}), "{receipt}");
 }
 
+/// A person's `SubagentStart` and `SubagentStop` hooks run for a ledger worker
+/// as for any helper, once each, and its result says how long it worked.
+#[cfg(unix)]
+#[test]
+fn a_ledger_helper_runs_the_persons_hooks_and_says_its_time() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "worker_done", true);
+    let seen = root.path().join("hooks.txt");
+    let hook = |word: &str| vec![format!("echo {word} >> '{}'", seen.display())];
+    let handed_on = crate::HandedOn {
+        hooks: runtime::RuntimeHookConfig::default().with_subagent_lifecycle(hook("start"), hook("stop")),
+        ..Default::default()
+    };
+    let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","agent":"codex","model":"exact-model","effort":"low","worktree":true})).unwrap();
+    input.launch.selected = true;
+    input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-hooks", &root.path().join("store")));
+    let launch = input.launch.clone();
+    let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input,
+        move |job| spawn(&client, &launch, Some("exact-model".into()), job), None, Some(&handed_on))
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(20));
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].status, "completed", "{results:?}");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap_or_default(), "start\nstop\n");
+    assert!(results[0].run.elapsed.is_some(), "{results:?}");
+}
+
 /// A worker-start the window refuses reaches the parent through the
 /// completion channel every agent settles through: the `Agent` call has
 /// already returned its receipt by then.
@@ -1163,12 +1191,35 @@ fn a_launch_runs_the_model_the_person_named_over_the_calls() {
     assert_eq!(codex.model(&input).as_deref(), Some("asked-model"));
 }
 
+/// The model a person's own agent file names is the model its ledger worker is
+/// started on. A worker of another CLI does not take it: the file names it for zo.
+#[test]
+fn a_ledger_launch_takes_the_model_of_the_persons_agent_file() {
+    let definitions = tempfile::tempdir().unwrap();
+    std::fs::write(
+        definitions.path().join("triage.md"),
+        "---\nname: triage\ndescription: Sorts tickets\nmodel: claude-sonnet-4-6\n---\nSort them.",
+    )
+    .unwrap();
+    let _defs = crate::tests::EnvGuard::set("ZO_AGENT_DEFS_DIR", definitions.path().to_string_lossy().as_ref());
+    let mut input: AgentInput = serde_json::from_value(json!({
+        "description": "sort", "prompt": "sort the tickets", "subagent_type": "triage"
+    }))
+    .expect("agent input");
+    assert_eq!(Launch::default().model(&input).as_deref(), Some("claude-sonnet-4-6"));
+    let codex = Launch { agent: Some("codex".to_string()), ..Launch::default() };
+    assert_eq!(codex.model(&input), None);
+    input.model = Some("asked-model".to_string());
+    assert_eq!(Launch::default().model(&input).as_deref(), Some("asked-model"));
+}
+
 #[test]
 fn read_only_roles_and_non_git_dirs_default_to_shared_worktree() {
-    for role in ["code-reviewer", "Explore", "Plan", "deep-research", "research", "verifier"] {
+    for role in ["code-reviewer", "Explore", "Plan", "deep-research", "research"] {
         assert!(is_read_only_ledger_role(Some(role)), "{role} should be read-only");
     }
-    for role in ["general-purpose", "worker", ""] {
+    // A verifier builds, and the status line's helper edits a file.
+    for role in ["general-purpose", "worker", "Verification", "statusline-setup", ""] {
         assert!(!is_read_only_ledger_role(Some(role)), "{role} should not be read-only");
     }
     assert!(!is_read_only_ledger_role(None));

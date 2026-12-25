@@ -358,7 +358,7 @@ pub fn refused_where_nobody_can_ask(shell: Shell, command: &str) -> Option<Strin
     }
 }
 
-mod powershell;
+pub(crate) mod powershell;
 
 #[cfg(test)]
 mod tests;

@@ -348,12 +348,6 @@ pub fn without_headings(text: &str) -> Option<String> {
     (!body.is_empty()).then(|| body.join("\n"))
 }
 
-/// Like [`live_line`], but [`without_headings`].
-#[must_use]
-pub fn live_line_without_headings(text: &str, max_columns: usize) -> Option<String> {
-    without_headings(text).and_then(|body| live_line(&body, max_columns))
-}
-
 fn is_heading_line(line: &str) -> bool {
     let trimmed = line.trim();
     trimmed
@@ -464,7 +458,7 @@ mod tests {
 
     use super::{
         bound_scan, cell, first_bold_heading, leading_bold_heading, live_heading, live_line,
-        live_line_without_headings, same_sentence, HeldRow, LIVE_HEADING_MAX_COLUMNS, ROW_DWELL,
+        same_sentence, without_headings, HeldRow, LIVE_HEADING_MAX_COLUMNS, ROW_DWELL,
     };
     use crate::tui::ansi::Line;
 
@@ -849,35 +843,29 @@ mod tests {
     }
 
     #[test]
-    fn live_line_without_headings_drops_heading_lines_and_keeps_inline_bold() {
+    fn a_line_without_headings_drops_heading_lines_and_keeps_inline_bold() {
+        let line = |text: &str| without_headings(text).and_then(|body| live_line(&body, 80));
         assert_eq!(
-            live_line_without_headings(
-                "**Reading the parser**\n\nThe person says settings are not read.",
-                80,
-            )
-            .as_deref(),
+            line("**Reading the parser**\n\nThe person says settings are not read.").as_deref(),
             Some("The person says settings are not read")
         );
-        assert_eq!(live_line_without_headings("**Reading the parser**", 80), None);
+        assert_eq!(line("**Reading the parser**"), None);
         assert_eq!(
-            live_line_without_headings(
-                "**Reading the parser**\n\nFirst part.\n\n**Checking the lexer**\n\nSecond part",
-                80,
-            )
-            .as_deref(),
+            line("**Reading the parser**\n\nFirst part.\n\n**Checking the lexer**\n\nSecond part")
+                .as_deref(),
             Some("Second part")
         );
         assert_eq!(
-            live_line_without_headings("문장 안의 **강조**는 남는다", 80).as_deref(),
+            line("문장 안의 **강조**는 남는다").as_deref(),
             Some("문장 안의 강조는 남는다")
         );
-        assert_eq!(live_line_without_headings("**Reading the par", 80), None);
+        assert_eq!(line("**Reading the par"), None);
         assert_eq!(
-            live_line_without_headings("앞 문장.\n\n**Checking the le", 80).as_deref(),
+            line("앞 문장.\n\n**Checking the le").as_deref(),
             Some("앞 문장")
         );
         assert_eq!(
-            live_line_without_headings("**Note** 이어지는 글", 80).as_deref(),
+            line("**Note** 이어지는 글").as_deref(),
             Some("Note 이어지는 글")
         );
     }

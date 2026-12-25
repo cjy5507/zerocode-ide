@@ -4561,7 +4561,7 @@ fn a_turn_is_numbered_one_past_the_turns_before_it() {
     let mut session = Session::new();
     for expected in 1..=3 {
         assert_eq!(
-            session.next_turn_ordinal(),
+            session.clone().claim_turn_ordinal(),
             expected,
             "a host prices a turn under the number it will be given"
         );
@@ -4569,10 +4569,10 @@ fn a_turn_is_numbered_one_past_the_turns_before_it() {
     }
     // A transcript nothing was taken from: the number is its user messages
     // plus one, which is what it was read off through v1.1.160.
-    assert_eq!(session.next_turn_ordinal(), user_messages_in(&session) + 1);
+    assert_eq!(session.clone().claim_turn_ordinal(), user_messages_in(&session) + 1);
     assert_eq!(
-        session.fork(None).next_turn_ordinal(),
-        session.next_turn_ordinal(),
+        session.fork(None).claim_turn_ordinal(),
+        session.clone().claim_turn_ordinal(),
         "a fork carries the count on under its own session id"
     );
 }
@@ -4597,7 +4597,7 @@ fn a_compaction_does_not_hand_a_later_turn_a_number_already_given() {
     fold_all_but(&mut session, 0);
     assert_eq!(user_messages_in(&session), 0);
     assert_eq!(
-        session.fork(None).next_turn_ordinal(),
+        session.fork(None).claim_turn_ordinal(),
         8,
         "a fork carries the count on, though its transcript shows no turn"
     );
@@ -4645,16 +4645,16 @@ fn the_numbering_survives_the_file() {
         ("compacted", &compacted, 7),
         ("rolled back", &rolled_back, 3),
     ] {
-        assert_eq!(session.next_turn_ordinal(), next, "{name}");
+        assert_eq!(session.clone().claim_turn_ordinal(), next, "{name}");
         let path = temp_session_path("turn-numbering");
         session.save_to_path(&path).expect("session should save");
         let from_lines = Session::load_from_path(&path).expect("session should load");
         cleanup_session_file(&path);
-        assert_eq!(from_lines.next_turn_ordinal(), next, "{name}: the file of one record a line");
+        assert_eq!(from_lines.clone().claim_turn_ordinal(), next, "{name}: the file of one record a line");
         assert_eq!(&from_lines, session, "{name}: the file gives the session back whole");
         let from_whole = Session::from_json(&session.to_json().expect("the session renders"))
             .expect("the session reads back");
-        assert_eq!(from_whole.next_turn_ordinal(), next, "{name}: the whole-file JSON");
+        assert_eq!(from_whole.clone().claim_turn_ordinal(), next, "{name}: the whole-file JSON");
     }
 }
 
@@ -4671,11 +4671,11 @@ fn turns_appended_after_a_full_write_are_counted_when_the_file_is_read_again() {
     for _ in 0..2 {
         take_numbered_turn(&mut session, "words");
     }
-    assert_eq!(session.next_turn_ordinal(), 6);
+    assert_eq!(session.clone().claim_turn_ordinal(), 6);
     let reread = Session::load_from_path(&path).expect("session should load");
     cleanup_session_file(&path);
     assert_eq!(
-        reread.next_turn_ordinal(),
+        reread.clone().claim_turn_ordinal(),
         6,
         "the header's base and the user messages the file holds"
     );
@@ -4743,7 +4743,7 @@ fn a_file_from_before_the_header_carried_the_count_starts_past_every_number_it_g
     let read = read_as_an_older_file(&plain);
     assert_eq!(read.messages.len(), plain.messages.len());
     assert_eq!(
-        read.next_turn_ordinal(),
+        read.clone().claim_turn_ordinal(),
         5,
         "three it shows, one it may have taken back, and the next"
     );
@@ -4758,9 +4758,9 @@ fn a_file_from_before_the_header_carried_the_count_starts_past_every_number_it_g
     assert_eq!(compacted.first_message_index(), 40);
     assert_eq!(user_messages_in(&compacted), 2);
     let read = read_as_an_older_file(&compacted);
-    assert_eq!(read.next_turn_ordinal(), 40 + 1 + 2 + 1);
+    assert_eq!(read.clone().claim_turn_ordinal(), 40 + 1 + 2 + 1);
     assert!(
-        read.next_turn_ordinal() > 23,
+        read.clone().claim_turn_ordinal() > 23,
         "past the twenty-two it gave and one it may have taken back"
     );
 }
@@ -4779,7 +4779,7 @@ fn a_turn_base_no_count_can_be_read_off_is_read_as_an_older_file() {
         fs::write(&path, text.replacen("\"turn_base\":0,", unreadable, 1)).expect("the file writes");
         let read = Session::load_from_path(&path).expect("the session still loads");
         assert_eq!(
-            read.next_turn_ordinal(),
+            read.clone().claim_turn_ordinal(),
             4,
             "{unreadable}: two it shows, one it may have taken back, and the next"
         );
@@ -4798,7 +4798,7 @@ fn a_read_from_a_later_turn_counts_the_turns_it_leaves_out() {
     let partial = Session::load_from_path_from_turn(&path, Some(2)).expect("partial load");
     cleanup_session_file(&path);
     assert_eq!(partial.messages.len(), 4, "the second and the third turn");
-    assert_eq!(partial.next_turn_ordinal(), 4);
+    assert_eq!(partial.clone().claim_turn_ordinal(), 4);
 }
 
 /// The header's count is written only when the file is written whole, and a
@@ -4821,7 +4821,7 @@ fn a_number_no_message_stands_for_reaches_the_file_with_the_next_full_write() {
     let read_back = Session::load_from_path(&path).expect("session should load");
     cleanup_session_file(&path);
     assert_eq!(
-        read_back.next_turn_ordinal(),
+        read_back.clone().claim_turn_ordinal(),
         4,
         "the third turn's number is not given again"
     );

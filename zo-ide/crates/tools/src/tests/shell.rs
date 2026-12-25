@@ -551,30 +551,38 @@ fn a_redirected_sed_read_reads_as_the_read_tool_itself() {
     use runtime::context_compression::{wire_tool_output, WireRewrite};
     use std::fmt::Write as _;
     let cwd = sandbox_disabled_cwd("bash-redirected-read");
-    let body = (1..=12).fold(String::new(), |mut body, n| {
+    let body = (1..=2_600).fold(String::new(), |mut body, n| {
         let _ = writeln!(body, "line {n} of the notes");
         body
     });
     fs::write(cwd.join("notes.txt"), body).expect("write notes");
-    let command = "sed -n 2,4p notes.txt";
-    let read = crate::bash_redirect::dedicated_read_for(command).expect("a plain sed is a read");
-    let redirected = run_tool_in_cwd_outside_windows("bash", &json!({ "command": command }), &cwd)
-        .expect("the read runs");
-    let direct = run_tool_in_cwd_outside_windows(read.tool_name(), &read.input(), &cwd)
-        .expect("the read tool reads");
+    let read_tool = crate::file_tools::READ_FILE_TOOL_NAME;
+    let wire_name = core_types::tool_names::wire_tool_name(read_tool);
+    let shown = |command: &str| {
+        let read = crate::bash_redirect::dedicated_read_for(command).expect("a plain sed is a read");
+        let redirected = run_tool_in_cwd_outside_windows("bash", &json!({ "command": command }), &cwd)
+            .expect("the read runs");
+        let direct = run_tool_in_cwd_outside_windows(read_tool, &read.input(), &cwd)
+            .expect("the read tool reads");
+        let shown = wire_tool_output(&redirected, "bash", false, WireRewrite::Lossless);
+        let as_read = wire_tool_output(&direct, read_tool, false, WireRewrite::Lossless);
+        assert!(
+            shown.contains(&format!("ran as {wire_name} ")) && !shown.contains("read_file"),
+            "the note names the tool the model is shown: {shown}"
+        );
+        assert!(
+            shown.ends_with(&as_read),
+            "the body is the read tool's own text:\n{shown}\n--- the read tool's ---\n{as_read}"
+        );
+        shown
+    };
+    let window = shown("sed -n 2,4p notes.txt");
+    assert!(window.contains("\nline 2 of the notes\nline 3 of the notes\n"), "{window}");
+    // Past the cap it is shortened as a read is: it came as the two ends of
+    // the read tool's JSON, and a copy of that JSON was kept.
+    let cut = shown("sed -n 1,2000p notes.txt");
+    assert!(cut.contains("re-read a narrower window") && !cut.contains("retrieve_tool_output"), "{cut}");
     let _ = fs::remove_dir_all(&cwd);
-    let shown = wire_tool_output(&redirected, "bash", false, WireRewrite::Lossless);
-    let as_read = wire_tool_output(&direct, read.tool_name(), false, WireRewrite::Lossless);
-    let wire_name = core_types::tool_names::wire_tool_name(read.tool_name());
-    assert!(
-        shown.contains(&format!("ran as {wire_name} ")) && !shown.contains("read_file"),
-        "the note names the tool the model is shown: {shown}"
-    );
-    assert!(
-        shown.ends_with(&as_read),
-        "the body is the read tool's own text:\n{shown}\n--- the read tool's ---\n{as_read}"
-    );
-    assert!(shown.contains("\nline 2 of the notes\nline 3 of the notes\n"), "{shown}");
 }
 
 #[test]

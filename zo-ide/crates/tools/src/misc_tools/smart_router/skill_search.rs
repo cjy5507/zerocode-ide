@@ -698,25 +698,23 @@ fn skill_used_after_load(turn: &[ConversationMessage], loaded: &str) -> Option<b
 
 /// Whether a stored call loaded the skill the catalog calls `loaded`; `None`
 /// for a call that loads no skill at all. A transcript keeps a call as the
-/// model sent it, so a `skill_load` stands there inside the wrapper that
+/// model sent it, so a `skill_search` stands there inside the wrapper that
 /// carried it.
 fn skill_call_loaded(name: &str, input: &str, loaded: &str) -> Option<bool> {
     let read = || serde_json::from_str::<serde_json::Value>(input).unwrap_or_default();
     let (name, input) = match name {
         CAPABILITY_INVOKE => carried_call(&read()).ok()?,
-        "Skill" | "skill_load" | "skill_search" => (name.to_string(), read()),
+        "Skill" | "skill_search" => (name.to_string(), read()),
         _ => return None,
     };
     match name.as_str() {
         "skill_search" => Some(true),
-        "Skill" | "skill_load" => {
+        "Skill" => {
             let wanted = normalise_skill_name(loaded);
-            let several = input.get("names").and_then(serde_json::Value::as_array).into_iter().flatten();
-            Some(input.get("skill").or_else(|| input.get("name")).into_iter().chain(several)
-                .filter_map(serde_json::Value::as_str)
+            Some(input.get("skill").or_else(|| input.get("name")).and_then(serde_json::Value::as_str)
                 // A range of a skill (`computer-use#L476-L1070`) loads it too (t-116290).
                 .map(|skill| runtime::SkillRange::split(skill).map_or(skill, |(name, _)| name))
-                .any(|asked| normalise_skill_name(asked) == wanted))
+                .is_some_and(|asked| normalise_skill_name(asked) == wanted))
         }
         _ => None,
     }

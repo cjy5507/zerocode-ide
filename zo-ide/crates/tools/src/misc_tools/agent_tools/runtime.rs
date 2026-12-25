@@ -16,6 +16,9 @@ pub(crate) struct SubagentToolExecutor {
     allowed_tools: BTreeSet<String>,
     enforcer: Option<PermissionEnforcer>,
     pub(super) context: ToolContext,
+    /// Dropped with the executor, which is where a helper ends on every road.
+    /// Nobody else owns the commands its registry moved to the background.
+    _moved_bash: runtime::task_registry::MovedBashGuard,
     /// Manifest path to stamp with the live `currentTool` on each call, so the
     /// parent sidebar shows what this agent is doing right now. `None` for
     /// non-persisted executors (tests).
@@ -28,10 +31,13 @@ pub(crate) struct SubagentToolExecutor {
 
 impl SubagentToolExecutor {
     pub(crate) fn new(allowed_tools: BTreeSet<String>) -> Self {
+        let context = ToolContext::new();
+        context.tasks.set_reach(runtime::task_registry::TaskReach::Files);
         Self {
             allowed_tools,
             enforcer: None,
-            context: ToolContext::new(),
+            _moved_bash: context.tasks.moved_bash_guard(),
+            context,
             manifest_path: None,
             mcp_passthrough: None,
         }
@@ -84,6 +90,13 @@ impl SubagentToolExecutor {
         if let Some(registry) = registry {
             self.context.install_registry(registry);
         }
+        self
+    }
+
+    /// Keep to what the parent handed this agent: a tool turned off there is off
+    /// here, and this agent's own helpers are handed the same.
+    pub(crate) fn with_handed_on(mut self, handed_on: crate::HandedOn) -> Self {
+        self.context = self.context.with_handed_on(handed_on);
         self
     }
 
@@ -298,12 +311,20 @@ fn build_subagent_tool_executor(
     allowed_tools: BTreeSet<String>,
     permission_policy: &PermissionPolicy,
 ) -> SubagentToolExecutor {
+    let mut handed_on = job.handed_on.clone();
+    if let Some(rules) = job.permission_rules.clone() {
+        // The helpers this agent starts are held to its file as well.
+        let folder = job.cwd.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        handed_on.permission_rules.push((folder, rules));
+        handed_on.agent_rules = true;
+    }
     let mut tool_executor = SubagentToolExecutor::new(allowed_tools)
         .with_enforcer(PermissionEnforcer::new(permission_policy.clone()))
         .with_mcp_passthrough(job.mcp_passthrough.clone())
         .with_manifest_path(std::path::PathBuf::from(&job.manifest.manifest_file))
         .with_parent_session_id(job.manifest.parent_session_id.as_deref())
         .with_registry(job.registry.clone())
+        .with_handed_on(handed_on)
         .with_parent_model(subagent_parent_model(job))
         .with_parent_model_pinned(subagent_model_pinned(job))
         .with_lease_owner(job.manifest.agent_id.clone())
@@ -372,6 +393,7 @@ pub(super) fn build_agent_runtime(
         // manifest the tool executor stamps `currentTool` on.
         .with_manifest_path(std::path::PathBuf::from(&job.manifest.manifest_file))
         .with_run_generation(job.manifest.run_generation)
+        .with_time_budget(job.time_budget)
         .with_structured_schema(harness.schema.clone())
         // W9-3: identity for the one-shot starvation notice on the parent
         // transcript (label wins over the raw name, mirroring the HUD).
@@ -442,7 +464,12 @@ pub(super) fn build_agent_runtime_on<C: runtime::ApiClient>(
     let mut permission_policy = agent_permission_policy(
         AgentJob::harness_permission_mode(&harness),
         permission_rules.as_ref(),
-    );
+        job.cwd.as_deref(),
+    )
+    // What the person's rules refuse is refused here as in the conversation
+    // that started this agent. They stay out of the harness and of
+    // `job.permission_rules`, which are this agent's file alone.
+    .with_rules_above(&job.handed_on.permission_rules);
     // Register each inherited MCP tool's own permission requirement so the
     // sub-agent's enforcer grades it exactly like the main session does — an
     // unregistered name falls back to the most-restrictive default and would
@@ -455,8 +482,10 @@ pub(super) fn build_agent_runtime_on<C: runtime::ApiClient>(
     let tool_executor = build_subagent_tool_executor(job, allowed_tools, &permission_policy)
         .with_plan_owner(&session.session_id);
     let feature_config = RuntimeFeatureConfig::default()
-        .with_hooks(job.hook_config.clone())
-        .with_model(model.clone());
+        .with_hooks(job.handed_on.hooks.clone())
+        // The name of the model itself, as `set_context_model` keeps it: a
+        // `latest` alias names no family, and the limits are read from it.
+        .with_model(api::resolve_model_alias(&model));
     // The receipt's other half (t-2513 contract 2): a `SendMessage` to this
     // agent answers `queued` the moment it is pushed; the manifest flips to
     // `consumed` here, when a boundary actually READS the queue.
@@ -881,7 +910,7 @@ mod tests {
             api_concurrency: None,
             route_fallback_models: Vec::new(),
             mcp_passthrough: None,
-            hook_config: runtime::RuntimeHookConfig::default(),
+            handed_on: crate::HandedOn::default(),
             cancel_signal: runtime::HookAbortSignal::new(),
             judged_agent: None,
             verify_loop: None,
@@ -910,7 +939,7 @@ mod tests {
             "echo \"$HOOK_FIXTURE\" > observed.txt"
         };
         let mut job = job_with_parent_session(None);
-        job.hook_config = runtime::RuntimeHookConfig::default()
+        job.handed_on.hooks = runtime::RuntimeHookConfig::default()
             .with_subagent_lifecycle(vec![command.into()], vec![])
             .with_env([("HOOK_FIXTURE".to_string(), "child fixture".to_string())].into());
         let mut child = build_agent_runtime_on(&job, |_, _, _| Ok(Silent)).expect("child runtime");
@@ -928,6 +957,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_helper_on_a_latest_alias_has_the_limits_of_the_model_it_names() {
+        struct Silent;
+        impl runtime::ApiClient for Silent {
+            fn stream(
+                &mut self,
+                _: runtime::ApiRequest,
+            ) -> Result<Vec<runtime::AssistantEvent>, runtime::RuntimeError> {
+                Ok(vec![runtime::AssistantEvent::MessageStop])
+            }
+        }
+        let limits = |model: &str| {
+            let mut job = job_with_parent_session(None);
+            job.manifest.model = Some(model.to_string());
+            let helper = build_agent_runtime_on(&job, |_, _, _| Ok(Silent)).expect("a helper runtime");
+            (helper.auto_compaction_input_tokens_threshold(), helper.precompaction_input_tokens_threshold())
+        };
+        let alias = api::ANTHROPIC_LATEST_MODEL_ALIAS;
+        assert_eq!(limits(alias), limits(&api::resolve_model_alias(alias)));
+    }
+
     /// The inspection roles inspect directly and refuse mutations. git reaches
     /// their shell only under full access: no git verb is on the read-only list
     /// (t-132606), so a read-only session refuses it like any command it cannot
@@ -943,7 +993,7 @@ mod tests {
             job.manifest.subagent_type = Some(role.to_string());
             job.allowed_tools = allowed_tools_for_subagent(role);
             job.cwd = Some(dir.path().to_path_buf());
-            let policy = agent_permission_policy(mode, None);
+            let policy = agent_permission_policy(mode, None, None);
             let mut executor = build_subagent_tool_executor(&job, job.allowed_tools.clone(), &policy);
             let git = executor.execute("bash", r#"{"command":"git remote -v"}"#);
             if mode == PermissionMode::ReadOnly {
@@ -959,10 +1009,157 @@ mod tests {
         }
     }
 
+    /// A tool the person turned off is off for a helper too: its list does not
+    /// hold it, its context refuses it, its tool search does not find it. Its
+    /// own helpers are handed the same, and the hooks with it.
+    #[test]
+    fn a_tool_turned_off_is_off_for_a_helper_and_for_its_helpers() {
+        let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = tempfile::tempdir().unwrap();
+        let session = ToolContext::new().with_handed_on(crate::HandedOn {
+            hooks: runtime::RuntimeHookConfig::default().with_subagent_lifecycle(vec!["echo start".into()], vec![]),
+            disabled_tools: ["web_search".to_string()].into(),
+            ..Default::default()
+        });
+        let mut input: super::super::AgentInput = serde_json::from_value(
+            json!({"description": "survey", "prompt": "look around", "subagent_type": "Explore"}),
+        )
+        .unwrap();
+        input.registry = Some(super::super::AgentRegistry::at_root_for_tests("session-off", root.path()));
+        let mut started = None;
+        super::super::execute_agent_with_spawn_and_parent_model_and_hooks(
+            input,
+            |job| {
+                started = Some(job);
+                Ok(())
+            },
+            None,
+            Some(&session.handed_on()),
+        )
+        .expect("the helper starts");
+        let job = started.expect("a job");
+        assert!(!job.allowed_tools.contains("WebSearch") && job.allowed_tools.contains("WebFetch"));
+
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
+        let mut executor = build_subagent_tool_executor(&job, job.allowed_tools.clone(), &policy);
+        assert!(executor.context.is_tool_disabled("web_search"));
+        let found = executor
+            .execute("ToolSearch", r#"{"query":"select:WebSearch,WebFetch"}"#)
+            .expect("the search answers");
+        let found: serde_json::Value = serde_json::from_str(&found).expect("json");
+        assert_eq!(found["matches"], json!(["WebFetch"]));
+
+        // A step answers its schema through a tool of its own.
+        let off = crate::HandedOn { disabled_tools: ["StructuredOutput".to_string()].into(), ..Default::default() };
+        assert!(off.for_helper(false).turns_off("StructuredOutput") && !off.for_helper(true).turns_off("StructuredOutput"));
+
+        let nested = executor.context.handed_on();
+        assert_eq!(nested.hooks, job.handed_on.hooks);
+        assert_eq!(nested.hooks.subagent_start().len(), 1);
+        assert!(nested.turns_off("WebSearch"));
+    }
+
+    /// A helper is judged by the rules of the person's session and by those of
+    /// its own file: a deny of either refuses the call. The helper it starts is
+    /// judged by both, and by its own.
+    #[test]
+    fn a_helper_is_judged_by_the_sessions_rules_and_by_its_own() {
+        struct Silent;
+        impl runtime::ApiClient for Silent {
+            fn stream(
+                &mut self,
+                _: runtime::ApiRequest,
+            ) -> Result<Vec<runtime::AssistantEvent>, runtime::RuntimeError> {
+                Ok(vec![runtime::AssistantEvent::MessageStop])
+            }
+        }
+        let deny = |rule: &str| runtime::RuntimePermissionRuleConfig::new(vec![], vec![rule.to_string()], vec![]);
+        let mut job = job_with_parent_session(None);
+        job.permission_rules = Some(deny("Bash(rm:*)"));
+        job.handed_on.permission_rules = vec![("/".into(), deny("Bash(git push:*)"))];
+        let helper = build_agent_runtime_on(&job, |_, _, _| Ok(Silent)).expect("a helper runtime");
+        let mut nested = job_with_parent_session(None);
+        nested.permission_rules = Some(deny("Bash(mv:*)"));
+        nested.handed_on = helper.tool_executor().context.handed_on();
+        assert!(nested.handed_on.agent_rules && !job.handed_on.agent_rules);
+        let nested = build_agent_runtime_on(&nested, |_, _, _| Ok(Silent)).expect("a runtime for its helper");
+        for (command, by_the_helper, by_its_helper) in [
+            ("git push origin main", false, false),
+            ("rm notes.txt", false, false),
+            ("mv a b", true, false),
+            ("ls", true, true),
+        ] {
+            let call = json!({"command": command}).to_string();
+            assert_eq!(helper.host_permission_enforcer().is_allowed("bash", &call), by_the_helper, "{command}");
+            assert_eq!(nested.host_permission_enforcer().is_allowed("bash", &call), by_its_helper, "{command}");
+        }
+    }
+
+    /// A helper gets no word when a command ends, and its role has no task
+    /// tool: it is told the files the output goes to, and it can read them.
+    #[test]
+    fn a_background_command_of_a_helper_names_files_it_can_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = job_with_parent_session(None);
+        job.cwd = Some(dir.path().to_path_buf());
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
+        let tools = allowed_tools_for_subagent("general-purpose");
+        let mut executor = build_subagent_tool_executor(&job, tools, &policy);
+        let mut told = |input: &str, stream: &str| {
+            let output = executor.execute("bash", input).expect("the command goes on");
+            let output: serde_json::Value = serde_json::from_str(&output).expect("json");
+            let text = output[stream].as_str().expect("text");
+            let line = text.lines().last().expect("the line about the task").to_string();
+            assert!(!line.contains("TaskOutput") && !line.contains("TaskStop"), "{line}");
+            let file = line.split('`').nth(1).expect("a file is named").to_string();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !std::fs::read_to_string(&file).expect("the file").contains("early") {
+                assert!(std::time::Instant::now() < until, "the output never came");
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            let read = executor.execute("read_file", &json!({ "path": file }).to_string());
+            assert!(read.expect("the helper reads the file").contains("early"));
+            line
+        };
+
+        let line = told(r#"{"command":"echo early; sleep 60","timeout":1000}"#, "stderr");
+        assert!(line.contains("ends when you do"), "{line}");
+        let line = told(r#"{"command":"echo early","run_in_background":true}"#, "stdout");
+        assert!(line.starts_with("Started background task "), "{line}");
+    }
+
+    /// A helper's registry has no other owner: a command its time limit moved
+    /// to the background ends with the helper.
+    #[test]
+    fn a_moved_command_ends_with_its_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut job = job_with_parent_session(None);
+        job.cwd = Some(dir.path().to_path_buf());
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
+        let mut executor =
+            build_subagent_tool_executor(&job, BTreeSet::from(["bash".to_string()]), &policy);
+        let output = executor
+            .execute("bash", r#"{"command":"sleep 60","timeout":1000}"#)
+            .expect("the command moves");
+        let output: serde_json::Value = serde_json::from_str(&output).expect("json");
+        let id = output["backgroundTaskId"].as_str().expect("a task id").to_string();
+        let tasks = executor.context.tasks.clone();
+        let status = || tasks.get(&id).expect("the task").status;
+        assert_eq!(status(), runtime::task_registry::TaskStatus::Running);
+
+        drop(executor);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while status() == runtime::task_registry::TaskStatus::Running {
+            assert!(std::time::Instant::now() < until, "the command outlived its helper");
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(status(), runtime::task_registry::TaskStatus::Failed);
+    }
+
     #[test]
     fn subagent_tool_executor_inherits_parent_session_id_for_nested_delegation() {
         let job = job_with_parent_session(Some("session-visible-in-tui"));
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &permission_policy);
 
@@ -976,7 +1173,7 @@ mod tests {
     #[test]
     fn subagent_tool_executor_keeps_unstamped_context_when_parent_session_is_absent() {
         let job = job_with_parent_session(None);
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &permission_policy);
 
@@ -986,7 +1183,7 @@ mod tests {
     #[test]
     fn subagent_tool_executor_inherits_parent_model_for_nested_delegation() {
         let job = job_with_parent_session(Some("session-visible-in-tui"));
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &permission_policy);
 
@@ -999,7 +1196,7 @@ mod tests {
 
     #[test]
     fn subagent_pin_cascades_to_nested_delegation_only_for_unrouted_models() {
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         // Un-routed model (pinned-session inherit or an explicit member-level
         // `model`): nested spawns must see the pin and inherit it verbatim.
@@ -1025,7 +1222,7 @@ mod tests {
         let mut job = job_with_parent_session(Some("session-visible-in-tui"));
         job.manifest.model = Some("   ".to_string());
         job.manifest.resolved_model = Some("claude-opus-4-8".to_string());
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &permission_policy);
 
@@ -1040,7 +1237,7 @@ mod tests {
         let mut job = job_with_parent_session(Some("session-visible-in-tui"));
         job.manifest.model = None;
         job.manifest.resolved_model = None;
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
 
         let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &permission_policy);
 
@@ -1129,7 +1326,7 @@ mod tests {
     fn subagent_boundary_rejects_legacy_aliases_and_preserves_saved_allowlist() {
         use runtime::ToolExecutor as _;
 
-        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+        let permission_policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
         let job = job_with_parent_session(Some("session"));
         // No built-in role holds the tool; a person's own definition may name it.
         let own_list: BTreeSet<String> = ["send_to_user".to_string()].into_iter().collect();

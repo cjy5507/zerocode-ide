@@ -14,8 +14,8 @@
   거기 없는 모델과 그 뒤에 바뀐 가격만 이 파일이 채운다. `ZO_DISABLE_MODEL_DISCOVERY`는 둘 다 끈다.
 - **TUI**: codex 식 접기·리사이즈 재접기·인라인 팝업, Working 줄이 현재 도구·대상·경과와 헬퍼 파도, 15 s 뒤 모델 대기, 60 s 뒤 정적을 말한다.
 - **서브에이전트**: `Agent`·`SpawnMultiAgent`·`Workflow`·`Task`. 인라인 헬퍼 또는 팀메이트 판(`--teammate <dir>`, 창이 판을 연다). 나눌지는 모델이 정한다.
-- **걸음 effort 조절기**: 한 턴 안의 요청마다 추론 노력을 표 하나가 정한다 — 직전 도구 배치가 읽기뿐이면 한 단 아래, 같은 호출 반복·도구 오류 연속·검사 빨강이면 한두 단 위,
-  사람의 `--effort` 상한 안에서. 낱말이 없으면 표만 돌고 `smart-router/step-effort-zo.jsonl`에 적으며 아무것도 적용하지 않는다; `smart.stepEffort: "on"`이 적용, `"shadow"`/`"auto"`는
+- **걸음 effort 조절기**: 한 턴 안의 요청마다 추론 노력을 표 하나가 정한다 — 직전 도구 배치가 읽기뿐이면 한 단 아래, 같은 호출 반복·도구 오류 연속·검사 빨강이면
+  사람의 `--effort`로 돌아오고 그 위로는 가지 않는다. 낱말이 없으면 표만 돌고 `smart-router/step-effort-zo.jsonl`에 적으며 아무것도 적용하지 않는다; `smart.stepEffort: "on"`이 적용, `"shadow"`/`"auto"`는
   엇갈린 걸음과 다섯 걸음마다 Jev에 한 번 묻는다(자리 `step_effort`) — `../docs/design/zo-step-effort-governor-20260921.md`.
 - **자율 실행**: `/goal`, `/loop`, 헤드리스 `--loop-every/--loop-until/--loop-max`. 한도는 `autonomy/limits.rs` 표 하나, 429는 자동 재개.
 - **고정 하네스**: 시스템 핵심·도구 스키마·스킬 색인·리마인더를 계열별 예산 게이트로 관리(`--prompt-input`). 드리머 리마인더는 wire 채널.
@@ -36,10 +36,12 @@ zo models --refresh
 ```
 `zo commands --json`은 현재 폴더에서 호출할 수 있는 내장·사용자·활성 플러그인 명령과 출처를 보여 준다. 발견 중에는 명령이나 훅을 실행하지 않는다. 내장 명령이 같은 이름의 사용자·플러그인 명령보다 우선한다.
 
-기본 TUI에서 `/model`을 열고 모델명·별칭·공급자를 입력하면 연결된 후보만 좁혀진다. ↑↓로 모델, ←→로 추론 강도를 고르고 Enter로 적용한다. Ctrl+S는 이번 대화와 새 대화 기본값 사이의 저장 범위를 바꾼다. Tab으로 보조 모델을 지정하면 실제 위임 때만 사용한다. 자동 위임을 고르면 기존 라우터가 선택한다. Esc는 적용 전 변경을 취소한다. `/harness`는 주·보조 모델, 권한, 실제 도구 수, 고정 입력의 로컬 추정치와 모델 프로파일의 출처를 보여준다. `/result`는 최근 도구 실행의 원문을 열고, 같은 턴에 실패가 있으면 그 근거를 먼저 보여준다.
+기본 TUI에서 `/model`을 열고 모델명·별칭·공급자를 입력하면 연결된 후보만 좁혀진다. ↑↓로 모델, ←→로 추론 강도를 고르고 Enter로 적용한다. Ctrl+S는 이번 대화와 새 대화 기본값 사이의 저장 범위를 바꾼다. Tab으로 보조 모델을 지정하면 실제 위임 때만 사용한다. 자동 위임을 고르면 기존 라우터가 선택한다. Esc는 적용 전 변경을 취소한다. `/harness`는 주·보조 모델, 권한, 실제 도구 수, 고정 입력의 로컬 추정치와 모델 프로파일의 출처를 보여준다. `/result`는 최근 도구 실행의 원문을 열고, 같은 턴에 실패가 있으면 그 근거를 먼저 보여준다. `/btw <질문>`은 도는 턴을 멈추지 않고 지금까지의 대화를 두고 묻는다. 답은 따로 열린 칸에만 뜨고 질문도 답도 대화에 남지 않는다.
 
-내장 슬래시: `/model /fast /thinking /theme /permissions /plan /new /resume /find /diff /fork /rename /export /copy /compact /rewind /goal /loop /status /context /harness /result /warnings /help /exit /clear`.
+내장 슬래시: `/model /fast /thinking /theme /permissions /plan /new /resume /find /diff /fork /rename /export /copy /compact /rewind /goal /loop /btw /status /context /harness /result /warnings /help /exit /clear`.
 Enter는 보내고 Ctrl+J는 새 줄을 연다. macOS·Linux의 ZeroCode 창에서는 Shift+Enter도 된다.
+모델의 셸 명령이 도는 동안 Ctrl+B를 누르면 그 명령은 뒤에서 계속 돌고, 모델은 그때까지의 출력을 받아 바로 이어 간다. Windows·Linux의 ZeroCode 창에서는 창이 이 키를 쓴다.
+Ctrl+R은 앞서 보낸 프롬프트(다른 세션의 것도)를 찾는다. 친 말이 든 가장 새 프롬프트가 입력칸에 서고, Ctrl+R을 다시 누르면 더 오래된 것으로 간다. Enter는 그 글을 보내지 않고 초안으로 두고, Esc는 쓰던 초안을 되돌린다.
 추론 강도는 `/model`에서 고른다.
 설정 `helperModel`(`{"model": "<모델 id>", "effort": "low"}`)을 두면 위임한 일(`Agent` · `SpawnMultiAgent` · `Workflow`)이 그 모델로 돈다. 호출이 직접 정한 모델 · `agent`, `fork`, `model:`을 적은 사용자 에이전트, 이번 턴에 사람이 이름 부른 모델은 그대로 둔다. 비워 두면 지금처럼 라우터가 고른다.
 설정 `advisorModel`(`{"model": "auto", "effort": "high"}`)을 두면 모델이 어려운 결정 앞에서 `Advisor`를 부르고, 조언하는 모델이 대화 전체를 읽고 답한다. `auto`는 세션과 같은 공급자의 가장 높은 모델이다. 세션의 모델보다 낮은 모델을 정하면 조언을 받을 수 없으므로 모델에게 권하지 않는다. 한 번 부를 때마다 대화 전체를 읽는 값이 든다. 한 턴에 부르는 횟수는 `advisorMaxCallsPerTurn`(예: `3`)으로 묶고, 비우면 한도가 없다. `/model`의 Advisor 칸에서도 고르거나 끈다.
@@ -73,7 +75,7 @@ zo mcp diagnose --json                         # 설정 진단, 연결 시험은
 
 `--settings <파일>`은 사람의 설정 문서 하나를 더 읽는다(Claude Code의 같은 플래그). 다른 모든 설정 뒤에 합쳐지므로 같은 키에서는 이 파일이 이기고, 사람의 문서로 읽힌다 — `enableAllProject…` 허락을 여기서 줄 수 있고, 저장소의 설정은 이 파일보다 넓히지 못한다. 새 대화의 모델과 effort도 저장된 기본값 대신 이 파일의 값을 쓴다(`--model`·`--effort`가 있으면 그것이 먼저다). 이 실행의 `/new`도 그렇다 — 그 사이 `/model`로 새 대화의 기본값을 저장했어도 이 파일의 값으로 열리고, 저장한 값은 이 파일 없이 여는 다음 실행부터 쓰인다. 화면 설정, `toolDigest`, `subagentMode`, `workspaceTrust`, `buildsAtOnce`는 홈의 설정만 읽는다. 없는 파일이면 세션을 열지 않는다. 이 프로세스 안의 모든 설정 읽기에 들고, 따로 뜨는 도우미 판에는 넘어가지 않는다.
 
-파일 경로는 `--cwd` 폴더를 기준으로 읽고, worktree로 이동하기 전에 정규화한다. 위치 인자와 프롬프트 파일은 하나만 고른다. 그 옆으로 파이프에서 들어온 글은 `<stdin>`으로 표시해 프롬프트 뒤에 붙이고, 그러려고 파이프가 닫힐 때까지 읽는다. 그래서 `while read` 같은 반복 안에서는 `zo … < /dev/null`로 부른다 — 그러지 않으면 첫 실행이 남은 목록을 모두 읽는다. 파일이나 위치 인자를 주지 않은 파이프는 기존 줄·붙여넣기 동작을 유지한다. 대화형 터미널의 위치 인자는 첫 질문으로 실행한 뒤 TUI를 유지한다.
+파일 경로는 `--cwd` 폴더를 기준으로 읽고, worktree로 이동하기 전에 정규화한다. 위치 인자와 프롬프트 파일은 하나만 고른다. 그 옆으로 파이프에서 들어온 글은 `<stdin>`으로 표시해 프롬프트 뒤에 붙이고, 그러려고 파이프가 닫힐 때까지 읽는다. 그래서 `while read` 같은 반복 안에서는 `zo … < /dev/null`로 부른다 — 그러지 않으면 첫 실행이 남은 목록을 모두 읽는다. 파일이나 위치 인자를 주지 않은 파이프는 닫힐 때까지 읽어 통째로 프롬프트 하나가 된다(`cat app.log | zo -p`). `/`로 시작하는 한 줄은 명령으로 실행한다. 명령으로 시작하는 여러 줄과, `n`만 있는 줄(권한 거절)이 든 글은 받지 않는다. 여러 질문·명령·권한 답을 한 줄씩 보내려면 `--stdin-lines`를 준다. `--events-bind`(또는 `ZO_EVENTS_BIND`)로 이벤트 채널을 여는 실행도 줄 단위로 읽는다. 대화형 터미널의 위치 인자는 첫 질문으로 실행한 뒤 TUI를 유지한다.
 
 출력 스키마는 세션을 열기 전에 검사한다. 외부 파일·네트워크 참조는 가져오지 않는다. 최종 답이 JSON 또는 스키마와 맞지 않으면 실패로 종료하고 `--last-message` 파일을 쓰지 않는다. JSONL 이벤트는 진행 기록이며 검증된 최종 JSON 파일과 구분한다.
 
@@ -81,7 +83,23 @@ zo mcp diagnose --json                         # 설정 진단, 연결 시험은
 
 `--add-dir`는 이번 실행에 정규화한 폴더만 추가한다. 권한 모드와 deny 규칙은 계속 적용된다. `/resume`은 모든 적격 세션에서 비동기로 검색하며 PageUp·PageDown으로 결과 페이지를 바꾼다. `/fork [이름]`은 원본 대화를 보존하고 독립된 대화로 이동한다. 파이프의 `/fork`는 복제 경로를 출력한다. `/rename <이름>`과 `/export <새 파일>`도 사용할 수 있다.
 
+MCP 도구 호출 하나의 한도는 60초다. 서버 설정의 `toolCallTimeoutMs`(밀리초, stdio · http · sse · ws 모두)가 먼저고, 없으면 환경 변수 `ZO_MCP_TOOL_TIMEOUT_SECS`(초)를 쓴다. `0`은 한도 없음이다. Esc는 도는 호출을 끝내고 서버에 `notifications/cancelled`로 알린다. 백그라운드 도우미의 호출은 계속되고, MCP 호출은 하나씩 차례로 나간다.
+
 훅 명령의 환경 변수 `HOOK_TOOL_INPUT` · `HOOK_TOOL_OUTPUT`은 64 KiB에서 잘린다. 잘리면 `HOOK_TOOL_INPUT_TRUNCATED` · `HOOK_TOOL_OUTPUT_TRUNCATED`에 원래 바이트 수가 들어간다. 전체 입력과 출력은 늘 stdin의 JSON(`tool_input` · `tool_input_json` · `tool_output`)으로 간다.
+
+훅의 종료 코드와 stdout의 JSON이 하는 일:
+
+| 사건 | 거절 — 종료 코드 `2`(까닭은 stderr), 또는 `0`과 `{"decision":"block","reason":…}` | 실패 — 다른 종료 코드 · 시간 초과(기본 120초) · 시작 못 함 |
+|---|---|---|
+| `PreToolUse` · `PermissionRequest` | 도구를 돌리지 않는다 | 도구를 돌리지 않는다 |
+| `PostToolUse` · `PostToolUseFailure` | 결과가 오류가 되고 남은 훅은 돌지 않는다 | 결과는 그대로다. 경고가 한 번 나오고(말이 바뀌거나 그 사이에 성공했으면 다시) 남은 훅은 돈다 |
+| `UserPromptSubmit` | 입력을 보내지 않는다 | 그대로 보낸다 |
+| `TurnEnd`(`Stop`) | 까닭을 새 입력으로 삼아 이어서 일한다 | 턴이 끝난다 |
+| `PreCompact` | 자동 압축을 건너뛴다 | 그대로 압축한다 |
+
+JSON의 다른 칸은 종료 코드가 `0`일 때 `hookSpecificOutput` 안에 적는다: `additionalContext`(모델만 읽는 글), `permissionDecision`과 `updatedInput`(`PreToolUse`), `updatedMCPToolOutput`(`PostToolUse`, 도구의 결과를 바꾼다). `systemMessage`는 맨 바깥에 적는다. `{"continue": false, "stopReason": …}`도 맨 바깥에 적으며 그 까닭으로 거절한다. `TurnEnd`에서는 턴을 그대로 끝낸다.
+
+GPT 모델은 파일을 `apply_patch`로 고친다. `matcher`가 `Edit`이나 `Write`에 맞고 `apply_patch`에는 맞지 않는 훅은 패치가 그렇게 바꾸는 파일마다 한 번씩, `tool_name`이 `Edit`이나 `Write`이고 `tool_input`이 `{"file_path": <전체 경로>}`인 호출로 돈다(`old_string`과 `content`는 없다). `PreToolUse`에서 한 파일을 거절하면 패치 전체가 멈추고, `"permissionDecision": "allow"`는 훅이 패치의 모든 파일을 허락해야 듣는다. 이 호출의 `updatedInput`은 쓰지 않고 경고로 한 번 알리며, 그와 함께 온 `allow`는 세지 않는다. `PostToolUse`에는 지워지거나 옮겨 가서 없는 파일을 알리지 않고, 한 파일을 거절해도 그 훅은 나머지 파일에 마저 돈다. `apply_patch`에 맞는 훅은 패치 전체를 `tool_input.input`으로 한 번 받는다.
 
 권한 모드 `read-only | workspace-write | danger-full-access`(Claude Code 별칭 수용), effort `off…max|ultra|smart`.
 
@@ -146,7 +164,7 @@ zo-ide/
 
 ## 데이터
 `~/.zo/settings.json`(model 가족 별칭·reasoningEffort·providers·mcpServers·workspaceTrust·autonomy 오버레이),
-`~/.zo/model-catalog.json`(모델 카탈로그 오버레이 — settings 의 `modelCatalog` 키는 파일이 없을 때만 읽는 레거시),
+`~/.zo/model-catalog.json`(모델 카탈로그 오버레이 — settings 의 `modelCatalog` 키로도 적고, 파일이 있으면 키는 읽지 않는다),
 `~/.zo/projects/<slug>/sessions/*.jsonl`(턴마다 영속), `~/.zo/projects/<slug>/state/agents/`(헬퍼 명부 — 세션 소유 registry + 채택 미러, t-2511 착지),
 `~/.zo/cache/`(모델 카탈로그·프롬프트 캐시 원장), `~/.zo/logs/zo-ide.log`.
 

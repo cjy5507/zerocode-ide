@@ -9,10 +9,19 @@ pub(crate) enum SelectionScope {
     NewSessions,
 }
 
+/// What of the lead was picked, the lesser first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LeadChoice {
+    /// Nothing: selecting only a helper must not pin an automatic lead.
+    Kept,
+    /// Its effort alone: the model is neither pinned nor saved.
+    Effort,
+    Model,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ModelSetup {
-    /// Selecting only a helper must not pin a previously automatic lead.
-    pub chose_lead: bool,
+    pub chose_lead: LeadChoice,
     pub chose_helper: bool,
     pub model: String,
     pub effort: Effort,
@@ -40,13 +49,17 @@ impl ModelSetup {
                 )
             },
         );
-        let lead = format!("Lead {} {}", self.model, self.effort.canonical());
+        let lead = match self.chose_lead {
+            LeadChoice::Kept => None,
+            LeadChoice::Effort => Some(format!("Effort {}", self.effort.canonical())),
+            LeadChoice::Model => Some(format!("Lead {} {}", self.model, self.effort.canonical())),
+        };
         let advisor = self.advisor.as_ref().map_or_else(
             || "off".to_owned(),
             |choice| format!("{} {}", choice.model, choice.effort.as_deref().unwrap_or("auto")),
         );
         let chosen: Vec<String> = [
-            self.chose_lead.then_some(lead),
+            lead,
             self.chose_helper.then(|| format!("Sidekick {helper}")),
             self.chose_advisor.then(|| format!("Advisor {advisor}")),
         ]

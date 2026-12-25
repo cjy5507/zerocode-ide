@@ -145,8 +145,8 @@ pub struct PtyRun {
     /// The slave device, so a test can resize the terminal the way a window
     /// does (`stty -f <slave> rows R cols C` → `TIOCSWINSZ` → `SIGWINCH`), or
     /// slow its line ([`Self::pause_reading`]).
-    /// Read by the pane suite (`e2e_pane_resize_and_wide_table.rs`), not by
-    /// this binary — the harness is shared and each binary uses a part of it.
+    /// Read by the pane suite (`pane_resize_and_wide_table.rs`) — the harness
+    /// is shared and each binary uses a part of it.
     #[allow(dead_code)]
     slave_path: PathBuf,
 }
@@ -195,7 +195,7 @@ impl PtyRun {
 
     /// [`Self::spawn_with_env`] at an explicit size, for a scenario that
     /// starts small and grows — an IDE pane that is resized under a running
-    /// zo (see `e2e_pane_resize_and_wide_table.rs`).
+    /// zo (see `pane_resize_and_wide_table.rs`).
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_sized(
         rows: u16,
@@ -883,7 +883,6 @@ fn configure_command(
         // A theme the developer's pane exports is not the suite's, nor the
         // lightness its terminal says of its background: a test that wants
         // one names it.
-        .env_remove("ZO_TUI_STYLE")
         .env_remove(zo_ide::tui::theme::THEME_ENV)
         .env_remove(zo_ide::tui::ground::TERMINAL_BACKGROUND_ENV)
         .env_remove(zo_ide::tui::ground::COLORFGBG_ENV)

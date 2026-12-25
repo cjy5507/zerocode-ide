@@ -20,6 +20,19 @@ fn a_model_the_person_named_outranks_the_call_and_names_what_it_overrode() {
     assert_eq!(agreed.corrected_from, None, "the same model asked by nickname is not a correction");
     assert_eq!(person_named_model(Some(fable), None).expect("pin").corrected_from, None);
 }
+
+/// A helper that the model the person named takes over from the session's helper
+/// model is no longer reported as run by that one.
+#[test]
+fn a_helper_on_the_named_model_is_not_the_sessions_sidekick() {
+    let _env = EnvGuard::clear(AGENT_MODEL_ENV);
+    let mut input = sample_agent_input();
+    let helper = crate::HelperModel { model: "gpt-5.5".to_string(), effort: None };
+    assert!(apply_helper_model_to_agent_input(&mut input, &helper) && input.sidekick);
+    run_on_the_named_model(&mut input, Some("claude-sonnet-4-6"));
+    assert_eq!(input.route_model.as_deref(), Some("claude-sonnet-4-6"));
+    assert!(!input.sidekick);
+}
 use super::subagent_profile::{
     builtin_harness_instruction, resolve_agent_model, resolve_agent_model_selection,
     try_resolve_agent_model_selection,
@@ -1218,6 +1231,33 @@ fn implicit_premium_parent_is_blocked_under_architect_even_at_large_complexity()
         .expect("an exact user-selected model stays allowed under architect");
 }
 
+/// The reserved alias follows the provider's newest release, which can be the
+/// model the router gives hard work. That pick runs. A repository's rule, and
+/// the top model that two failures open, still ask for the person.
+#[test]
+fn a_model_the_router_picks_by_its_rung_implements_though_an_alias_reserves_it() {
+    let store = TempAgentStore::new("rungs-own-choice");
+    let _guard = EnvGuard::clear(AGENT_MODEL_ENV)
+        .set_also(super::labels::AGENT_STORE_ENV, store.path.as_os_str())
+        .set_also("ZO_CONFIG_HOME", store.path.join("no-settings"))
+        .set_also("HOME", store.path.join("no-settings"))
+        .set_also("ZO_SMART_POLICY", "architect");
+    let newest = api::resolve_catalog_alias(api::OPENAI_LATEST_MODEL_ALIAS);
+    assert!(runtime::is_reserved_orchestrator_model(&newest));
+    for (source, prior_failures, runs) in [("auto", 0, true), ("auto", 2, false), ("repository-pin", 0, false)] {
+        let mut input = sample_agent_input();
+        input.description = "implement a scoped fix".to_string();
+        input.prompt = "Implement the change and run its focused test.".to_string();
+        input.route_model = Some(newest.clone());
+        input.route_role = Some("coding".to_string());
+        input.route_complexity = Some("large".to_string());
+        input.route_source = Some(source.to_string());
+        input.prior_failures = prior_failures;
+        let started = execute_agent_with_spawn_and_parent_model(input, |_| Ok(()), Some("gpt-5.6-terra"));
+        assert_eq!(started.is_ok(), runs, "{source}/{prior_failures}: {:?}", started.err());
+    }
+}
+
 #[test]
 fn coding_rate_limit_fallback_never_authorizes_reserved_or_cross_provider_models() {
     let _guard = EnvGuard::clear(AGENT_MODEL_ENV);
@@ -1519,6 +1559,34 @@ fn only_the_persons_own_definition_names_their_model() {
     assert_eq!(super::persons_custom_agent_model(None), None);
 }
 
+/// A model the person's own agent file names runs as written: an older release
+/// stays that release, of whatever provider the parent is.
+#[test]
+fn the_persons_agent_file_names_a_model_of_any_provider() {
+    let store = TempAgentStore::new("agent-file-model");
+    let definitions = tempfile::tempdir().expect("definitions");
+    std::fs::write(
+        definitions.path().join("reader.md"),
+        "---\nname: reader\ndescription: Reads\ntools: read_file\nmodel: claude-sonnet-4-6\n---\nRead and report.",
+    )
+    .expect("a definition");
+    let env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _vars = [
+        crate::tests::Var::set(&env, "ZO_AGENT_DEFS_DIR", definitions.path()),
+        crate::tests::Var::set(&env, "ZO_AGENT_STORE", &store.path),
+        crate::tests::Var::unset(&env, AGENT_MODEL_ENV),
+    ];
+    for parent in ["gpt-5.5-fast", "claude-opus-4-8"] {
+        let input: AgentInput = serde_json::from_value(serde_json::json!({
+            "description": "read notes", "prompt": "Read the notes and report.", "subagent_type": "reader"
+        }))
+        .expect("agent input");
+        let manifest = execute_agent_with_spawn_and_parent_model(input, |_job| Ok(()), Some(parent))
+            .expect("the helper starts");
+        assert_eq!(manifest.model.as_deref(), Some("claude-sonnet-4-6"), "under {parent}");
+    }
+}
+
 #[test]
 fn custom_agent_tools_override_resolved_allowlist() {
     let custom = CustomAgent {
@@ -1600,6 +1668,27 @@ fn an_agent_is_limited_by_what_its_file_sets() {
     for front in ["", "model: opus", "permissionMode: danger-full-access"] {
         assert!(!limited(front), "{front:?}");
     }
+}
+
+/// A member of an isolated workflow brings its own worktree, and an agent with
+/// rules in its file holds its helpers to them. The ledger refuses either
+/// launch, so it runs here unless the call asked for the ledger.
+#[test]
+fn a_member_with_its_own_folder_stays_out_of_the_ledger() {
+    let dir = tempfile::tempdir().expect("definitions");
+    let _guard = EnvGuard::set("ZO_AGENT_DEFS_DIR", dir.path().to_string_lossy().as_ref());
+    let mut input = sample_agent_input();
+    input.parent_permission_mode = Some(PermissionMode::DangerFullAccess);
+    assert!(suits_the_ledger(&input, None));
+    let of_an_agent = crate::HandedOn { agent_rules: true, ..Default::default() };
+    assert!(suits_the_ledger(&input, Some(&crate::HandedOn::default())));
+    assert!(!suits_the_ledger(&input, Some(&of_an_agent)));
+    input.cwd = Some(PathBuf::from("own-worktree"));
+    assert!(!suits_the_ledger(&input, None));
+    input.launch.agent = Some("codex".to_string());
+    assert!(suits_the_ledger(&input, Some(&of_an_agent)), "an explicit choice is the ledger's to refuse");
+    let refused = ledger::execute(input, None, Some(&of_an_agent)).expect_err("the ledger refuses it");
+    assert!(refused.to_string().contains("an agent's file sets"), "{refused}");
 }
 
 /// A file whose limits cannot be read starts nobody. Its helper used to start
@@ -1711,7 +1800,7 @@ fn subagent_hook_context_includes_status_and_agent_metadata() {
         api_concurrency: None,
         route_fallback_models: Vec::new(),
         mcp_passthrough: None,
-        hook_config: runtime::RuntimeHookConfig::default(),
+        handed_on: crate::HandedOn::default(),
         cancel_signal: runtime::HookAbortSignal::new(),
         judged_agent: None,
         verify_loop: None,

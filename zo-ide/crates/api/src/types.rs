@@ -122,18 +122,6 @@ pub struct MessageRequest {
     /// `reasoning_effort`. Skipped from serialization entirely.
     #[serde(skip)]
     pub effort: Option<EffortLevel>,
-    /// When `Some(ceiling)`, this request carries a *dynamic effort band*
-    /// rather than a static pin: [`Self::effort`] holds the band FLOOR (always
-    /// `Xhigh` in practice) and each wire backend resolves the concrete level
-    /// to send — somewhere in `[floor ..= min(ceiling, model ceiling)]` —
-    /// per-request from the message content via
-    /// [`crate::providers::resolve_effort_band`]. `None` (the default at
-    /// every pre-existing construction site) means fully static behavior:
-    /// whatever [`Self::effort`] carries is sent verbatim, byte-identical to
-    /// before this field existed. Never serialized (`serde(skip)`) — this is
-    /// a resolver input, not part of any wire format.
-    #[serde(skip)]
-    pub effort_band_ceiling: Option<EffortLevel>,
 }
 
 /// Configuration for Anthropic extended thinking.
@@ -276,8 +264,7 @@ pub enum ReasoningRequest {
 
 impl EffortLevel {
     /// Every level, lowest first — the one place the ladder is enumerated, so
-    /// a band (`floor..=ceiling`) is a slice of this array and no caller keeps
-    /// its own ordering.
+    /// no caller keeps its own ordering.
     pub const LADDER: [EffortLevel; 6] = [
         Self::Low,
         Self::Medium,
@@ -1260,7 +1247,6 @@ mod tests {
             thinking,
             output_config: None,
             effort,
-            effort_band_ceiling: None,
         }
     }
 

@@ -41,9 +41,6 @@ impl Workspace {
         let home = home.canonicalize().unwrap();
         let sessions = sessions.canonicalize().unwrap();
         let state = state.canonicalize().unwrap();
-        fs::write(home.join("settings.json"), serde_json::to_vec(&json!({
-            "smart": { "autoClassifier": "off" }
-        })).unwrap()).unwrap();
         Self { _root: root, cwd, home, sessions, state }
     }
 
@@ -56,7 +53,7 @@ impl Workspace {
             if let Some(value) = std::env::var_os(name) { command.env(name, value); }
         }
         command
-            .args(["--plain", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access"])
+            .args(["--plain", "--stdin-lines", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access"])
             .current_dir(&self.cwd)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
@@ -241,8 +238,7 @@ async fn native_process_applies_and_revokes_saved_preferences_without_rewriting_
     assert!(active.contains("[]"));
     assert_eq!(first_request["system"], resumed_request["system"]);
     fs::write(workspace.home.join("settings.json"), serde_json::to_vec(&json!({
-        "autoMemoryEnabled": false,
-        "smart": { "autoClassifier": "off" }
+        "autoMemoryEnabled": false
     })).unwrap()).unwrap();
     let before_disabled = requests.len();
     let disabled = workspace.run(&service, true, "Continue with saved memory disabled.\n/exit\n").await;

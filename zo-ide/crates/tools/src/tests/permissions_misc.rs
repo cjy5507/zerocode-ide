@@ -577,6 +577,105 @@ fn the_enforcer_reports_what_each_mode_permits() {
     );
 }
 
+/// A permission rule knows a call by the fields its tool reads. A tool ignores a
+/// field it does not declare, so one that a rule read instead would hide from it
+/// what the call does. A tool that declares one of these fields and has no row
+/// in the policy's `fields_read_by` fails here.
+#[test]
+fn a_rule_knows_a_call_by_the_fields_its_tool_declares() {
+    const READ_BY_RULES: [&str; 15] = [
+        "command", "path", "file_path", "filePath", "notebook_path", "notebookPath", "url", "pattern", "code",
+        "message", "action", "subagent_type", "slug", "name", "skill",
+    ];
+    for spec in mvp_tool_specs() {
+        let declared = |field: &str| spec.input_schema["properties"].get(field).is_some();
+        if !READ_BY_RULES.iter().any(|field| declared(field)) {
+            continue;
+        }
+        let deny = vec![format!("{}(marker)", spec.name)];
+        let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess)
+            .with_permission_rules(&RuntimePermissionRuleConfig::new(Vec::new(), deny, Vec::new()));
+        for field in READ_BY_RULES {
+            let sent = json!({ field: "marker" });
+            // `file_path` is the file tools' `path`; an agent's `name` is a label.
+            let read = core_types::tool_names::input_from_wire(spec.name, &sent).unwrap_or_else(|| sent.clone());
+            let known = READ_BY_RULES.iter().any(|field| declared(field) && read.get(field).is_some())
+                && (spec.name, field) != ("Agent", "name");
+            assert_eq!(policy.deny_reason(spec.name, &sent.to_string()).is_some(), known, "{} {sent}", spec.name);
+        }
+    }
+}
+
+/// The file a tool opens is the one its rules are asked about, wherever its paths
+/// are read from: the session's folder, a helper's own, or the one the process
+/// stands in. For the first two the process stands in another, with the same
+/// files in it.
+#[test]
+fn a_tool_opens_the_file_its_rules_are_asked_about() {
+    let _guard = env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stood = std::env::current_dir().expect("cwd");
+    let base = temp_path("opened-files");
+    let lay = |name: &str| {
+        let notes = base.join(name).join("notes");
+        std::fs::create_dir_all(&notes).expect("folders");
+        let notebook = json!({ "cells": [{ "cell_type": "code", "id": "a", "source": [name] }] });
+        std::fs::write(notes.join("a.txt"), format!("{name}\n")).expect("text");
+        std::fs::write(notes.join("n.ipynb"), notebook.to_string()).expect("notebook");
+        base.join(name).canonicalize().expect("its real path")
+    };
+    let texts = |folder: &Path| {
+        ["notes/a.txt", "notes/n.ipynb"].map(|file| std::fs::read_to_string(folder.join(file)).expect("still there"))
+    };
+    let edit = json!({ "old_string": "ours", "new_string": "changed" });
+    let calls = [
+        ("read_file", "Read", json!({ "path": "notes/a.txt" }), "ours"),
+        ("read_image", "Read", json!({ "path": "notes/p.png" }), "staged"),
+        ("grep_search", "Read", json!({ "pattern": "ours|other", "path": "notes", "output_mode": "content" }), "ours"),
+        ("glob_search", "Read", json!({ "pattern": "notes/*.txt" }), "ours"),
+        ("write_file", "Edit", json!({ "path": "notes/a.txt", "content": "changed" }), "a.txt"),
+        ("edit_file", "Edit", json!({ "path": "notes/a.txt", "old_string": "ours", "new_string": "changed" }), "a.txt"),
+        ("MultiEdit", "Edit", json!({ "path": "notes/a.txt", "edits": [edit] }), "a.txt"),
+        ("NotebookEdit", "Edit", json!({ "notebook_path": "notes/n.ipynb", "cell_id": "a", "new_source": "changed" }), "changed"),
+        ("apply_patch", "Edit", json!({ "input": "*** Begin Patch\n*** Update File: notes/a.txt\n@@\n-ours\n+changed\n*** End Patch" }), "a.txt"),
+    ];
+    for place in ["a session", "a helper", "the process"] {
+        for (tool, asked_as, input, answer) in &calls {
+            let (ours, other) = (lay("ours"), lay("other"));
+            image::DynamicImage::new_rgb8(1, 1).save(ours.join("notes/p.png")).expect("picture");
+            std::env::set_current_dir(if place == "the process" { &ours } else { &other }).expect("stand there");
+            let (ctx, folder) = match place {
+                "a session" => (ToolContext::new().with_workspace_root(&ours), Some(ours.as_path())),
+                "a helper" => (ToolContext::new().with_cwd(&ours), Some(ours.as_path())),
+                _ => (ToolContext::new(), None),
+            };
+            let asked_about = |named: &Path| {
+                // A person writes no `\\?\`, and a rule reads it as an escape.
+                let named = core_types::paths::without_verbatim_prefix(named);
+                let rule = vec![format!("{asked_as}({}/notes/**)", named.display())];
+                PermissionPolicy::in_folder(PermissionMode::DangerFullAccess, folder)
+                    .with_permission_rules(&RuntimePermissionRuleConfig::new(Vec::new(), rule, Vec::new()))
+                    .deny_reason(tool, &input.to_string())
+                    .is_some()
+            };
+            let (about_ours, about_other) = (asked_about(&ours), asked_about(&other));
+            for file in ["notes/a.txt", "notes/n.ipynb"] {
+                execute_tool(&ctx, "read_file", &json!({ "path": file })).expect("read before it is changed");
+            }
+            let (before, before_other) = (texts(&ours), texts(&other));
+            let told = execute_tool(&ctx, tool, input);
+            let (changed, changed_other) = (texts(&ours) != before, texts(&other) != before_other);
+            std::env::set_current_dir(&stood).expect("restore cwd");
+
+            assert!(told.as_ref().is_ok_and(|told| told.contains(answer)), "{tool} of {place}: {told:?}");
+            assert_eq!((changed, changed_other), (*asked_as == "Edit", false), "{tool} of {place}");
+            assert!(about_ours && !about_other, "{tool} of {place} is asked about the file it opens");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 // --- SendMessage tool tests ---
 
 #[test]
@@ -714,6 +813,32 @@ fn schedule_wakeup_stop_alone_writes_a_stop_record_and_names_the_scheduler() {
     assert_eq!(records.len(), 2, "one reader takes both records in order");
     assert!(!records[0].stop && records[0].noop && records[0].prompt == "look again");
     assert!(records[1].stop, "the stop record comes second");
+}
+
+/// `EnterWorktree` takes the process to another folder. The session goes on
+/// looking for its wakeups in its own, so a stop has to be written there.
+#[test]
+fn schedule_wakeup_is_written_where_its_session_looks_for_it() {
+    let env = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _state = Var::unset(&env, "ZO_STATE_DIR");
+    let (home, away) = (temp_path("schedule-wakeup-home"), temp_path("schedule-wakeup-away"));
+    for folder in [&home, &away] {
+        std::fs::create_dir_all(folder).expect("a folder");
+    }
+    let original_dir = std::env::current_dir().expect("cwd");
+    std::env::set_current_dir(&away).expect("set cwd");
+
+    let ctx = ToolContext::new().with_workspace_root(&home);
+    ctx.set_session_id("session-away");
+    let stopped = execute_tool(&ctx, "ScheduleWakeup", &json!({"stop": true}));
+    let records = crate::wakeup_store::take_for_session(&home, "session-away");
+
+    std::env::set_current_dir(&original_dir).expect("restore cwd");
+    for folder in [&home, &away] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    stopped.expect("the stop is recorded");
+    assert_eq!(records.iter().map(|record| record.stop).collect::<Vec<_>>(), [true]);
 }
 
 #[test]

@@ -23,14 +23,14 @@ use super::agent_completion_pump::{
     register_for_surface, AgentCompletionPump,
 };
 use super::mcp_runtime::discover_pending_mcp_tools_in_background;
-use super::model_setup::{ModelSetup, SelectionScope};
+use super::model_setup::{LeadChoice, ModelSetup, SelectionScope};
 use super::stream::{drive_render_stream, RenderSink, TurnAborted};
 use super::task_continuity::{SendWords, TaskContinuity, TurnEnd, TurnOrigin};
 use super::{BuiltRuntime, SessionHandle, TurnHarness};
 use crate::cli_args::{AllowedToolSet, DisallowedToolSet};
 use crate::effort::Effort;
 use crate::autonomy::crons::CronTurn;
-use crate::autonomy::loops::{LoopTurn, LoopTurnKind};
+use crate::autonomy::loops::{LoopPhase, LoopTurn, LoopTurnKind};
 use crate::autonomy::runner::TurnReceipt;
 use crate::autonomy::scheduler::now_unix_ms;
 use crate::autonomy::Autonomy;
@@ -114,7 +114,7 @@ pub struct TeammateHarness {
     pub system_prompt: Vec<String>,
     /// The carried local inspection shell policy.
     pub inspection_shell: bool,
-    /// A custom agent's allow/deny/ask rules, added to the permission policy.
+    /// A custom agent's allow/deny/ask rules, judged beside the settings' own.
     pub permission_rules: Option<runtime::RuntimePermissionRuleConfig>,
 }
 
@@ -193,6 +193,8 @@ pub struct PlainSession {
     /// A teammate's road to its parent's MCP runtime, kept for the rebuilds a
     /// model or account change makes (t-2513 §2.1).
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
+    /// [`TeammateHarness::permission_rules`], kept for the same rebuilds.
+    agent_rules: Option<runtime::RuntimePermissionRuleConfig>,
     /// 런치 플래그 그대로 — TUI 가 세션을 갈아 끼울 때(`/resume`) 다시 쓴다.
     disable_spawn_family: bool,
     resumed: bool,
@@ -1226,17 +1228,8 @@ impl PlainSession {
             inner.tool_executor().tool_registry().context().set_inspection_shell(
                 options.teammate_harness.as_ref().is_some_and(|harness| harness.inspection_shell));
         }
-        // The carried rules join the policy the session was built with — the
-        // same `with_permission_rules` an inline child's enforcer gets.
-        if let Some(rules) = options
-            .teammate_harness
-            .as_ref()
-            .and_then(|harness| harness.permission_rules.as_ref())
-        {
-            if let Some(inner) = runtime.try_runtime_mut() {
-                inner.add_permission_rules(rules);
-            }
-        }
+        let agent_rules = options.teammate_harness.as_ref().and_then(|harness| harness.permission_rules.clone());
+        judge_by_agent_rules(&mut runtime, agent_rules.as_ref());
         if !root {
             if let Some(inner) = runtime.try_runtime_mut() {
                 let agent_id = options
@@ -1305,6 +1298,7 @@ impl PlainSession {
             effort,
             mcp_config: options.mcp_config,
             remote_mcp: options.remote_mcp,
+            agent_rules,
             disable_spawn_family: options.disable_spawn_family,
             resumed,
             autonomy,
@@ -1426,6 +1420,23 @@ impl PlainSession {
             .map(ConversationRuntime::steering_handle)
     }
 
+    /// What a side question reads: the conversation as it stands, and while the
+    /// caller keeps the handle, each request a turn sends. `None` where the
+    /// model's own program holds the conversation.
+    pub(crate) fn share_sent_request(&mut self) -> Option<runtime::SentRequest> {
+        if self.runtime.try_runtime()?.api_client().antigravity().is_some() {
+            return None;
+        }
+        let client = TurnHarness::build_live_client(
+            &self.runtime,
+            self.allowed_tools.clone(),
+            thinking_config_for(self.effort),
+            self.effort.and_then(Effort::level),
+            None,
+        );
+        Some(self.runtime.try_runtime_mut()?.share_sent_request(client))
+    }
+
     /// Start the one interactive completion consumer after the Tokio runtime
     /// is live. Registration itself happened in [`Self::open`], so completions
     /// that race frontend startup wait in the unbounded channel rather than
@@ -1450,9 +1461,9 @@ impl PlainSession {
         !self.headless && self.agent_completion_receiver.is_none()
     }
 
-    /// Hand the turn about to run its stop, so a blocking `Agent` call lets
-    /// its helper go on in the background when the turn stops (t-11460) —
-    /// only where a pump brings that helper's result back; elsewhere the call
+    /// Hand the turn about to run its stop, so a blocking `Agent` or
+    /// `SpawnMultiAgent` call lets its helpers go on in the background when the
+    /// turn stops (t-11460) — only where a pump brings their results back; elsewhere the call
     /// waits as it did. Every turn, because a model or permission switch
     /// rebuilds the runtime with a fresh tool context.
     fn install_turn_stop(&self, stop: &HookAbortSignal) {
@@ -1502,7 +1513,7 @@ impl PlainSession {
             return Ok(());
         };
         let connection_note = inner.api_client_mut().refresh_connections(&self.cwd).await?;
-        let persons_turn = !inner.is_autonomous_surface() && !crate::autonomy::wakeup::scope_active();
+        let persons_turn = !inner.is_autonomous_surface();
         let account_note = crate::runtime_support::refresh_oauth_if_near_expiry(inner.api_client_mut(), persons_turn).await;
         for said in [connection_note, account_note].into_iter().flatten() {
             let _ = block_tx.send(RenderBlock::System {
@@ -1604,6 +1615,7 @@ impl PlainSession {
             discover_pending_mcp_tools_in_background(
                 mcp_state,
                 self.runtime.api_client().tool_registry(),
+                &sink.tx,
             );
         }
         // 저장된 OAuth 토큰이 만료 버퍼 안이면 여기서 갱신한다. `build_live_client`
@@ -1611,13 +1623,11 @@ impl PlainSession {
         // 이 자리를 잃으면 긴 세션이 턴 도중 401 로 죽는다.
         let complexity = TurnHarness::setup_model_led_turn(&mut self.runtime, input);
         let named_effort = self.effort.and_then(Effort::level);
-        let effort_band_ceiling = self.effort.and_then(Effort::band_ceiling);
         let live_client: Arc<dyn runtime::AsyncApiClient> = TurnHarness::build_live_client(
             &self.runtime,
             self.allowed_tools.clone(),
             thinking_config_for(self.effort),
             named_effort,
-            effort_band_ceiling,
             Some(self.active_effort.clone()),
         );
         // Where this turn's messages begin, for the labels written at its end
@@ -1635,7 +1645,7 @@ impl PlainSession {
             self.allowed_tools.as_ref(),
             super::smart_runtime::SmartTurnInput {
                 complexity,
-                turn_effort: (named_effort, effort_band_ceiling),
+                turn_effort: named_effort,
                 route_fact: &self.route_fact,
             },
         );
@@ -2231,7 +2241,16 @@ impl PlainSession {
     /// `/model` — 같은 세션을 들고 런타임을 재빌드한다(제공자 클라이언트가
     /// 모델에 묶여 있어 라이브 교체가 불가능하다).
     pub fn set_model(&mut self, model: &str) -> Result<(), Box<dyn std::error::Error>> {
-        self.apply_selection_update(model, self.effort, self.helper_model(), None, self.selection_scope, true, false, false)
+        self.apply_model_setup(&ModelSetup {
+            chose_lead: LeadChoice::Model,
+            chose_helper: false,
+            model: model.to_owned(),
+            effort: self.effort.unwrap_or(DEFAULT_EFFORT),
+            helper: None,
+            scope: self.selection_scope,
+            chose_advisor: false,
+            advisor: None,
+        })
     }
 
     /// The session's helper model for delegated work (`helperModel`), if one is set.
@@ -2263,50 +2282,28 @@ impl PlainSession {
     }
 
     pub(crate) fn apply_model_setup(&mut self, choice: &ModelSetup) -> Result<(), Box<dyn std::error::Error>> {
-        self.apply_selection_update(
-            &choice.model,
-            Some(choice.effort),
-            choice.helper.clone(),
-            choice.advisor.as_ref(),
-            choice.scope,
-            choice.chose_lead,
-            choice.chose_helper,
-            choice.chose_advisor,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_selection_update(
-        &mut self,
-        model: &str,
-        effort: Option<Effort>,
-        helper: Option<tools::HelperModel>,
-        advisor: Option<&tools::HelperModel>,
-        scope: SelectionScope,
-        chose_lead: bool,
-        chose_helper: bool,
-        chose_advisor: bool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let model = crate::cli_args::resolve_model_alias(model);
         // Effort is applied when the next turn builds its live client. A
         // helper/advisor-only change also needs no new provider or transcript clone.
-        if chose_lead {
+        if choice.chose_lead == LeadChoice::Model {
+            let model = crate::cli_args::resolve_model_alias(&choice.model);
             if self.model != model || self.runtime.api_client().model() != model {
                 self.rebuild_for_model(model)?;
             }
             self.model_selection = ModelSelection::Pinned;
-            self.effort = effort;
             if let Some(inner) = self.runtime.try_runtime() {
                 inner.tool_executor().tool_registry().context().set_person_model_pin(Some(self.model.as_str()));
             }
         }
-        self.selection_scope = scope;
-        if chose_helper {
-            self.runtime.tool_executor().tool_registry().context().set_helper_model(helper);
+        if choice.chose_lead != LeadChoice::Kept {
+            self.effort = Some(choice.effort);
         }
-        if chose_advisor {
+        self.selection_scope = choice.scope;
+        if choice.chose_helper {
+            self.runtime.tool_executor().tool_registry().context().set_helper_model(choice.helper.clone());
+        }
+        if choice.chose_advisor {
             if let Some(inner) = self.runtime.try_runtime_mut() {
-                inner.tool_executor().tool_registry().context().set_advisor_model(advisor.cloned());
+                inner.tool_executor().tool_registry().context().set_advisor_model(choice.advisor.clone());
             }
             let told = self.advisor_told();
             if let Some(inner) = self.runtime.try_runtime_mut() {
@@ -2314,15 +2311,12 @@ impl PlainSession {
             }
         }
         self.publish_selection();
-        let lead = if chose_lead {
-            crate::preferences::LeadPreference::ModelAndEffort(
-                self.model.as_str(),
-                self.effort.unwrap_or(DEFAULT_EFFORT),
-            )
-        } else {
-            crate::preferences::LeadPreference::Preserve
+        let lead = match choice.chose_lead {
+            LeadChoice::Kept => crate::preferences::LeadPreference::Preserve,
+            LeadChoice::Effort => crate::preferences::LeadPreference::EffortOnly(choice.effort),
+            LeadChoice::Model => crate::preferences::LeadPreference::ModelAndEffort(self.model.as_str(), choice.effort),
         };
-        self.persist_selection(lead, chose_helper, chose_advisor).map_err(|error| std::io::Error::other(
+        self.persist_selection(lead, choice.chose_helper, choice.chose_advisor).map_err(|error| std::io::Error::other(
             format!("selection active; could not save model preferences: {error}"),
         ))?;
         self.persist()
@@ -2347,6 +2341,7 @@ impl PlainSession {
             self.remote_mcp.clone(),
         )?;
         install_agent_registry(&new_runtime, &self.registry);
+        judge_by_agent_rules(&mut new_runtime, self.agent_rules.as_ref());
         if let Some(inner) = new_runtime.try_runtime_mut() {
             inner.set_hook_session_context(self.handle.id.clone(), Some(self.handle.path.clone()));
         }
@@ -2625,23 +2620,29 @@ impl PlainSession {
         self.autonomy.loops.expected_gate(turn)
     }
 
+    /// The turn's notice, and whether a `/loop <text>` iteration was quiet. A
+    /// turn the loop ended or paused with is not: its notice says so.
     pub fn record_loop_turn(
         &mut self,
         turn: &LoopTurn,
         mut receipt: TurnReceipt,
-    ) -> Result<String, String> {
-        // A wakeup loop's own iteration schedules itself through the records
-        // it wrote; any other turn's records are adopted after it is recorded.
+    ) -> Result<(String, bool), String> {
+        // A self-paced loop's own iteration schedules itself through the
+        // records it wrote; any other turn's records are adopted after it is
+        // recorded.
         let records = self.take_wakeup_records();
         let folded = self
             .autonomy
             .loops
             .fold_wakeups_into_receipt(turn, &mut receipt, &records);
+        let quiet = receipt.loop_schedule.as_ref().is_some_and(|schedule| schedule.noop)
+            && !self.autonomy.loops.is_wakeup(&turn.id);
         let usage = (receipt.output_tokens, receipt.active_millis);
         let result = self
             .autonomy
             .loops
             .record_turn(turn, receipt, now_unix_ms())?;
+        let quiet = quiet && self.autonomy.loops.phase(&turn.id) == Some(LoopPhase::Running);
         if !folded && !records.is_empty() {
             let notices = self.autonomy.loops.adopt_wakeups(&records, now_unix_ms())?;
             self.autonomy_notices.extend(notices);
@@ -2650,7 +2651,7 @@ impl PlainSession {
             .record_usage(usage.0, usage.1)
             .map_err(|error| error.to_string())?;
         self.pause_on_spent_budget()?;
-        Ok(result)
+        Ok((result, quiet))
     }
 
     /// The earliest moment any armed autonomous work is due: the goal, a
@@ -2869,7 +2870,6 @@ impl PlainSession {
             self.allowed_tools.clone(),
             thinking_config_for(self.effort),
             self.effort.and_then(Effort::level),
-            self.effort.and_then(Effort::band_ceiling),
             None,
         );
         let report = {
@@ -3139,7 +3139,6 @@ impl PlainSession {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         };
         let client = api::AnthropicClient::from_env().ok()?;
         let total = match client.count_input_tokens(&request(Some(tools))).await {
@@ -3409,12 +3408,24 @@ fn sync_goal_reminder(
     goal: Option<(&str, GoalPhase)>,
     had_reminder: bool,
 ) {
-    let reminder = goal_reminder(goal, had_reminder);
     if let Some(inner) = runtime.try_runtime_mut() {
-        inner.replace_transient_system_reminder_by_prefix(
-            PERSISTENT_GOAL_REMINDER_PREFIX,
-            reminder.as_deref(),
-        );
+        set_goal_reminder(inner, goal, had_reminder);
+    }
+}
+
+/// A live goal is said again as the conversation grows past it; that there is
+/// none any more is news, and is told once.
+fn set_goal_reminder<C: runtime::ApiClient, T: runtime::ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    goal: Option<(&str, GoalPhase)>,
+    had_reminder: bool,
+) {
+    let live = goal.is_some();
+    let reminder = goal_reminder(goal, had_reminder);
+    if live {
+        runtime.replace_transient_system_reminder_by_prefix(PERSISTENT_GOAL_REMINDER_PREFIX, reminder.as_deref());
+    } else {
+        runtime.set_persisted_compaction_notice(PERSISTENT_GOAL_REMINDER_PREFIX, reminder.as_deref());
     }
 }
 
@@ -3656,14 +3667,13 @@ fn install_headless_task_delivery(runtime: &BuiltRuntime, tasks: &runtime::task_
         }
  }
 
-/// Put the session's registry on the context shared by every tool clone.
+/// Put the session's registry on the context shared by every tool clone, and
+/// what that context hands on to a helper on the registry.
 fn install_agent_registry(runtime: &BuiltRuntime, registry: &Arc<tools::AgentRegistry>) {
     if let Some(runtime) = runtime.runtime.as_ref() {
-        runtime
-            .tool_executor()
-            .tool_registry()
-            .context()
-            .install_registry(Arc::clone(registry));
+        let context = runtime.tool_executor().tool_registry().context();
+        context.install_registry(Arc::clone(registry));
+        registry.set_handed_on(context.handed_on());
     }
 }
 
@@ -3748,6 +3758,15 @@ fn install_fork_source(runtime: &BuiltRuntime, allowed_tools: Option<&AllowedToo
 }
 
 const ENABLE_TOOLS: bool = true;
+
+/// Judge the calls of a pane helper by the `rules` of its own file beside the
+/// settings' its policy was built with, as an inline helper's are.
+fn judge_by_agent_rules(runtime: &mut BuiltRuntime, rules: Option<&runtime::RuntimePermissionRuleConfig>) {
+    if let (Some(rules), Some(inner)) = (rules, runtime.try_runtime_mut()) {
+        let settings = inner.tool_executor().tool_registry().context().handed_on().permission_rules;
+        inner.add_permission_rules(rules, &settings);
+    }
+}
 
 /// 핵심: 레거시 stdout 직배출을 끄고 모든 출력을 `RenderBlock` 으로 통일한다.
 #[allow(clippy::too_many_arguments)]
@@ -4018,6 +4037,22 @@ mod tests {
             third_turn(prompt, [&with, &solo, &with], |conversation, line| super::sync_helper_notice(conversation, line));
         let (told_with, told_solo) = (format!("{}{with}", super::HELPER_NOTICE), format!("{}{solo}", super::HELPER_NOTICE));
         heard_once_and_last(&requests, began, &told_with, &[told_with.as_str(), told_solo.as_str()]);
+    }
+
+    /// A goal cleared, set and cleared again: the third turn tells once that
+    /// there is none, however long it runs, though the first told the same.
+    #[test]
+    fn a_cleared_goal_is_told_once_and_again_after_another_goal() {
+        let _env = crate::test_env_lock();
+        let _stores = super::super::task_continuity::tests::Stores::new();
+        let goal = Some(("ship it", GoalPhase::Running));
+        let cleared = goal_reminder(None, true).expect("the cleared line");
+        let active = goal_reminder(goal, true).expect("the goal");
+        let (requests, began) =
+            third_turn("system".to_string(), [None, goal, None], |conversation, goal| {
+                super::set_goal_reminder(conversation, goal, true);
+            });
+        heard_once_and_last(&requests, began, &cleared, &[cleared.as_str(), active.as_str()]);
     }
 
     /// A runtime rebuilt for another model keeps advice as it was, the
@@ -4366,6 +4401,26 @@ mod turn_arming_tests {
             "the signal must fire after the flags are up, or the freed turn \
              starts another request before anything reads them"
         );
+    }
+
+    /// A running `Workflow` reads neither of the turn's flags: it has one of
+    /// its own, and only the host can raise it. It must be up before the tool
+    /// is let go, like the others.
+    #[test]
+    fn cancelling_a_turn_stops_the_workflow_it_waits_for() {
+        let source = include_str!("turn_scaffold.rs");
+        let body = source
+            .split("pub(crate) fn cancel_turn(&self)")
+            .nth(1)
+            .expect("cancel_turn exists");
+        let body = &body[..body.find("\n    }").expect("its body ends")];
+        let stop = body
+            .find("tools::request_foreground_workflow_cancel()")
+            .expect("cancel_turn raises the workflow engine's own flag");
+        let fire = body
+            .find("self.tool_cancel.cancel_running_tools()")
+            .expect("cancel_turn releases a tool that is running right now");
+        assert!(stop < fire, "the engine's flag goes up before the tool is let go");
     }
 
     /// A person's turn runs until it ends, the way it does in Claude Code and

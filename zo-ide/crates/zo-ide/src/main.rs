@@ -251,7 +251,13 @@ fn run(
     // and the two differences are that the first turn arrives from a file and
     // that the process leaves when it ends.
     if let Some(directory) = launch.teammate.clone() {
-        return run_teammate(&tokio_runtime()?, launch, &directory, process_exit);
+        let tokio_rt = tokio_runtime()?;
+        let ended = run_teammate(&tokio_rt, launch, &directory, process_exit);
+        // A tool thread may still read the parent's answer to an MCP call that
+        // was given up, and the parent answers when its server does. The end
+        // waits for it as long as for any other call on the channel.
+        tokio_rt.shutdown_timeout(runtime::subagent_panes::Limits::load().channel_timeout);
+        return ended;
     }
 
     let mut session = if launch.action == Action::PromptInput {
@@ -374,6 +380,18 @@ fn prepare_invocation(launch: &mut args::Launch) -> Result<(), Box<dyn std::erro
         let prompt = read_whole_stdin()?;
         if prompt.trim().is_empty() { return Err("--output-schema requires a non-empty prompt".into()); }
         launch.invocation.prompt = Some(prompt);
+    }
+    // A pipe with no prompt beside it is the prompt. It stays a session of many
+    // lines where that is asked for, and where the events channel drives the
+    // run: read to its end there, an open pipe would keep the run from starting.
+    if launch.action == Action::Repl
+        && launch.teammate.is_none()
+        && launch.invocation.prompt.is_none()
+        && !launch.stdin_lines
+        && !hosted(launch.events_bind.as_deref())
+        && !std::io::stdin().is_terminal()
+    {
+        launch.invocation.take_pipe(&read_whole_stdin()?)?;
     }
     if let Some(destination) = &launch.last_message {
         let parent = destination.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
@@ -719,12 +737,15 @@ fn refuse_launch(
         println!("{}", zo_ide::ide::render::launch_refused_json(refusal.reason, &refusal.detail, &receipt));
     }
     eprintln!("{}", refusal.line());
-    let hosted = events_bind.is_some()
-        || std::env::var(events::BIND_ENV).is_ok_and(|bind| !bind.trim().is_empty());
-    if hosted {
+    if hosted(events_bind) {
         publish_refusal(requested, &contract, events_bind)?;
     }
     Ok(("launch_refused", launch_contract::EXIT_CODE))
+}
+
+/// Whether a host asked for the events channel, by flag or by environment.
+fn hosted(events_bind: Option<&str>) -> bool {
+    events_bind.is_some() || std::env::var(events::BIND_ENV).is_ok_and(|bind| !bind.trim().is_empty())
 }
 
 /// The refused launch's channel: the same wiring a hosted launch opens, with

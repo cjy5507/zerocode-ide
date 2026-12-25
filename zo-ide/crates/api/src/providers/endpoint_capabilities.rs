@@ -756,7 +756,6 @@ mod tests {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         };
         assert!(runtime.block_on(client.send_message(&request)).is_err(), "refused");
         let sent = sizes.lock().unwrap().first().copied().expect("one body reached the endpoint");

@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use super::{
     from_value, maybe_enforce_permission_check, to_pretty_json, ToolContext, ToolError, ToolSpec,
 };
+pub(crate) use core_types::paths::resolve_for_boundary_check;
 use core_types::tool_names::CoreTool;
 use runtime::{
     edit_file,
@@ -88,9 +89,10 @@ pub(crate) struct GlobSearchInputValue {
 }
 
 impl GlobSearchInputValue {
-    /// Every file under the base path when the model omitted `pattern`.
+    /// Every file under the base path when the model omitted `pattern` or left
+    /// it blank.
     pub(crate) fn pattern_or_default(&self) -> &str {
-        self.pattern.as_deref().unwrap_or("**/*")
+        self.pattern.as_deref().filter(|pattern| !pattern.trim().is_empty()).unwrap_or("**/*")
     }
 }
 
@@ -285,11 +287,7 @@ pub(crate) fn dispatch(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<WriteFileInput>(input).and_then(|inp| {
                     enforce_write_lease(ctx, &inp.path)?;
-                    run_write_file(
-                        &inp,
-                        enforcer,
-                        ctx,
-                    )
+                    run_write_file(&inp, enforcer, ctx)
                 })
             }),
         ),
@@ -297,11 +295,7 @@ pub(crate) fn dispatch(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<EditFileInput>(input).and_then(|inp| {
                     enforce_write_lease(ctx, &inp.path)?;
-                    run_edit_file(
-                        &inp,
-                        enforcer,
-                        ctx,
-                    )
+                    run_edit_file(&inp, enforcer, ctx)
                 })
             }),
         ),
@@ -320,9 +314,12 @@ pub(crate) fn dispatch(
         ),
         "glob_search" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
+                let rules = ctx.handed_on().rules();
+                let left_out = rules.left_out_of(name, &input.to_string());
                 from_value::<GlobSearchInputValue>(input).and_then(|input| {
                     run_glob_search(
                         &input,
+                        left_out,
                         enforcer,
                         ctx.session_permission_mode(),
                         ctx.workspace_root.as_deref(),
@@ -346,9 +343,12 @@ pub(crate) fn dispatch(
                          to `**/*`)."
                     )));
                 }
+                let rules = ctx.handed_on().rules();
+                let left_out = rules.left_out_of(name, &input.to_string());
                 from_value::<GrepSearchInput>(input).and_then(|input| {
                     run_grep_search(
                         &input,
+                        left_out,
                         enforcer,
                         ctx.session_permission_mode(),
                         ctx.workspace_root.as_deref(),
@@ -404,7 +404,8 @@ pub(crate) fn enforce_write_lease(ctx: &ToolContext, path: &str) -> Result<(), T
             reason: format!(
                 "file `{}` is being edited by another agent (owner `{}`, pid {}); \
                  coordinate or wait for it to finish instead of overwriting its in-flight changes \
-                 (lease guard is opt-in via ZO_WORKSPACE_GUARD).",
+                 (opt-in guard: ZO_WORKSPACE_GUARD=1 or the setting workspaceGuard.enabled turns it on; \
+                 ZO_WORKSPACE_GUARD=0 turns it off over either).",
                 holder.path, holder.owner, holder.pid
             ),
         }),
@@ -451,15 +452,11 @@ fn boundary_is_full_access(
 /// the canonical workspace root. Skipped when no workspace root is
 /// configured (tests, harness runs).
 pub(crate) fn additional_root_deny_check(ctx: &ToolContext, name: &str, input: &Value) -> Result<(), ToolError> {
-    let cwd = ctx.cwd.as_deref().or(ctx.workspace_root.as_deref()).unwrap_or_else(|| Path::new("."));
-    let config = runtime::ConfigLoader::default_for(cwd).load().map_err(|error| ToolError::PermissionDenied { tool:name.into(), reason:error.to_string() })?;
-    let mut canonical_input = input.clone();
-    if let Some(path) = input.get("path").and_then(Value::as_str) {
-        canonical_input["path"] = Value::String(ctx.resolved_workspace_path(path).to_string_lossy().into_owned());
-    }
-    let policy = runtime::PermissionPolicy::new(ctx.session_permission_mode().unwrap_or(PermissionMode::ReadOnly)).with_permission_rules(config.permission_rules());
-    if let Some(reason) = policy.deny_reason(name, &input.to_string()).or_else(|| policy.deny_reason(name, &canonical_input.to_string())) { return Err(ToolError::PermissionDenied { tool:name.into(),reason }); }
-    Ok(())
+    let cwd = ctx.cwd.as_deref().or(ctx.workspace_root.as_deref());
+    let config = runtime::ConfigLoader::default_for(cwd.unwrap_or_else(|| Path::new("."))).load().map_err(|error| ToolError::PermissionDenied { tool:name.into(), reason:error.to_string() })?;
+    let mode = ctx.session_permission_mode().unwrap_or(PermissionMode::ReadOnly);
+    let policy = runtime::PermissionPolicy::in_folder(mode, ctx.workspace_root.as_deref().or(cwd)).with_permission_rules(config.permission_rules());
+    policy.deny_reason(name, &input.to_string()).map_or(Ok(()), |reason| Err(ToolError::PermissionDenied { tool:name.into(), reason }))
 }
 
 pub(crate) fn enforce_workspace_boundary(
@@ -513,94 +510,6 @@ pub(crate) fn enforce_workspace_boundary(
     // `EnterWorktree` calls `set_current_dir` — a write could pass the check
     // against the root yet land in a different directory.
     Ok(Some(resolved))
-}
-
-/// Resolve `path` to the exact location `fs::write` will touch, so the workspace
-/// boundary check sees the true destination.
-///
-/// `fs::write` follows a symlink at the leaf to its target and resolves every
-/// symlink and `..` in the parent directories through the OS. So we follow a leaf
-/// symlink, one that leads to nothing yet as well, and `canonicalize` the deepest
-/// existing ancestor — which resolves intermediate symlinked directories and `..`
-/// segments soundly (lexical `..` collapsing is UNSOUND across a symlink: `ws/d/..`
-/// is `/` when `ws/d -> /outside`, not `ws`) — and re-append the missing tail (the
-/// file being created).
-///
-/// Until neither changes the path. One pass is not enough: a `..` that takes back
-/// a folder that is not there, or a file, leaves a path no pass has looked at, and
-/// `ws/new/../link` is `ws/link`, which may lead out of the workspace.
-pub(crate) fn resolve_for_boundary_check(path: &Path) -> std::path::PathBuf {
-    // Twice the links a system follows to open one file, and some.
-    const MOST_PASSES: usize = 128;
-    let mut current = path.to_path_buf();
-    for _ in 0..MOST_PASSES {
-        let next = match current.read_link() {
-            // A relative target starts from the link's own folder.
-            Ok(target) => current.parent().unwrap_or_else(|| Path::new("")).join(target),
-            Err(_) => lexically_normalize(&resolve_existing_ancestor(&current)),
-        };
-        // As text: two paths that differ by a `/.` or a slash at the end are equal.
-        if next.as_os_str() == current.as_os_str() {
-            return next;
-        }
-        current = next;
-    }
-    // Links in a circle, or more of them than any system follows: it opens nothing
-    // by this path either.
-    path.to_path_buf()
-}
-
-/// Collapse `.`/`..` segments in an already symlink-resolved path without
-/// touching the filesystem — used only to tidy the not-yet-created tail after
-/// [`resolve_existing_ancestor`] has canonicalized the existing prefix. Applying
-/// it to a path whose prefix is canonical is sound (no symlink for `..` to cross).
-fn lexically_normalize(path: &Path) -> std::path::PathBuf {
-    use std::path::{Component, PathBuf};
-    let mut lexical = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                if !lexical.pop() {
-                    lexical.push(Component::ParentDir);
-                }
-            }
-            Component::CurDir => {}
-            other => lexical.push(other.as_os_str()),
-        }
-    }
-    lexical
-}
-
-/// Canonicalize the deepest existing ancestor of `path` (resolving symlinks and
-/// `..` in the existing prefix the way the OS does), then re-append the missing
-/// tail. `symlink_metadata` (lstat) marks the boundary between the existing prefix
-/// and the not-yet-created tail so a dangling leaf is not mistaken for a plain
-/// missing component.
-fn resolve_existing_ancestor(path: &Path) -> std::path::PathBuf {
-    let mut current = path.to_path_buf();
-    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
-    while current.symlink_metadata().is_err() {
-        match current.file_name() {
-            Some(name) => {
-                suffix.push(name.to_owned());
-                if !current.pop() {
-                    break;
-                }
-            }
-            None => break,
-        }
-    }
-    if current.as_os_str().is_empty() {
-        return path.to_path_buf();
-    }
-    // `canonicalize` resolves intermediate symlinked dirs and `..` soundly; on an
-    // unresolvable prefix (e.g. a symlink cycle → `ELOOP`) fall back to the lstat'd
-    // prefix, which stays put rather than inventing an out-of-tree path.
-    let mut resolved = current.canonicalize().unwrap_or(current);
-    for name in suffix.into_iter().rev() {
-        resolved.push(name);
-    }
-    resolved
 }
 
 /// Resolve a relative tool path against the per-agent working directory.
@@ -727,8 +636,7 @@ pub(crate) fn stage_image(
     // deliberately *not* confined to the workspace boundary: OCR/screenshot
     // images routinely live in `/tmp` and other scratch dirs, so any readable
     // path must be stageable for the model to see.
-    let target = resolve_against_cwd(&input.path, ctx.cwd.as_deref())
-        .map_or_else(|| input.path.clone(), |p| p.to_string_lossy().into_owned());
+    let target = ctx.resolved_workspace_path(&input.path).to_string_lossy().into_owned();
     let bytes = std::fs::read(&target)
         .map_err(|error| ToolError::Execution(format!("read_image: {target}: {error}")))?;
     let media_type = sniff_image_mime(&bytes).ok_or_else(|| {
@@ -1599,6 +1507,7 @@ fn resolve_search_base_path(
 
 pub(crate) fn run_glob_search(
     input: &GlobSearchInputValue,
+    left_out: impl Fn(&Path) -> bool,
     enforcer: Option<&PermissionEnforcer>,
     session_mode: Option<PermissionMode>,
     workspace_root: Option<&Path>,
@@ -1611,11 +1520,12 @@ pub(crate) fn run_glob_search(
         workspace_root,
         cwd,
     )?;
-    to_pretty_json(glob_search(input.pattern_or_default(), path.as_deref())?)
+    to_pretty_json(glob_search(input.pattern_or_default(), path.as_deref(), left_out)?)
 }
 
 pub(crate) fn run_grep_search(
     input: &GrepSearchInput,
+    left_out: impl Fn(&Path) -> bool,
     enforcer: Option<&PermissionEnforcer>,
     session_mode: Option<PermissionMode>,
     workspace_root: Option<&Path>,
@@ -1629,7 +1539,7 @@ pub(crate) fn run_grep_search(
         workspace_root,
         cwd,
     )?;
-    to_pretty_json(grep_search(&input)?)
+    to_pretty_json(grep_search(&input, left_out)?)
 }
 
 #[cfg(test)]
@@ -1894,6 +1804,19 @@ mod read_image_tests {
             1,
             "exactly one image staged",
         );
+        let _ = std::fs::remove_file(&image);
+    }
+
+    /// A picture is looked for where every other file is, in the session's folder,
+    /// and not in the one the process stands in.
+    #[test]
+    fn read_image_reads_a_relative_path_from_the_workspace() {
+        let image = temp_file("relative-pixel-png", PNG_1X1);
+        let folder = image.parent().expect("a folder");
+        let name = image.file_name().expect("a name").to_string_lossy().into_owned();
+        let ctx = crate::tests::tool_context_outside_cwd_windows().with_workspace_root(folder);
+        let out = run_read_image(&ReadImageInput { path: name }, &ctx).expect("the picture in the workspace");
+        assert!(out.contains("image/png"), "summary: {out}");
         let _ = std::fs::remove_file(&image);
     }
 
@@ -2163,6 +2086,28 @@ mod boundary_tests {
     }
 
     #[test]
+    fn a_file_stays_read_when_another_model_takes_the_conversation_over() {
+        let workspace = temp_dir("reads-carried");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let file = workspace.join("read.txt");
+        std::fs::write(&file, "as it was read").expect("seed");
+        let path = file.to_string_lossy().to_string();
+        let before = context(Some(&workspace));
+        record_file_observation(&before.file_reads, &path);
+
+        let after = context(Some(&workspace));
+        after.copy_workspace_checkpoint_state_from(&before);
+        let untouched = enforce_read_before_write(&after.file_reads, "write_file", &path);
+        std::fs::write(&file, "changed by the person since").expect("change");
+        let changed = enforce_read_before_write(&after.file_reads, "write_file", &path);
+        let _ = std::fs::remove_dir_all(&workspace);
+
+        assert!(untouched.is_ok(), "{untouched:?}");
+        let refused = changed.expect_err("the file is not the one that was read");
+        assert!(refused.to_string().contains("has changed on disk"), "{refused}");
+    }
+
+    #[test]
     fn a_restored_file_must_be_read_again_before_it_is_written() {
         let workspace = temp_dir("restore-forgets-reads");
         std::fs::create_dir_all(&workspace).expect("workspace dir");
@@ -2242,12 +2187,9 @@ mod boundary_tests {
     /// bare policy asks full access of every tool it was not told of, and
     /// would turn a patch away at its first operation — before the boundary
     /// or a rule was ever asked about a later one.
-    fn session_enforcer(denied: &[&str]) -> PermissionEnforcer {
-        let rules = runtime::RuntimePermissionRuleConfig::new(
-            Vec::new(),
-            denied.iter().map(|rule| (*rule).to_string()).collect(),
-            Vec::new(),
-        );
+    fn session_enforcer(rules: &[&str]) -> PermissionEnforcer {
+        let rules = runtime::RuntimePermissionRuleConfig::default()
+            .with_rules(rules.iter().map(|rule| (*rule).to_string()).collect());
         let policy = crate::mvp_tool_specs()
             .iter()
             .fold(PermissionPolicy::new(PermissionMode::WorkspaceWrite), |policy, spec| {
@@ -2310,7 +2252,7 @@ mod boundary_tests {
         let secret = workspace.join(".env");
         std::fs::write(&notes, "one\n").expect("seed notes");
         std::fs::write(&secret, "TOKEN=1\n").expect("seed secret");
-        let enforcer = session_enforcer(&["edit_file(*.env)"]);
+        let enforcer = session_enforcer(&["edit_file(*.env)=deny"]);
         let ctx = context(Some(&workspace));
         let twice = format!(
             "*** Update File: {0}\n-one\n+ONE\n*** Update File: {0}\n-ONE\n+1\n",
@@ -2347,7 +2289,7 @@ mod boundary_tests {
         let notes = workspace.join("notes.txt");
         std::fs::write(&secret, "HOST=db\nTOKEN=s3cret-value\nPORT=5432\n").expect("seed secret");
         std::fs::write(&notes, "HOST=db\nTOKEN=plain-value\nPORT=5432\n").expect("seed notes");
-        let enforcer = session_enforcer(&["read_file(*.env)"]);
+        let enforcer = session_enforcer(&["read_file(*.env)=deny", "edit_file=allow"]);
         let ctx = context(Some(&workspace));
         let nearly = |path: &std::path::Path| {
             format!(
@@ -2378,7 +2320,7 @@ mod boundary_tests {
     fn an_edit_refusal_does_not_quote_a_file_the_session_may_not_read() {
         let workspace = temp_dir("quote-edit-ws");
         std::fs::create_dir_all(&workspace).expect("workspace dir");
-        let enforcer = session_enforcer(&["read_file(*.env)"]);
+        let enforcer = session_enforcer(&["read_file(*.env)=deny", "edit_file=allow"]);
         let ctx = context(Some(&workspace));
         let edit = |path: &std::path::Path, old: &str, new: &str| {
             run_edit_file(
@@ -2527,58 +2469,6 @@ mod boundary_tests {
         );
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&outside_dir);
-    }
-
-    /// Every path of up to three steps over a workspace with links that lead out of
-    /// it, against the system itself: what it opens by the path is what the resolver
-    /// names, and what the resolver names has no link left on its way.
-    #[test]
-    #[cfg(unix)]
-    fn a_path_is_resolved_to_the_file_the_system_opens() {
-        const STEPS: [&str; 12] = ["..", ".", "", "new", "file", "dir", "out", "to-file", "to-new", "loop", "by-dir", "by-new"];
-        let base = temp_dir("resolved-paths");
-        std::fs::create_dir_all(base.join("ws/dir")).expect("workspace dir");
-        std::fs::create_dir_all(base.join("outside/dir")).expect("outside dir");
-        let base = base.canonicalize().expect("real path");
-        let workspace = base.join("ws");
-        for file in ["ws/file", "ws/dir/file", "outside/file"] {
-            std::fs::write(base.join(file), "x").expect("file");
-        }
-        for (link, to) in [
-            ("out", "../outside"),
-            ("to-file", "../outside/file"),
-            ("to-new", "../outside/new"),
-            ("loop", "loop"),
-            ("by-dir", "dir/../to-file"),
-            ("by-new", "new/../to-new"),
-        ] {
-            std::os::unix::fs::symlink(to, workspace.join(link)).expect("link");
-        }
-
-        let mut paths = vec![workspace.clone()];
-        let mut from = 0;
-        for _ in 0..3 {
-            let longer: Vec<_> = paths[from..].iter().flat_map(|path| STEPS.map(|step| path.join(step))).collect();
-            from = paths.len();
-            paths.extend(longer);
-        }
-        for path in paths {
-            let resolved = super::resolve_for_boundary_check(&path);
-            if let Ok(opened) = path.canonicalize() {
-                assert_eq!(resolved, opened, "{}", path.display());
-            }
-            let there = resolved.ancestors().find(|place| place.symlink_metadata().is_ok()).expect("a folder that is there");
-            match there.canonicalize() {
-                Ok(real) => assert_eq!(real, there, "a link is left in {} for {}", resolved.display(), path.display()),
-                Err(_) => assert!(
-                    std::fs::OpenOptions::new().append(true).create(true).open(&resolved).is_err(),
-                    "{} is written through a link for {}",
-                    resolved.display(),
-                    path.display()
-                ),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A step into a folder that is not there and back leaves the link behind it
@@ -2941,6 +2831,7 @@ mod boundary_tests {
         let enforcer = workspace_write_enforcer();
         let denied = run_grep_search(
             &input(&sibling),
+            |_| false,
             Some(&enforcer),
             None,
             Some(&workspace),
@@ -2953,6 +2844,7 @@ mod boundary_tests {
 
         let inside = run_grep_search(
             &input(&workspace),
+            |_| false,
             Some(&enforcer),
             None,
             Some(&workspace),
@@ -2964,6 +2856,7 @@ mod boundary_tests {
         let full_access = danger_full_access_enforcer();
         let outside = run_grep_search(
             &input(&sibling),
+            |_| false,
             Some(&full_access),
             None,
             Some(&workspace),
@@ -2974,6 +2867,30 @@ mod boundary_tests {
 
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&sibling);
+    }
+
+    /// The main conversation has judged the search, not each file it comes to. Its tools
+    /// know the rules by what they hand on to a helper.
+    #[test]
+    fn a_search_shows_no_file_the_person_refuses_to_have_read() {
+        let workspace = temp_dir("search-refused-ws");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        std::fs::write(workspace.join("app.txt"), "TOKEN is read here\n").expect("app.txt");
+        std::fs::write(workspace.join("secret.txt"), "TOKEN=s3cret-value\n").expect("secret.txt");
+        let rules = runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec!["Read(secret.txt)".to_string()], Vec::new());
+        let ctx = context(Some(&workspace)).with_handed_on(crate::HandedOn {
+            permission_rules: vec![(workspace.clone(), rules)],
+            ..Default::default()
+        });
+        for (tool, input) in [
+            ("grep_search", serde_json::json!({ "pattern": "TOKEN", "path": &workspace, "output_mode": "content" })),
+            ("glob_search", serde_json::json!({ "pattern": "*.txt", "path": &workspace })),
+        ] {
+            let found = super::dispatch(&ctx, None, tool, &input).expect("a file tool").expect("an answer");
+            assert!(found.contains("app.txt") && found.contains("left out by a permission rule"), "{tool}: {found}");
+            assert!(!found.contains("secret.txt") && !found.contains("s3cret"), "{tool}: {found}");
+        }
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 
     #[test]
@@ -3412,6 +3329,15 @@ mod search_input_tests {
         let input: GlobSearchInputValue =
             from_value(&json!({"path": "src"})).expect("path-only glob input parses");
         assert_eq!(input.pattern_or_default(), "**/*");
+    }
+
+    #[test]
+    fn a_blank_glob_pattern_is_an_omitted_one() {
+        for blank in ["", " "] {
+            let input: GlobSearchInputValue =
+                from_value(&json!({"path": "src", "pattern": blank})).expect("parses");
+            assert_eq!(input.pattern_or_default(), "**/*", "blank: {blank:?}");
+        }
     }
 
     #[test]

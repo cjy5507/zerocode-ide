@@ -27,11 +27,13 @@ const RUNS_THE_NEXT_COMMAND: &[&str] = &[
     "command",
     "exec",
     "builtin",
-    "gtimeout",
     "watch",
     "flock",
     "caffeinate",
     "busybox",
+    "arch",
+    "script",
+    "sandbox-exec",
 ];
 
 /// bash's long options that hold a `c`, an `o` or an `s`: it takes them with
@@ -84,6 +86,24 @@ pub(super) trait Walker {
         upstream: &[Command],
         fed: bool,
     );
+
+    /// The programs of `command` come next, fed by the commands `upstream`.
+    /// `handed`: it stands in a script a shell is handed, or in a piece of a
+    /// text the shells may read apart.
+    fn command(&mut self, _command: &Command, _upstream: &[Command], _handed: bool) {}
+
+    /// `words` start what the walk goes on to: the program behind a wrapper or
+    /// a `find -exec`, a script file, or a `script` the shell is handed.
+    fn starts(&mut self, _words: &[Word], _script: bool) {}
+
+    /// `words` are the file a shell is told to run, and its arguments.
+    fn file(&mut self, _words: &[Word]) {}
+
+    /// The shells may read a text apart ([`Script::unsure`]).
+    fn unsure(&mut self) {}
+
+    /// The pieces of such a text are read next, or have been read.
+    fn pieces(&mut self, _next: bool) {}
 }
 
 /// Walk `command` with `walker`, when it is worth reading.
@@ -130,14 +150,19 @@ impl<W: Walker> Walk<'_, W> {
     fn text(&mut self, text: &str, depth: usize) {
         let script = script::read(text);
         self.script(&script, depth);
+        if script.unsure {
+            self.walker.unsure();
+        }
         if script.unsure && !self.pieces {
             self.pieces = true;
+            self.walker.pieces(true);
             for piece in split_command_segments(text) {
                 if self.walker.worth_reading(piece) {
                     self.script(&script::read(piece), depth + 1);
                 }
             }
             self.pieces = false;
+            self.walker.pieces(false);
         }
     }
 
@@ -151,6 +176,7 @@ impl<W: Walker> Walk<'_, W> {
                 for nested in command.scripts() {
                     self.script(nested, depth);
                 }
+                self.walker.command(command, &pipeline[..at], depth > 0);
                 self.step(&command.words, command, &pipeline[..at], depth, inside);
             }
         }
@@ -177,7 +203,11 @@ impl<W: Walker> Walk<'_, W> {
                 words = args;
                 continue;
             }
-            let program = program_name(&first.text);
+            let program = match program_name(&first.text) {
+                // As Homebrew names the programs of GNU.
+                name if name.strip_prefix('g').is_some_and(is_gnu_wrapper) => name[1..].to_string(),
+                name => name,
+            };
             // The reader takes a `time` off as a keyword, and leaves its options.
             let option = first.text.starts_with('-') && first.text != "-";
             let rest = if option {
@@ -191,18 +221,24 @@ impl<W: Walker> Walk<'_, W> {
                 if program == "env"
                     && let Some(text) = split_string(options, rest)
                 {
+                    self.walker.starts(words, true);
                     self.run_text(&text, false, depth);
                     break;
                 }
                 fed |= program == "xargs";
                 self.hungry |= program == "xargs" && options.iter().any(replaces);
                 if !rest.is_empty() || !(fed || matches!(program.as_str(), "sudo" | "doas")) {
+                    self.walker.starts(words, false);
                     words = rest;
                     wrapped = true;
                     continue;
                 }
                 // `sudo -s` starts a shell, and `xargs env` what it reads.
                 script = Some(ShellScript::Input);
+            }
+            if script.is_some() || program == "eval" {
+                self.walker
+                    .starts(words, !matches!(script, Some(ShellScript::File(_))));
             }
             let text = match script {
                 Some(ShellScript::Text(word)) => Some((word.text.clone(), word.expands())),
@@ -213,7 +249,10 @@ impl<W: Walker> Walk<'_, W> {
                     }
                     Some((String::new(), true))
                 }
-                Some(ShellScript::File) => break,
+                Some(ShellScript::File(words)) => {
+                    self.walker.file(words);
+                    break;
+                }
                 None if program == "eval" => Some((
                     letters(args, " ").trim_start_matches("-- ").to_string(),
                     args.iter().any(Word::expands),
@@ -230,9 +269,14 @@ impl<W: Walker> Walk<'_, W> {
             }
             if wrapped && first.text.contains(char::is_whitespace) {
                 // `flock f -c 'kill 1'`, `watch 'kill 1'`.
+                self.walker.starts(words, true);
                 self.run_text(&letters(words, " "), false, depth);
             }
-            for words in started_by(&program, args) {
+            let started = started_by(&program, args);
+            if !started.is_empty() {
+                self.walker.starts(words, false);
+            }
+            for words in started {
                 self.hungry |= fed && words.is_empty();
                 if depth < MAX_STRING_DEPTH {
                     self.step(words, command, upstream, depth + 1, inside);
@@ -499,13 +543,21 @@ pub(super) fn after_wrapper<'w>(program: &str, args: &'w [Word]) -> Option<&'w [
         }
         at += 1;
     }
-    // The first operand is always the time (`.5`, `${T}s`) or the lock, unless
-    // that was filled in.
-    if matches!(program, "timeout" | "gtimeout" | "flock") {
+    // The first operand is always the time (`.5`, `${T}s`), the lock or the
+    // file written, unless that was filled in.
+    if matches!(program, "timeout" | "flock" | "script") {
         let next = args.get(at).map_or("", |word| word.text.as_str());
         at += usize::from(!filled || next.starts_with(|c: char| c.is_ascii_digit() || c == '.'));
     }
     Some(args.get(at..).unwrap_or_default())
+}
+
+/// Whether `name` is a wrapper that comes with GNU's tools.
+fn is_gnu_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "timeout" | "nice" | "nohup" | "stdbuf" | "env" | "xargs" | "time"
+    )
 }
 
 /// The options of a wrapper that take a value: the short ones' letters, and
@@ -542,10 +594,13 @@ fn value_options(wrapper: &str) -> (&'static str, &'static [&'static str]) {
         ),
         "nice" => ("n", &["adjustment"]),
         "ionice" => ("cnpPu", &["class", "classdata", "pid"]),
-        "timeout" | "gtimeout" => ("sk", &["signal", "kill-after"]),
+        "timeout" => ("sk", &["signal", "kill-after"]),
         "watch" => ("nq", &["interval", "equexit"]),
         "flock" => ("wE", &["timeout", "wait", "conflict-exit-code"]),
         "caffeinate" => ("tw", &[]),
+        "arch" => ("he", &[]),
+        "script" => ("tF", &[]),
+        "sandbox-exec" => ("fnpD", &[]),
         "stdbuf" => ("ioe", &["input", "output", "error"]),
         "env" => ("uCP", &["unset", "chdir"]),
         "time" => ("fo", &["format", "output"]),
@@ -575,8 +630,8 @@ enum ShellScript<'w> {
     /// `bash "$X"`: a file named at run time, or its input when that is
     /// nothing.
     FilledIn,
-    /// A file.
-    File,
+    /// A file, and its arguments.
+    File(&'w [Word]),
 }
 
 /// Where `program`, handed `args`, finds the script it runs, when it is a
@@ -619,7 +674,7 @@ fn shell_script<'w>(program: &str, args: &'w [Word]) -> Option<ShellScript<'w>> 
         return Some(if filled {
             ShellScript::FilledIn
         } else {
-            ShellScript::File
+            ShellScript::File(&args[at - 1..])
         });
     }
     Some(if filled {

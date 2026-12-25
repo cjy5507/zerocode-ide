@@ -877,7 +877,7 @@ fn read_settings(path: &Path) -> JevSettings {
 fn read_settings_root(path: &Path) -> Value {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|text| core_types::json::settings_value(&text).ok())
         .unwrap_or(Value::Null)
 }
 

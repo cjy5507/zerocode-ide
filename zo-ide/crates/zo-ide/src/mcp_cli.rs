@@ -64,7 +64,8 @@ zo mcp logout <name> [--cwd <dir>]
 
   `login` runs the OAuth flow for a remote server (inside the ZeroCode window
   the consent page opens in the window's own browser, where the person is
-  already signed in) and `logout` forgets that server's token.
+  already signed in) and `logout` forgets that server's token and the client
+  zo registered with it.
 ";
 
 /// The name of the window's browser door, at the head of every pane's `PATH`.
@@ -138,7 +139,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Report, String> {
         // deliberately makes no connection or login claim.
         ConfigLoader::default_for(&cwd).load().map_err(|error| error.to_string())?;
         let report = crate::doctor::diagnose(&cwd);
-        let findings: Vec<_> = report.findings.into_iter().filter(|row| row.label.contains("MCP")).collect();
+        let findings: Vec<_> = report.findings.into_iter().filter(|row| matches!(row.label.as_str(), "Settings" | "MCP")).collect();
         if let Some(failed) = findings.iter().find(|row| row.status == crate::doctor::Status::Fail) { return Err(failed.value.clone()); }
         let text = if request.json {
             serde_json::json!({"scope":"configuration", "connection_tested":false,"findings":findings.iter().map(|row|serde_json::json!({"label":row.label,"status":format!("{:?}",row.status),"detail":row.value})).collect::<Vec<_>>()}).to_string()
@@ -157,7 +158,18 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Report, String> {
 /// of its own rather than reaching into the person's `~/.zo/credentials.json`.
 trait TokenStore {
     fn names(&self) -> Result<BTreeSet<String>, String>;
+    /// What the server `name` gave at `url`.
+    fn held_for(&self, name: &str, url: &str) -> Result<SignIn, String>;
     fn forget(&self, name: &str) -> Result<(), String>;
+}
+
+/// What is stored of the sign-in to one server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignIn {
+    None,
+    Token,
+    /// A token that is no longer sent, with nothing to refresh it with.
+    Expired,
 }
 
 struct CredentialFile;
@@ -166,6 +178,18 @@ impl TokenStore for CredentialFile {
     fn names(&self) -> Result<BTreeSet<String>, String> {
         runtime::list_mcp_oauth_servers()
             .map(|names| names.into_iter().collect())
+            .map_err(|error| format!("could not read the stored MCP tokens: {error}"))
+    }
+
+    fn held_for(&self, name: &str, url: &str) -> Result<SignIn, String> {
+        runtime::load_mcp_oauth_token(name, url)
+            .map(|token| match token {
+                None => SignIn::None,
+                Some(token) if token.refresh_token.is_none() && runtime::is_mcp_token_expired(&token) => {
+                    SignIn::Expired
+                }
+                Some(_) => SignIn::Token,
+            })
             .map_err(|error| format!("could not read the stored MCP tokens: {error}"))
     }
 
@@ -342,12 +366,12 @@ fn answer(
 ) -> Result<Report, String> {
     match &request.verb {
         Verb::List => {
-            let rows = rows(&load(loader)?, &tokens.names()?);
+            let rows = rows(&load(loader)?, tokens)?;
             Ok(render(request.json, &list_json(&rows), || list_text(&rows)))
         }
         Verb::Get { name } => {
             let config = load(loader)?;
-            let row = rows(&config, &tokens.names()?)
+            let row = rows(&config, tokens)?
                 .into_iter()
                 .find(|row| row.name == *name)
                 .ok_or_else(|| unknown_server(name, &config))?;
@@ -393,8 +417,9 @@ fn unknown_server(name: &str, config: &RuntimeConfig) -> String {
 
 // --- reading -----------------------------------------------------------
 
-/// One server as this CLI reports it: what the loader knows, plus whether a
-/// token is stored for it. Never a value out of `env` or `headers`.
+/// One server as this CLI reports it: what the loader knows, plus what is
+/// stored of the sign-in at its address. Never a value out of `env` or
+/// `headers`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     name: String,
@@ -403,33 +428,38 @@ struct Row {
     config: Option<McpServerConfig>,
     /// The document that declared a gated server, and why it is not loaded.
     gated_by: Option<PathBuf>,
-    authenticated: bool,
+    sign_in: SignIn,
 }
 
-fn rows(config: &RuntimeConfig, authenticated: &BTreeSet<String>) -> Vec<Row> {
-    let mut rows: Vec<Row> = config
-        .mcp()
-        .servers()
-        .iter()
-        .map(|(name, scoped)| Row {
+fn rows(config: &RuntimeConfig, tokens: &dyn TokenStore) -> Result<Vec<Row>, String> {
+    let mut rows = Vec::new();
+    for (name, scoped) in config.mcp().servers() {
+        let sign_in = match &scoped.config {
+            McpServerConfig::Sse(remote) | McpServerConfig::Http(remote) => {
+                tokens.held_for(name, &remote.url)?
+            }
+            _ => SignIn::None,
+        };
+        rows.push(Row {
             name: name.clone(),
             scope: scoped.scope,
             config: Some(scoped.config.clone()),
             gated_by: None,
-            authenticated: authenticated.contains(name),
-        })
-        .collect();
+            sign_in,
+        });
+    }
     rows.extend(config.mcp().untrusted_project_servers().iter().map(|entry| {
         Row {
             name: entry.name.clone(),
             scope: ConfigSource::Project,
             config: None,
             gated_by: Some(entry.path.clone()),
-            authenticated: authenticated.contains(&entry.name),
+            // Its address was not read, and it is sent no request.
+            sign_in: SignIn::None,
         }
     }));
     rows.sort_by(|left, right| left.name.cmp(&right.name));
-    rows
+    Ok(rows)
 }
 
 const fn scope_label(scope: ConfigSource) -> &'static str {
@@ -500,7 +530,7 @@ fn row_json(row: &Row) -> Value {
         "name": row.name,
         "scope": scope_label(row.scope),
         "trusted": row.config.is_some(),
-        "authenticated": row.authenticated,
+        "authenticated": row.sign_in == SignIn::Token,
     });
     if let Some(path) = &row.gated_by {
         value["gatedBy"] = json!(path.display().to_string());
@@ -552,7 +582,11 @@ fn list_text(rows: &[Row]) -> String {
             row.name,
             transport,
             scope_label(row.scope),
-            if row.authenticated { "token" } else { "—" },
+            match row.sign_in {
+                SignIn::None => "—",
+                SignIn::Token => "token",
+                SignIn::Expired => "expired",
+            },
             where_
         );
     }
@@ -602,10 +636,10 @@ fn row_text(row: &Row) -> String {
         out,
         "{:<12} {}",
         "auth",
-        if row.authenticated {
-            "token stored"
-        } else {
-            "no token stored"
+        match row.sign_in {
+            SignIn::None => "no token stored".to_string(),
+            SignIn::Token => "token stored".to_string(),
+            SignIn::Expired => format!("token expired — sign in with `zo mcp login {}`", row.name),
         }
     );
     let (env, headers) = secret_keys(config);
@@ -838,6 +872,7 @@ fn server_from_spec(name: &str, spec: &AddSpec) -> Result<McpServerConfig, Strin
         headers: spec.headers.clone(),
         headers_helper: None,
         oauth: None,
+        tool_call_timeout_ms: None,
     };
     Ok(match transport {
         McpTransport::Sse => McpServerConfig::Sse(remote),
@@ -845,6 +880,7 @@ fn server_from_spec(name: &str, spec: &AddSpec) -> Result<McpServerConfig, Strin
             url: remote.url,
             headers: remote.headers,
             headers_helper: None,
+            tool_call_timeout_ms: None,
         }),
         _ => McpServerConfig::Http(remote),
     })

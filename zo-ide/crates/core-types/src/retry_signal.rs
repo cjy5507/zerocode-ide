@@ -98,6 +98,12 @@ impl RetrySignal {
     }
 }
 
+/// Whether `text` holds `code` as a word of its own. The same digits inside a
+/// request id or a longer number are no status.
+fn names_status(text: &str, code: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word == code)
+}
+
 /// True when the lowercased error text says **this account's** window is
 /// squeezed: HTTP 429, or "rate limit" / "too many requests" wording.
 ///
@@ -107,7 +113,7 @@ impl RetrySignal {
 /// [`classify_error_text`], which lowercases once and reuses the result).
 #[must_use]
 pub fn is_account_rate_limit_text(lower: &str) -> bool {
-    lower.contains("429")
+    names_status(lower, "429")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
@@ -134,7 +140,7 @@ pub fn is_usage_limit_text(lower: &str) -> bool {
 /// `lower` MUST already be ASCII-lowercased by the caller.
 #[must_use]
 pub fn is_overloaded_text(lower: &str) -> bool {
-    lower.contains("529") || lower.contains("overloaded")
+    names_status(lower, "529") || lower.contains("overloaded")
 }
 
 /// True when the lowercased error text carries *either* capacity signal — the
@@ -288,17 +294,9 @@ pub fn network_outage_address(message: &str) -> Option<(String, u16)> {
 /// `lower` MUST already be ASCII-lowercased by the caller.
 #[must_use]
 pub fn is_transient_text(lower: &str) -> bool {
-    lower.contains("500")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
-        || lower.contains("520")
-        || lower.contains("521")
-        || lower.contains("522")
-        || lower.contains("523")
-        || lower.contains("524")
-        || lower.contains("525")
-        || lower.contains("526")
+    ["500", "502", "503", "504", "520", "521", "522", "523", "524", "525", "526"]
+        .iter()
+        .any(|code| names_status(lower, code))
         || lower.contains("connection reset")
         || lower.contains("connection refused")
         || lower.contains("connection closed")
@@ -337,7 +335,7 @@ pub fn is_transient_text(lower: &str) -> bool {
 /// counts as retryable.
 ///
 /// It answers a different question than [`is_transient_text`]. That one decides
-/// whether to *retry*, so a loose match on "500" anywhere costs at most one more
+/// whether to *retry*, so a loose match on any "500" costs at most one more
 /// attempt. This one decides whether to *change the model* once the retries are
 /// spent — a lighter tier answers a server that dropped this request and nothing
 /// else — so it is anchored on the two shapes `api::ApiError` displays. An HTTP
@@ -392,7 +390,7 @@ pub fn is_server_fault(error_message: &str) -> bool {
 /// throttle, restoring the 300 s budget and the 120 s account cool-down the
 /// scope split exists to prevent (caught by live-firing the real binary, not by
 /// the unit tests, which classified the bare head). The retry-exhaustion hint
-/// ("Rate limited. Try: …") carried the same hazard before that.
+/// ("Rate limited. …") carried the same hazard before that.
 pub const HINT_SEPARATOR: &str = "\n\n  ";
 
 /// The machine-readable head of an error string: everything before the first
@@ -422,8 +420,8 @@ pub fn classify_error_text(error_message: &str) -> RetrySignal {
     // A body that was refused for its SIZE — or for its TEXT by a gateway's
     // content filter — is deterministic: the same bytes will be refused again,
     // so this must never fall through to the transient or rate-limit arms and
-    // burn a retry budget on an identical request (a request id's digits can
-    // spell `520` and look transient). The structured API layer classifies them
+    // burn a retry budget on an identical request, whatever status it came
+    // with. The structured API layer classifies them
     // as `ContextOverflow` / `ContentRefused` and changes the request before
     // re-sending; this flattened-text path has no such lever, so `Fatal` is the
     // honest answer.
@@ -969,6 +967,25 @@ mod tests {
                 "{msg:?} must not be charged to this account's window"
             );
         }
+    }
+
+    /// A server's fault whose request id holds the digits of a status is still
+    /// the server's fault, and a relay that names the status is still read.
+    #[test]
+    fn the_digits_of_a_request_id_are_no_status() {
+        for id in ["req_4291", "8c429f", "req_5290"] {
+            let text = format!("api returned 500 Internal Server Error: failed ({id})");
+            assert_eq!(classify_error_text(&text), RetrySignal::Transient, "{text}");
+        }
+        for id in ["req_5001", "8c503f", "req_5201"] {
+            let text = format!("api returned 400 Bad Request (invalid_request_error): failed ({id})");
+            assert_eq!(classify_error_text(&text), RetrySignal::Fatal, "{text}");
+        }
+        for text in ["upstream answered: status: 503", r#"{"error":{"code":502,"message":"failed"}}"#] {
+            assert_eq!(classify_error_text(text), RetrySignal::Transient, "{text}");
+        }
+        assert_eq!(classify_error_text("upstream answered: status 429"), RetrySignal::RateLimit);
+        assert_eq!(classify_error_text("upstream error (529)"), RetrySignal::Overloaded);
     }
 
     /// Both vocabularies in one string resolves to the account window: swapping

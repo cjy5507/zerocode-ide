@@ -33,7 +33,7 @@ async fn e2e_context_in_the_tui_shows_what_fills_the_window() {
     for row in BREAKDOWN_ROWS {
         assert!(rows.iter().any(|line| line.contains(row)), "/context lacks {row}: {rows:#?}");
     }
-    assert!(!rows.iter().any(|line| line.contains("is not in zo")), "{rows:#?}");
+    assert!(!rows.iter().any(|line| line.contains(strings::UNRECOGNIZED_COMMAND)), "{rows:#?}");
     assert!(service.request_bodies().await.is_empty(), "/context asked the model");
     let _ = run.finish();
 }
@@ -49,7 +49,7 @@ async fn e2e_context_in_the_pipe_prints_what_fills_the_window() {
         &layout.state,
         service.base_url(),
         &["--plain", "--permission-mode", "danger-full-access"],
-        b"/context\n/exit\n",
+        b"/context\n",
     )
     .expect("run zo in pipe mode");
     assert!(output.status.success(), "pipe exited with {:?}", output.status);
@@ -102,11 +102,11 @@ async fn e2e_plan_off_approves_the_plan_the_card_shows() {
     run.send(b"/plan off\r").expect("send /plan off");
     run.wait_until(at, TEST_TIMEOUT, |bytes| {
         let text = String::from_utf8_lossy(bytes);
-        text.contains("is not in zo") || text.contains("Plan mode off")
+        text.contains(strings::UNRECOGNIZED_COMMAND) || text.contains("Plan mode off")
     });
     wait_until_quiet(&run, Duration::from_millis(250), TEST_TIMEOUT);
     let after = String::from_utf8_lossy(&run.snapshot_output()[at..]).to_string();
-    assert!(!after.contains("is not in zo"), "/plan off is not a zo command: {}", after.replace('\u{1b}', "\\e"));
+    assert!(!after.contains(strings::UNRECOGNIZED_COMMAND), "/plan off is not a zo command: {}", after.replace('\u{1b}', "\\e"));
     assert!(!footer_row_one(&run).contains("Plan mode"), "plan mode stayed on: {}", footer_row_one(&run));
 
     let at = run.output_len();

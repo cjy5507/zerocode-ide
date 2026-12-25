@@ -41,13 +41,6 @@ pub(crate) struct SkillSearchInput {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct SkillLoadInput {
-    /// The skills to load, by name. Case and separators are ignored, and a
-    /// name nothing answers to comes back with the closest names.
-    pub names: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
 pub(crate) struct SkillDistillInput {
     pub slug: String,
     pub description: String,
@@ -76,9 +69,10 @@ pub(crate) enum SkillReviewAction {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct SkillOutput {
+    /// The skill by its catalog name, however the call spelled it, with the
+    /// range the call asked for behind it.
     pub(crate) skill: String,
-    /// The catalog's own name of the skill, however the call spelled it. The
-    /// answer does not carry it.
+    /// The catalog name alone. The answer does not carry it.
     #[serde(skip)]
     pub(crate) name: String,
     pub(crate) path: String,
@@ -91,7 +85,7 @@ pub(crate) struct SkillOutput {
     pub(crate) prompt: String,
 }
 
-/// One skill a search or a load handed back whole.
+/// One skill a search handed back whole.
 #[derive(Debug, Serialize)]
 pub(crate) struct LoadedSkill {
     pub(crate) skill: String,
@@ -99,8 +93,8 @@ pub(crate) struct LoadedSkill {
     pub(crate) description: Option<String>,
     /// Which trusted source it was loaded from.
     pub(crate) origin: String,
-    /// Where the judgment put it on 0 to 1, and how sure it was. Absent on a
-    /// `skill_load`, which asks nothing.
+    /// Where the ranking put it on 0 to 1, and how sure the judgment was;
+    /// that is absent when the word match ranked it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reading: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,19 +103,12 @@ pub(crate) struct LoadedSkill {
 }
 
 /// A skill a search ranked among the best but did not hand back whole: its
-/// name, its description and its reading. `skill_load` reads it whole.
+/// name, its description and its reading. `Skill` reads it whole.
 #[derive(Debug, Serialize)]
 pub(crate) struct DescribedSkill {
     pub(crate) skill: String,
     pub(crate) description: Option<String>,
     pub(crate) reading: f64,
-}
-
-/// A name nothing answered to, and the names it was probably meant to be.
-#[derive(Debug, Serialize)]
-pub(crate) struct UnknownSkill {
-    pub(crate) asked: String,
-    pub(crate) suggestions: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,20 +130,13 @@ pub(crate) struct SkillSearchOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) described: Vec<DescribedSkill>,
     /// The names of every other skill that was ranked above the floor, in
-    /// order, so `skill_load` can reach one without a second search.
+    /// order, so `Skill` can reach one without a second search.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) others: Vec<String>,
     /// Said when the ranking is empty, so an empty answer is never read as a
     /// failure that said nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) note: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct SkillLoadOutput {
-    pub(crate) skills: Vec<LoadedSkill>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) unknown: Vec<UnknownSkill>,
 }
 
 #[derive(Debug, Serialize)]
@@ -187,10 +167,10 @@ pub(crate) fn execute_skill(input: SkillInput) -> Result<SkillOutput, ToolError>
 
 /// [`execute_skill`], against a named working directory.
 ///
-/// The catalog is discovered from a directory, and the two callers that hand
-/// one in — `skill_search` and `skill_load` — have already discovered theirs
-/// from the tool context's. Resolving against the process's instead would
-/// rank a skill found in one project and load one found in another.
+/// The catalog is discovered from a directory, and the callers that hand one
+/// in — the skill tools — know the tool context's. Resolving against the
+/// process's instead would rank a skill found in one project and load one
+/// found in another.
 pub(crate) fn execute_skill_at(input: SkillInput, cwd: &Path) -> Result<SkillOutput, ToolError> {
     // A range rides in the name — `computer-use#L476-L1070` (t-116290) — and
     // is read off it only when no skill answers to the whole name, so a skill
@@ -212,9 +192,10 @@ pub(crate) fn execute_skill_at(input: SkillInput, cwd: &Path) -> Result<SkillOut
         Some(range) => range_text(&found.body, name, range)?,
         None => found.body,
     };
+    let asked_range = &input.skill.trim()[name.len()..];
     Ok(SkillOutput {
         prompt,
-        skill: input.skill,
+        skill: format!("{}{asked_range}", found.name),
         name: found.name,
         path: found.path,
         args: input.args,
@@ -251,7 +232,7 @@ fn find_skill(skill: &str, cwd: &Path) -> Result<FoundSkill, ToolError> {
                     });
                 }
             }
-            return Err(ToolError::NotFound(format!("unknown skill: {name}")));
+            resolve_skill_path(&installed_name(name, cwd)?, cwd)?
         }
         Err(error) => return Err(error),
     };
@@ -262,6 +243,19 @@ fn find_skill(skill: &str, cwd: &Path) -> Result<FoundSkill, ToolError> {
         )));
     }
     Ok(FoundSkill { name: resolved.name, path: resolved.path.display().to_string(), origin: resolved.origin, body })
+}
+
+/// The installed skill `asked` means once case and separators are set aside;
+/// for a name nothing answers to, a refusal that says the closest ones.
+fn installed_name(asked: &str, cwd: &Path) -> Result<String, ToolError> {
+    let names: Vec<String> = runtime::discover_all_skills(cwd).into_iter().map(|skill| skill.name).collect();
+    runtime::skill_rank::resolve_skill_name(asked, &names).map_err(|closest| {
+        ToolError::NotFound(if closest.is_empty() {
+            format!("unknown skill: {asked}")
+        } else {
+            format!("unknown skill: {asked}. Closest installed: {}", closest.join(", "))
+        })
+    })
 }
 
 /// The range `offset` and `limit` ask, `None` when neither is given.
@@ -488,7 +482,7 @@ pub(crate) fn execute_skill_search_for_session(
     output.note = if output.described.is_empty() {
         output.skills.is_empty().then(|| {
             format!(
-                "No installed skill covers this task. {} were ranked; call `skill_load` by name if you \
+                "No installed skill covers this task. {} were ranked; call `{SKILL_TOOL}` by name if you \
                  know which you want.",
                 installed.len()
             )
@@ -507,44 +501,6 @@ const WHOLE_SKILL_SHARE_OF_BEST: f64 = 0.5;
 /// JSON `run_skill_search` returns, in chars.
 fn answer_chars(output: &SkillSearchOutput) -> usize {
     serde_json::to_string_pretty(output).map_or(0, |text| text.chars().count())
-}
-
-/// Load skills by name, ignoring case and separators, and answer a name
-/// nothing knows with the names it was probably meant to be.
-///
-/// No judgment is asked: a caller that knows the name has already decided.
-///
-/// # Errors
-/// An empty list, which is a call that asked for nothing.
-pub(crate) fn execute_skill_load(
-    input: &SkillLoadInput,
-    cwd: &Path,
-) -> Result<SkillLoadOutput, ToolError> {
-    if input.names.is_empty() {
-        return Err(ToolError::InvalidInput("names must not be empty".into()));
-    }
-    let installed = runtime::discover_all_skills(cwd);
-    let names: Vec<String> = installed.iter().map(|skill| skill.name.clone()).collect();
-    let mut skills = Vec::new();
-    let mut unknown = Vec::new();
-    for matched in runtime::skill_rank::resolve_skill_names(&input.names, &names) {
-        match matched {
-            runtime::skill_rank::NameMatch::Found(name) => match load_named_skill(&name, cwd) {
-                Ok(loaded) => skills.push(loaded),
-                // A name the catalog knows and the gate refuses is reported
-                // as unknown with its own reason rather than failing the
-                // whole call: the other names asked for still load.
-                Err(error) => unknown.push(UnknownSkill {
-                    asked: name,
-                    suggestions: vec![error.to_string()],
-                }),
-            },
-            runtime::skill_rank::NameMatch::Unknown { asked, suggestions } => {
-                unknown.push(UnknownSkill { asked, suggestions });
-            }
-        }
-    }
-    Ok(SkillLoadOutput { skills, unknown })
 }
 
 /// One skill, read and refused exactly as the `Skill` tool reads and refuses
@@ -568,35 +524,6 @@ fn load_named_skill(name: &str, cwd: &Path) -> Result<LoadedSkill, ToolError> {
         confidence: None,
         prompt: output.prompt,
     })
-}
-
-/// A distilled skill parked in `state: proposed` — a draft the review gate
-/// blocks from use, waiting on a decision nothing surfaces on its own.
-#[derive(Debug, Clone)]
-pub struct ProposedSkill {
-    pub slug: String,
-    pub origin: String,
-    pub path: String,
-}
-
-/// Every trusted skill candidate currently in `state: proposed`, in catalog
-/// precedence order. `/refine` renders these so a `SkillDistill` draft can
-/// never strand silently: the gate that keeps a proposed skill unusable is
-/// only honest if something eventually shows the human the queue.
-#[must_use]
-pub fn stranded_proposed_skills(cwd: &Path) -> Vec<ProposedSkill> {
-    runtime::SkillCatalog::discover(cwd)
-        .candidates()
-        .iter()
-        .filter_map(|candidate| {
-            let contents = std::fs::read_to_string(&candidate.skill_md).ok()?;
-            is_proposed_skill(&contents).then(|| ProposedSkill {
-                slug: candidate.dir_name.clone(),
-                origin: candidate.source.origin_label().to_string(),
-                path: candidate.skill_md.display().to_string(),
-            })
-        })
-        .collect()
 }
 
 pub(crate) fn execute_skill_distill(
@@ -1061,11 +988,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    // ---- the two tools that replace the prompt's index (t-5629) ------------
+    // ---- the search that stands in for the prompt's index (t-5629) ---------
 
     use super::{
-        execute_skill_load, execute_skill_search, load_named_skill, SkillLoadInput,
-        SkillSearchInput, ToolError,
+        execute_skill_search, load_named_skill, SkillSearchInput, ToolError,
     };
 
     /// A project whose `.zo/skills` holds `skills`, each with a body long
@@ -1168,8 +1094,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// A skill the prompt's index has no room for (it lists 32) is found by the
-    /// search and by the load.
+    /// A skill the prompt's index has no room for is found by the search and
+    /// by its name.
     #[test]
     fn a_skill_past_the_prompt_index_is_found_and_loaded() {
         let fill: Vec<String> = (0..40).map(|n| format!("zqfill{n:02}")).collect();
@@ -1181,12 +1107,10 @@ mod tests {
             &cwd,
         )
         .expect("a search");
-        let loaded = execute_skill_load(&SkillLoadInput { names: vec!["zqlast".to_string()] }, &cwd)
-            .expect("a load");
+        let loaded = load_named_skill("zqlast", &cwd).expect("a load");
         let _ = std::fs::remove_dir_all(root);
-        for skills in [&found.skills, &loaded.skills] {
-            assert_eq!(skills.first().map(|skill| skill.skill.as_str()), Some("zqlast"));
-        }
+        assert_eq!(found.skills.first().map(|skill| skill.skill.as_str()), Some("zqlast"));
+        assert_eq!(loaded.skill, "zqlast");
     }
 
     /// A cap the search does not offer is refused rather than clamped: a
@@ -1215,52 +1139,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// (c) `skill_load` matches a name whatever its case and separators, and
-    /// answers a typo with the names it was probably meant to be.
+    /// `Skill` takes a name whatever its separators, a range on it included,
+    /// and answers a typo with the name it was probably meant to be.
     #[test]
-    fn a_load_forgives_case_separators_and_a_typo() {
-        let (root, cwd) = project_with_skills(&[
-            ("zqflow", "zqflow things"),
-            ("zqreport", "zqreport things"),
-        ]);
-        let output = execute_skill_load(
-            &SkillLoadInput {
-                names: vec![
-                    "ZQ Flow".to_string(),
-                    "zq_report".to_string(),
-                    "zqfloww".to_string(),
-                    // A name nothing on any machine is a substring of, or a
-                    // typo away from.
-                    "qqqqqqqqqqqqqqqq".to_string(),
-                ],
-            },
-            &cwd,
-        )
-        .expect("a load");
-        let loaded: Vec<&str> = output.skills.iter().map(|s| s.skill.as_str()).collect();
-        assert_eq!(loaded, vec!["zqflow", "zqreport"]);
-        assert!(output.skills[0].prompt.contains("The whole body of zqflow"));
-        assert!(output.skills[0].reading.is_none(), "a load asks nothing");
-
-        let unknown: Vec<&str> = output.unknown.iter().map(|u| u.asked.as_str()).collect();
-        assert_eq!(unknown, vec!["zqfloww", "qqqqqqqqqqqqqqqq"]);
-        assert_eq!(
-            output.unknown[0].suggestions.first().map(String::as_str),
-            Some("zqflow"),
-            "the typo names the skill it was meant to be: {:?}",
-            output.unknown[0].suggestions
-        );
-        assert!(
-            output.unknown[1].suggestions.is_empty(),
-            "nothing close enough to guess at: {:?}",
-            output.unknown[1].suggestions
-        );
-
-        assert!(
-            execute_skill_load(&SkillLoadInput { names: Vec::new() }, &cwd).is_err(),
-            "a load that asked for nothing"
-        );
+    fn a_skill_is_loaded_by_a_name_with_other_separators_and_a_typo_is_told_the_closest() {
+        let (root, cwd) = project_with_skills(&[("zq-flow", "zqflow things"), ("zqreport", "zqreport things")]);
+        let load = |skill: &str| {
+            execute_skill_at(SkillInput { skill: skill.to_string(), args: None, offset: None, limit: None }, &cwd)
+        };
+        let spelled = ["ZQ Flow", "/zq_flow", "zq flow#L1-L2"]
+            .map(|asked| load(asked).map(|output| (output.name, output.skill)).unwrap_or_default());
+        let typo = load("zqfloww").expect_err("no such skill").to_string();
+        // A name nothing on any machine is a substring of, or a typo away from.
+        let nothing = load("qqqqqqqqqqqqqqqq").expect_err("no such skill").to_string();
+        // The tool looks from the folder of the turn that calls it, as the search does.
+        let ctx = crate::tests::tool_context_outside_cwd_windows().with_cwd(&cwd);
+        let called = crate::execute_tool(&ctx, "Skill", &serde_json::json!({"skill": "zqreport"}));
         let _ = std::fs::remove_dir_all(root);
+        let answered = ["zq-flow", "zq-flow", "zq-flow#L1-L2"];
+        assert_eq!(spelled, answered.map(|skill| ("zq-flow".to_string(), skill.to_string())));
+        assert!(called.is_ok(), "{called:?}");
+        assert!(typo.contains("unknown skill: zqfloww") && typo.contains("zq-flow"), "{typo}");
+        assert!(nothing.contains("unknown skill: qqqqqqqqqqqqqqqq") && !nothing.contains("Closest"), "{nothing}");
     }
 
     /// A lesser match that carries no word of the task the best one does not

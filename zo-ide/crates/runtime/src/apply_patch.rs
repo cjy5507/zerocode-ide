@@ -23,6 +23,8 @@
 //! punctuation (`–` for `-`, `“` for `"`), in that order, first exact match
 //! wins. A hunk that still matches nothing fails the whole patch.
 
+use core_types::tool_names::CoreTool;
+
 const BEGIN_PATCH: &str = "*** Begin Patch";
 const END_PATCH: &str = "*** End Patch";
 const ADD_FILE: &str = "*** Add File: ";
@@ -58,6 +60,17 @@ impl<'a> PatchOperation<'a> {
         match self {
             Self::Add { path, .. } | Self::Delete { path } | Self::Update { path, .. } => path,
         }
+    }
+
+    /// The files the operation changes, each with the core tool the change
+    /// amounts to: an update is an `Edit` of its file, and a file added,
+    /// deleted or moved onto a `Write`.
+    pub fn changes(&self) -> impl Iterator<Item = (CoreTool, &'a str)> {
+        let (amounts_to, moved_to) = match *self {
+            Self::Add { .. } | Self::Delete { .. } => (CoreTool::Write, None),
+            Self::Update { move_to, .. } => (CoreTool::Edit, move_to),
+        };
+        std::iter::once((amounts_to, self.path())).chain(moved_to.map(|path| (CoreTool::Write, path)))
     }
 }
 
@@ -248,40 +261,57 @@ pub fn added_file_contents(lines: &[&str]) -> String {
     contents
 }
 
-/// What `original` becomes after `hunks`, keeping its line ending (`\r\n` or
-/// `\n`) and ending with one. `path` only labels a failure.
+/// What `original` becomes after `hunks`. A line the patch does not touch
+/// keeps its line ending (`\r\n` or `\n`), a new one takes that of the place it
+/// goes to, and the file ends with one. `path` only labels a failure.
 ///
 /// # Errors
 /// [`PatchError::NotFound`] for the first anchor or hunk whose lines are not
 /// in the file after the previous hunk.
 pub fn apply_hunks(original: &str, hunks: &[PatchHunk<'_>], path: &str) -> Result<String, PatchError> {
-    let ending = if original.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut lines: Vec<&str> = original
-        .split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .collect();
-    // `split` leaves an empty last piece after the final newline; `diff`
-    // counts lines without it, and so do the hunks.
-    if lines.last() == Some(&"") {
-        lines.pop();
+    let mut lines: Vec<&str> = Vec::new();
+    let mut endings: Vec<&str> = Vec::new();
+    for line in original.split_inclusive('\n') {
+        let (line, ending) = match line.strip_suffix('\n') {
+            Some(line) => line.strip_suffix('\r').map_or((line, "\n"), |line| (line, "\r\n")),
+            // An unfinished last line ends as the one before it.
+            None => (
+                line.strip_suffix('\r').unwrap_or(line),
+                endings.last().copied().unwrap_or("\n"),
+            ),
+        };
+        lines.push(line);
+        endings.push(ending);
     }
     let replacements = plan_replacements(&lines, hunks, path)?;
 
-    let replaced: usize = replacements.iter().map(|change| change.old_len).sum();
-    let inserted: usize = replacements.iter().map(|change| change.new_lines.len()).sum();
-    let kept_lines = lines.len() - replaced + inserted;
-    let mut updated = String::with_capacity(original.len() + inserted * 32 + kept_lines * ending.len());
+    let inserted: usize = replacements
+        .iter()
+        .flat_map(|change| change.new_lines)
+        .map(|line| line.len() + "\r\n".len())
+        .sum();
+    let mut updated = String::with_capacity(original.len() + "\r\n".len() + inserted);
     let mut next = 0;
     for change in &replacements {
-        for line in &lines[next..change.start] {
+        for (line, ending) in lines[next..change.start].iter().zip(&endings[next..]) {
             push_line(&mut updated, line, ending);
         }
+        next = change.start;
+        let mut old_lines = change.old_lines;
         for line in change.new_lines {
+            // A context line is one piece of the patch, in both lists.
+            let kept = old_lines.iter().position(|old| std::ptr::eq(*old, *line));
+            next += kept.unwrap_or(0);
+            let ending = endings.get(next).or(endings.last()).copied().unwrap_or("\n");
             push_line(&mut updated, line, ending);
+            if let Some(kept) = kept {
+                old_lines = &old_lines[kept + 1..];
+                next += 1;
+            }
         }
-        next = change.start + change.old_len;
+        next = change.start + change.old_lines.len();
     }
-    for line in &lines[next..] {
+    for (line, ending) in lines[next..].iter().zip(&endings[next..]) {
         push_line(&mut updated, line, ending);
     }
     Ok(updated)
@@ -398,10 +428,11 @@ fn loosely(line: &str) -> String {
     line.trim().chars().map(plain_punctuation).collect()
 }
 
-/// Lines `start..start + old_len` of the file become `new_lines`.
+/// The lines of the file that `old_lines` found from `start` on become
+/// `new_lines`.
 struct Replacement<'h, 'a> {
     start: usize,
-    old_len: usize,
+    old_lines: &'h [&'a str],
     new_lines: &'h [&'a str],
 }
 
@@ -423,13 +454,13 @@ fn plan_replacements<'h, 'a>(
             let found = find_lines(lines, &[anchor], cursor, false).ok_or_else(|| not_found(&[anchor]))?;
             cursor = found + 1;
         }
-        let mut old: &[&str] = &hunk.old_lines;
+        let mut old: &'h [&'a str] = &hunk.old_lines;
         let mut new: &'h [&'a str] = &hunk.new_lines;
         if old.is_empty() {
             // Only `+` lines: insert after the anchor, or at the end of a file
             // the hunk did not anchor.
             let at = if hunk.anchor.is_some() { cursor } else { lines.len() };
-            replacements.push(Replacement { start: at, old_len: 0, new_lines: new });
+            replacements.push(Replacement { start: at, old_lines: old, new_lines: new });
             continue;
         }
         let mut found = find_lines(lines, old, cursor, hunk.at_end_of_file);
@@ -443,7 +474,7 @@ fn plan_replacements<'h, 'a>(
             found = find_lines(lines, old, cursor, hunk.at_end_of_file);
         }
         let start = found.ok_or_else(|| not_found(old))?;
-        replacements.push(Replacement { start, old_len: old.len(), new_lines: new });
+        replacements.push(Replacement { start, old_lines: old, new_lines: new });
         cursor = start + old.len();
     }
     // Unanchored insertions sit at the end; everything else is already in
@@ -754,6 +785,16 @@ mod tests {
             let updated = apply("a\r\nb\r\n", "-b\n+c").expect("applies");
 
             assert_eq!(updated, "a\r\nc\r\n");
+        }
+
+        /// One `\r\n` anywhere made every line of the file end with it.
+        #[test]
+        fn keeps_the_ending_of_every_line_in_a_file_that_mixes_them() {
+            let updated = apply("a\nb\r\nc\nd\r\n", " a\n-b\n+B\n+new\n c").expect("applies");
+            assert_eq!(updated, "a\nB\r\nnew\r\nc\nd\r\n");
+
+            let updated = apply("a\r\nb\nc\n", "@@ b\n+new").expect("applies");
+            assert_eq!(updated, "a\r\nb\nnew\nc\n");
         }
 
         #[test]

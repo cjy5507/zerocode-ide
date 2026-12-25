@@ -57,6 +57,9 @@ pub enum Slash {
     Rewind,
     Goal,
     Loop,
+    /// Claude Code's `/btw`: a question about the conversation, answered beside
+    /// a running turn and kept out of the conversation (`tui::btw`).
+    Btw,
     Status,
     /// Claude Code's `/context`: what fills the context window and where each
     /// compaction tier sits (`ConversationRuntime::context_breakdown_report`).
@@ -255,6 +258,7 @@ impl Slash {
         Self::Rewind,
         Self::Goal,
         Self::Loop,
+        Self::Btw,
         Self::Status,
         Self::Context,
         Self::Harness,
@@ -287,6 +291,7 @@ impl Slash {
             Self::Rewind => "/rewind",
             Self::Goal => "/goal",
             Self::Loop => "/loop",
+            Self::Btw => "/btw",
             Self::Status => "/status",
             Self::Context => "/context",
             Self::Harness => "/harness",
@@ -328,17 +333,40 @@ impl Slash {
             Self::Copy => "copy the last answer as markdown",
             Self::Compact => "compact the conversation to free context",
             Self::Rewind => crate::tui::strings::REWIND_COMMAND_DESCRIPTION,
-            Self::Goal => "persist a goal and run bounded autonomous checks · read-only without --allow-writes unless Full Access",
-            Self::Loop => "repeat a prompt on a bounded session schedule · read-only without --allow-writes unless Full Access",
-            Self::Status => "model, account, limits, session and context",
+            Self::Goal => "work on a goal · writes: --allow-writes or Full Access",
+            Self::Loop => "repeat a prompt · writes: --allow-writes or Full Access",
+            Self::Btw => crate::tui::strings::BTW_COMMAND_DESCRIPTION,
+            Self::Status => "model, effort, permissions, account, limits and context",
             Self::Context => "what fills the context window and when it compacts",
             Self::Harness => "show model roles, permissions and fixed request input",
             Self::Result => "inspect the last tool turn and its original result",
             // codex `slash_command.rs:117`.
             Self::Warnings => "view retained warnings and diagnostic details",
             Self::Help => "show the shortcut card",
-            Self::Exit => "exit zo",
+            Self::Exit => "exit zo (ctrl+d too)",
             Self::Clear => "clear the terminal and start a new chat",
+        }
+    }
+
+    /// What a person may type after the name, as the shortcut card shows it;
+    /// empty for a command that takes nothing.
+    #[must_use]
+    pub const fn arguments(self) -> &'static str {
+        match self {
+            Self::Model => "[alias]",
+            Self::Permissions => "<mode>",
+            Self::Plan => "off|on",
+            Self::Theme | Self::New | Self::Fork | Self::Clear => "[name]",
+            Self::Resume => "[id]",
+            Self::Find => "[text]",
+            Self::Rename => "<name>",
+            Self::Export => "<new-file>",
+            Self::Compact => "[focus]",
+            Self::Rewind => "[list|N|turn]",
+            Self::Goal => "[command]",
+            Self::Loop => "[N|every|watch]",
+            Self::Btw => "<question>",
+            _ => "",
         }
     }
 
@@ -353,7 +381,8 @@ impl Slash {
     /// 스트림에는 그릴 자리가 없고, `/warnings` 도 뷰포트를 가져가는 뷰어라 같다
     /// (파이프의 경고는 이미 스트림에 한 줄씩 남는다). `/fast` 와 `/thinking` 은
     /// 맨 터미널 TUI 에만 붙은 토글이다(파이프는 `--show-thinking` 플래그가 같은
-    /// 일을 한다).
+    /// 일을 한다). `/btw` 는 도는 턴 옆의 화면에 답하는 명령이라 파이프에는 그릴
+    /// 자리가 없다.
     /// `/new` 와 `/clear` 는 여러 채팅을 오가는 대화형 TUI 명령이라 한 번 실행하고
     /// 끝나는 파이프 프런트엔드에는 없다.
     /// `/goal` 은 반대로 **파이프에서도 처리한다**: 상태/진행은 append-only
@@ -376,6 +405,7 @@ impl Slash {
                 | Self::Diff
                 | Self::Warnings
                 | Self::Copy
+                | Self::Btw
                 | Self::Clear
         )
     }
@@ -802,6 +832,7 @@ mod tests {
                 "/rewind",
                 "/goal",
                 "/loop",
+                "/btw",
                 "/status",
                 "/context",
                 "/harness",

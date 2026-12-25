@@ -113,9 +113,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use api::resolve_model_alias;
-use super::{epoch_seconds_now, mvp_tool_specs, ToolError};
+use super::{epoch_seconds_now, mvp_tool_specs, HandedOn, ToolError};
 use runtime::{
-    ContentBlock, LaneEvent, PermissionMode, PermissionPolicy, RuntimeHookConfig,
+    ContentBlock, LaneEvent, PermissionMode, PermissionPolicy,
 };
 
 pub(crate) use self::agent_runtime::SubagentToolExecutor;
@@ -130,7 +130,7 @@ pub use self::completion::{
     provider_error_class_metadata,
 };
 pub(crate) use self::completion::{BackgroundTaskSession, background_task_session_id, wait_for_next_agent_completions};
-pub(crate) use self::completion::{hand_agent_to_background, MainMessageReceipt};
+pub(crate) use self::completion::{hand_agent_to_background, host_brings_results_back, MainMessageReceipt};
 #[cfg(test)]
 pub(crate) use self::completion::{
     clear_agent_completion_channel_for_tests,
@@ -141,7 +141,7 @@ pub(crate) use self::manifest::{
 };
 pub(crate) use self::provider_client::{
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
-    goes_the_sessions_way, push_output_block,
+    claude_login_read_again, goes_the_sessions_way, push_output_block, renew_claude_login,
 };
 pub(crate) use self::rate_limit::{
     rate_limit_headroom_low, shared_agent_runtime, workflow_concurrency_limit,
@@ -206,9 +206,9 @@ pub(crate) struct AgentInput {
     ///
     /// `None` (field omitted) defers to the HOST default
     /// ([`crate::ToolContext::background_agent_default`]): background in the
-    /// interactive main session — whose REPL re-injects completions — and
-    /// blocking everywhere a detached result would be lost (sub-agents,
-    /// headless, workflow/fan-out internals, which always set it explicitly).
+    /// interactive main session, whose REPL re-injects completions. Where that
+    /// default is off (sub-agents, headless) a detached result would be lost,
+    /// so the dispatcher blocks even on `true`.
     #[serde(default)]
     pub background: Option<bool>,
     /// Set by the workflow engine so its sub-agents use the higher
@@ -723,6 +723,44 @@ pub(crate) fn person_named_model(
     Some(PersonNamedModel { model, corrected_from })
 }
 
+/// Puts the model the person named in this turn on a helper, whichever tool
+/// starts it.
+///
+/// The person's own words are the strongest pin. A model they named in this
+/// turn ("fable 검토 받아") is the model that runs — over the router's
+/// choice, over the session helper model, and over the call's `model` alike
+/// (2026-09-09: a Gemini parent read Fable as a persona and asked for the
+/// default Opus; zo obeyed the call). It rides the trusted-route road, so
+/// the family gate does not re-judge what the person chose; the call's own
+/// ask stays on the manifest as `requestedModel`. A fork keeps its
+/// contract: it runs on the parent, unrouted. A helper of another CLI keeps
+/// that CLI's own model.
+pub(crate) fn run_on_the_named_model(input: &mut AgentInput, named: Option<&'static str>) {
+    let external_agent = input
+        .launch
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|agent| !agent.is_empty() && !agent.eq_ignore_ascii_case("zo"));
+    if external_agent || is_fork_type(input.subagent_type.as_deref()) {
+        return;
+    }
+    let Some(pin) = person_named_model(named, input.model.as_deref()) else {
+        return;
+    };
+    input.route_model = Some(pin.model.to_string());
+    input.route_effort = None;
+    input.route_fallback_models.clear();
+    input.route_source = Some(
+        super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned).to_string(),
+    );
+    input.route_reason = Some(match pin.corrected_from {
+        Some(asked) => format!("named by the person in this turn (the call asked for {asked})"),
+        None => "named by the person in this turn".to_string(),
+    });
+    input.sidekick = false;
+}
+
 /// Resolve a session helper's optional effort label against `resolved_model`,
 /// clamping to the highest tier that model declares/accepts. The label is read
 /// as every other effort label is ([`api::parse_effort_level`]); one it does not
@@ -930,6 +968,14 @@ fn persons_custom_agent_model(agent: Option<&CustomAgent>) -> Option<&str> {
     agent.filter(|agent| agent.persons).and_then(|agent| agent.model.as_deref())
 }
 
+/// The model the person's own file for `subagent_type` names
+/// ([`persons_custom_agent_model`]), for the roads that hold no definition:
+/// the router and the ledger.
+pub(crate) fn persons_agent_file_model(subagent_type: Option<&str>) -> Option<String> {
+    let (_resolved, custom) = resolve_subagent_type_and_custom_agent(subagent_type);
+    persons_custom_agent_model(custom.as_ref()).map(api::resolve_model_alias)
+}
+
 /// One gate for primary implementation picks and their quota fallbacks.
 fn implementation_model_refusal(model: &str, parent: Option<&str>, person_pin: bool) -> Option<String> {
     if person_pin { return None; }
@@ -943,6 +989,19 @@ fn implementation_model_refusal(model: &str, parent: Option<&str>, person_pin: b
         "reserved for orchestration"
     } else { return None; };
     Some(format!("Implementation model `{model}` is {problem}. Do this work inline. Only the person's launch or settings selection authorizes this exception — an agent definition counts only from the person's own `~/.zo/agents`; do not retry this spawn with a model pin."))
+}
+
+/// Whether the router gave this implementation its model by a rung. It holds the
+/// top model back from those itself, so what it picks implements, even when it
+/// is the release a reserved alias points at today. Two failures open the top
+/// model to the router, and a count of failures is no leave to spend one.
+fn is_a_rungs_choice(input: &AgentInput, policy: runtime::SmartPolicy) -> bool {
+    policy == runtime::SmartPolicy::Architect
+        && input.prior_failures < 2
+        && input.route_model.is_some()
+        && input.route_source.as_deref()
+            == Some(super::smart_router::route_source_label(runtime::RouteDecisionSource::AutoSelector))
+        && matches!(input.route_role.as_deref(), Some("coding" | "debugging"))
 }
 
 fn route_complexity_for_gate(value: Option<&str>) -> runtime::RouteTaskComplexity {
@@ -1073,18 +1132,27 @@ fn limited_by_its_file(input: &AgentInput) -> bool {
 }
 
 /// Whether this launch becomes a worker of the window's ledger.
+pub(crate) fn takes_the_ledger(input: &AgentInput, handed_on: Option<&HandedOn>) -> bool {
+    ledger::available() && suits_the_ledger(input, handed_on)
+}
+
+/// Whether the ledger could run this launch as it was asked for.
 ///
-/// Such a worker is a program of its own: neither this session's permissions
-/// nor the limits an agent's file sets reach it. Plain delegation under either
-/// keeps its native executor; an explicit ledger choice still goes to the
-/// ledger, which refuses it without substitution.
-pub(crate) fn takes_the_ledger(input: &AgentInput) -> bool {
+/// A ledger worker is a program of its own: neither this session's permissions
+/// nor the limits an agent's file sets reach it, be it the file of the agent
+/// that is started or of one above it, and it works in a folder the
+/// ledger gives it, not in one the launch brings (a workflow's
+/// `isolation: "worktree"`). Plain delegation with any of these keeps its
+/// native executor; an explicit ledger choice still goes to the ledger, which
+/// refuses it without substitution.
+fn suits_the_ledger(input: &AgentInput, handed_on: Option<&HandedOn>) -> bool {
     let explicit = input.launch.agent.is_some()
         || input.launch.effort.is_some() || input.launch.worktree.is_some();
-    ledger::available()
-        && (explicit
-            || input.parent_permission_mode.is_none_or(|mode| mode == PermissionMode::DangerFullAccess)
-                && !limited_by_its_file(input))
+    explicit
+        || (input.cwd.is_none()
+            && input.parent_permission_mode.is_none_or(|mode| mode == PermissionMode::DangerFullAccess)
+            && !handed_on.is_some_and(|handed_on| handed_on.agent_rules)
+            && !limited_by_its_file(input))
 }
 
 pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<String> {
@@ -1111,10 +1179,10 @@ pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<Strin
 pub(crate) fn execute_agent_with_parent_model_and_hooks(
     input: AgentInput,
     parent_model: Option<&str>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
 ) -> Result<AgentOutput, ToolError> {
-    if takes_the_ledger(&input) {
-        return ledger::execute(input, parent_model, hook_config);
+    if takes_the_ledger(&input, handed_on) {
+        return ledger::execute(input, parent_model, handed_on);
     }
     if input.launch.agent.as_deref().is_some_and(|agent| agent != "zo")
         || input.launch.effort.is_some() || input.launch.worktree.is_some() {
@@ -1126,7 +1194,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
                 input,
                 panes::spawn_pane_job,
                 parent_model,
-                hook_config,
+                handed_on,
             )
         }
         runtime::subagent_panes::SubagentMode::Inline => {
@@ -1134,7 +1202,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
                 input,
                 spawn_agent_job,
                 parent_model,
-                hook_config,
+                handed_on,
             )
         }
     }
@@ -1151,10 +1219,10 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
 pub(crate) fn execute_agent_blocking(
     input: AgentInput,
     parent_model: Option<&str>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<(AgentOutput, Option<AgentCompletion>), ToolError> {
-    let manifest = execute_agent_with_parent_model_and_hooks(input, parent_model, hook_config)?;
+    let manifest = execute_agent_with_parent_model_and_hooks(input, parent_model, handed_on)?;
     let completion = wait_for_blocking_agent(
         &manifest.agent_id,
         super::SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
@@ -1289,7 +1357,7 @@ pub(crate) fn execute_agent_with_spawn_and_parent_model_and_hooks<F>(
     mut input: AgentInput,
     spawn_fn: F,
     parent_model: Option<&str>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
 ) -> Result<AgentOutput, ToolError>
 where
     F: FnOnce(AgentJob) -> Result<(), ToolError> + Send,
@@ -1353,6 +1421,12 @@ where
         .route_source
         .as_deref()
         .is_some_and(super::smart_router::route_source_is_a_persons);
+    // The person's own agent file names it: it runs as written, of any provider,
+    // where neither the call nor `ZO_AGENT_MODEL` names one.
+    let unset = |model: Option<&str>| model.is_none_or(|model| model.trim().is_empty());
+    let persons_file_model = persons_custom_agent_model(custom_agent.as_ref()).filter(|_| {
+        unset(input.model.as_deref()) && unset(std::env::var(AGENT_MODEL_ENV).ok().as_deref())
+    });
     // A trusted Smart-route model (host, config-driven, already gated to the
     // connected inventory) is honored verbatim unless ZO_AGENT_MODEL is set:
     // that env var is the user's explicit all-agents override and still wins.
@@ -1376,18 +1450,24 @@ where
             &input.description,
             &input.prompt,
         ),
-        None => subagent_profile::try_resolve_agent_model_selection(
-            input.model.as_deref(),
-            input.allow_cross_provider,
-            custom_agent
-                .as_ref()
-                .and_then(|agent| agent.model.as_deref()),
-            &resolved_subagent_type,
-            parent_model,
-            &input.description,
-            &input.prompt,
-        )
-        .map_err(|error| ToolError::InvalidInput(error.to_string()))?,
+        None => match persons_file_model {
+            Some(model) => AgentModelSelection {
+                model: api::resolve_model_alias(model),
+                thinking_budget_tokens: None,
+            },
+            None => subagent_profile::try_resolve_agent_model_selection(
+                input.model.as_deref(),
+                input.allow_cross_provider,
+                custom_agent
+                    .as_ref()
+                    .and_then(|agent| agent.model.as_deref()),
+                &resolved_subagent_type,
+                parent_model,
+                &input.description,
+                &input.prompt,
+            )
+            .map_err(|error| ToolError::InvalidInput(error.to_string()))?,
+        },
     }
     };
     // Model-authored explicit ids are normalized by `try_resolve` above.
@@ -1443,7 +1523,9 @@ where
         || persons_custom_agent_model(custom_agent.as_ref())
             .is_some_and(|pin| same_model(pin, &model))
         || std::env::var(AGENT_MODEL_ENV).ok().is_some_and(|pin| !pin.trim().is_empty());
-    if implementation_route && !input.launch.selected {
+    let rungs_choice = is_a_rungs_choice(&input, smart_policy)
+        && subagent_profile::same_provider_family(parent_model, &model);
+    if implementation_route && !input.launch.selected && !rungs_choice {
         if let Some(reason) = implementation_model_refusal(&model, parent_model, person_model_pin) {
             return Err(ToolError::Declined(reason));
         }
@@ -1485,9 +1567,11 @@ where
     // session prompt, so its task carries only the agent's role
     // (`ledger::spawn`); a ledger agent is never resumed here.
     // The allow-list comes first: the prompt teaches only the tools in it.
+    let handed_on = handed_on.map(|parent| parent.for_helper(input.schema.is_some())).unwrap_or_default();
     let mut allowed_tools =
         allowed_tools_for_resolved(&resolved_subagent_type, custom_agent.as_ref());
     extend_allowed_tools_with_mcp(&mut allowed_tools, input.mcp_passthrough.as_ref(), custom_agent.as_ref());
+    allowed_tools.retain(|tool| !handed_on.turns_off(tool));
     let system_prompt = match fork_source.as_ref() {
         Some(source) => source.system_prompt.clone(),
         None if input.launch.selected => {
@@ -1664,8 +1748,8 @@ where
         prompt,
         system_prompt,
         allowed_tools,
-        // Built-in types resolve `custom_agent` to `None`, so both stay `None`
-        // and the spawned enforcer is byte-identical to today.
+        // This agent's own file alone, so both stay `None` for a built-in
+        // type. The session's rules travel in `handed_on`.
         permission_rules: custom_agent
             .as_ref()
             .and_then(|agent| agent.permission.clone()),
@@ -1688,12 +1772,7 @@ where
         api_concurrency: input.api_concurrency,
         route_fallback_models,
         mcp_passthrough: input.mcp_passthrough,
-        // Sub-agents run the parent's hooks through the sub-agent view:
-        // main-agent-only events (Stop/TurnEnd, UserPromptSubmit, Session*)
-        // stripped, tool/subagent/compaction hooks kept (CC contract).
-        hook_config: hook_config
-            .map(runtime::RuntimeHookConfig::for_subagent)
-            .unwrap_or_default(),
+        handed_on,
         cancel_signal,
         judged_agent: input.judged_agent,
         verify_loop: input.verify_loop,
@@ -1839,7 +1918,7 @@ pub(crate) fn resume_agent_with_message(
     registry: Option<std::sync::Arc<AgentRegistry>>,
     manifest: &AgentOutput,
     message: &str,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<PermissionMode>,
     refresh_harness: bool,
@@ -1856,7 +1935,7 @@ pub(crate) fn resume_agent_with_message(
             registry,
             manifest,
             message,
-            hook_config,
+            handed_on,
             mcp_passthrough,
             parent_permission_mode,
             refresh_harness,
@@ -1866,7 +1945,7 @@ pub(crate) fn resume_agent_with_message(
             registry,
             manifest,
             message,
-            hook_config,
+            handed_on,
             mcp_passthrough,
             parent_permission_mode,
             refresh_harness,
@@ -1880,7 +1959,7 @@ fn resume_agent_with_spawn<F>(
     registry: Option<std::sync::Arc<AgentRegistry>>,
     manifest: &AgentOutput,
     message: &str,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<PermissionMode>,
     refresh_harness: bool,
@@ -1901,7 +1980,17 @@ where
             manifest.name
         )));
     }
-    let snapshot = resume::load_agent_resume_snapshot(manifest);
+    let mut snapshot = resume::load_agent_resume_snapshot(manifest);
+    // A worktree of its own is removed once its changes are merged, or when it
+    // has none. The agent goes on in the session's working tree and is told so.
+    let gone = snapshot.cwd.take_if(|cwd| !cwd.is_dir());
+    let prompt = gone.map_or_else(
+        || message.to_string(),
+        |gone| format!(
+            "{message}\n\n[zo:worktree-gone] The folder you worked in, {}, no longer exists. zo removes a worktree once its changes are merged, or when it has none. You now work in the session's working tree. Read a file there again before you rely on it.",
+            gone.display()
+        ),
+    );
     // Re-resolve the harness exactly like a fresh spawn — either to USE it
     // (`refresh_harness`, or no stored copy) or to COMPARE it against the
     // stored copy and say `stale` when the definition moved underneath.
@@ -1909,9 +1998,11 @@ where
         resolve_subagent_type_and_custom_agent(manifest.subagent_type.as_deref());
     // Resume rebuilds the harness on the model the agent was spawned onto, so
     // the resumed prompt names the same model the original run did.
+    let handed_on = handed_on.map(|parent| parent.for_helper(snapshot.schema.is_some())).unwrap_or_default();
     let mut fresh_allowed_tools =
         allowed_tools_for_resolved(&resolved_subagent_type, custom_agent.as_ref());
     extend_allowed_tools_with_mcp(&mut fresh_allowed_tools, mcp_passthrough.as_ref(), custom_agent.as_ref());
+    fresh_allowed_tools.retain(|tool| !handed_on.turns_off(tool));
     let fresh_system_prompt = build_agent_system_prompt(
         &resolved_subagent_type,
         custom_agent.as_ref(),
@@ -1937,7 +2028,7 @@ where
     if stored.is_none() {
         refuse_unreadable_definition(manifest.subagent_type.as_deref())?;
     }
-    let (system_prompt, allowed_tools, permission_rules, permission_mode, harness_state) = match stored {
+    let (system_prompt, mut allowed_tools, permission_rules, permission_mode, harness_state) = match stored {
         Some(stored) => {
             let matches_fresh = stored.system_prompt == fresh_system_prompt
                 && stored.allowed_tools == fresh_allowed_tools
@@ -1978,6 +2069,9 @@ where
             },
         ),
     };
+    // Like the mode: what the resuming session turned off is a fact about now,
+    // so a stored list does not bring it back.
+    allowed_tools.retain(|tool| !handed_on.turns_off(tool));
     let cancel_signal = runtime::HookAbortSignal::new();
     let steering = runtime::SteeringQueue::default();
     let next_manifest = manifest::persist_agent_resumed_state_with(
@@ -2016,7 +2110,7 @@ where
     let mut job = AgentJob {
         manifest: next_manifest.clone(),
         registry,
-        prompt: message.to_string(),
+        prompt,
         system_prompt,
         allowed_tools,
         permission_rules,
@@ -2036,9 +2130,7 @@ where
         api_concurrency: snapshot.api_concurrency,
         route_fallback_models: snapshot.route_fallback_models,
         mcp_passthrough,
-        hook_config: hook_config
-            .map(runtime::RuntimeHookConfig::for_subagent)
-            .unwrap_or_default(),
+        handed_on,
         cancel_signal,
         // A follow-up turn must never re-credit a review verdict.
         judged_agent: None,
@@ -3095,14 +3187,16 @@ pub(crate) fn allowed_tools_for_subagent(subagent_type: &str) -> BTreeSet<String
 /// historical default); `rules` are optional per-agent allow/deny/ask rules
 /// from a custom-agent definition. With `mode == DangerFullAccess` and
 /// `rules == None` this is byte-identical to the original hard-coded policy, so
-/// built-in sub-agents are unaffected.
+/// built-in sub-agents are unaffected. `folder` is the agent's own, when it has
+/// one: its file tools and its rules read a path from there.
 pub(crate) fn agent_permission_policy(
     mode: PermissionMode,
     rules: Option<&runtime::RuntimePermissionRuleConfig>,
+    folder: Option<&std::path::Path>,
 ) -> PermissionPolicy {
     let policy = mvp_tool_specs()
         .iter()
-        .fold(PermissionPolicy::new(mode), |policy, spec| {
+        .fold(PermissionPolicy::in_folder(mode, folder), |policy, spec| {
             policy.with_tool_requirement(spec.name, spec.required_permission)
         });
     match rules {
@@ -3653,6 +3747,92 @@ mod agent_manifest_tests {
         clear_background_agent(&resumed.agent_id);
         unregister_agent_cancel_signal(&resumed.agent_id, resumed.run_generation);
         unregister_agent_steering(&resumed.agent_id, resumed.run_generation);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A workflow removes a worktree whose changes were merged. Its member goes
+    /// on in the session's working tree; one whose folder stands goes back to it.
+    #[test]
+    fn a_member_whose_worktree_is_gone_resumes_in_the_working_tree() {
+        let dir = temp_dir("resume-worktree-gone");
+        for (name, folder_stands) in [("gone", false), ("stands", true)] {
+            let agent_id = format!("agent-resume-{name}-{}", std::process::id());
+            let manifest = seed_terminal_agent(&dir, &agent_id, true);
+            let worktree = dir.join(format!("worktree-{name}"));
+            if folder_stands {
+                std::fs::create_dir_all(&worktree).expect("worktree folder");
+            }
+            std::fs::write(
+                dir.join(format!("{agent_id}.resume.json")),
+                json!({ "cwd": worktree }).to_string(),
+            )
+            .expect("write snapshot");
+
+            let resumed = resume_agent_with_spawn(
+                None,
+                &manifest,
+                "what did you change?",
+                None,
+                None,
+                None,
+                false,
+                |job: AgentJob| {
+                    assert_eq!(job.cwd.is_some(), folder_stands, "{name}");
+                    assert!(job.prompt.starts_with("what did you change?"), "{}", job.prompt);
+                    assert_eq!(job.prompt.contains(&*worktree.to_string_lossy()), !folder_stands, "{}", job.prompt);
+                    Ok(())
+                },
+            )
+            .expect("the agent resumes")
+            .manifest;
+            clear_background_agent(&resumed.agent_id);
+            unregister_agent_cancel_signal(&resumed.agent_id, resumed.run_generation);
+            unregister_agent_steering(&resumed.agent_id, resumed.run_generation);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tool turned off after a helper ran is off when it goes on, though the
+    /// harness stored beside it still lists the tool.
+    #[test]
+    fn a_tool_turned_off_since_is_off_for_a_resumed_helper() {
+        let dir = temp_dir("resume-turned-off");
+        let agent_id = format!("agent-resume-turned-off-{}", std::process::id());
+        let mut manifest = seed_terminal_agent(&dir, &agent_id, true);
+        let mut go_on = |disabled_tools: std::collections::BTreeSet<String>| {
+            let handed_on = crate::HandedOn { disabled_tools, ..Default::default() };
+            let mut continued = None;
+            let resumed = resume_agent_with_spawn(
+                None,
+                &manifest,
+                "go on",
+                Some(&handed_on),
+                None,
+                None,
+                false,
+                |job: AgentJob| {
+                    continued = Some(job);
+                    Ok(())
+                },
+            )
+            .expect("the helper goes on");
+            manifest = resumed.manifest;
+            clear_background_agent(&manifest.agent_id);
+            unregister_agent_cancel_signal(&manifest.agent_id, manifest.run_generation);
+            unregister_agent_steering(&manifest.agent_id, manifest.run_generation);
+            manifest.status = "completed".to_string();
+            super::write_agent_manifest(&manifest).expect("the helper ends");
+            (continued.expect("a job"), resumed.harness)
+        };
+
+        // The first resume finds no stored harness and stores the one it runs.
+        let (before, _) = go_on(std::collections::BTreeSet::new());
+        assert!(before.allowed_tools.contains("WebSearch"));
+        let (after, harness) = go_on(["WebSearch".to_string()].into());
+        assert_eq!(harness, super::ResumedHarness::Stale);
+        assert!(!after.allowed_tools.contains("WebSearch"));
+        assert!(after.allowed_tools.contains("WebFetch"));
+        assert!(after.handed_on.turns_off("web_search"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

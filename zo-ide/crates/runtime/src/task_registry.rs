@@ -259,30 +259,42 @@ pub struct TaskRegistry {
     /// from persisted tasks: after restart no old nonterminal record represents
     /// a process owned by this runtime.
     live_background_processes: Arc<LiveBackgroundProcesses>,
-    /// Set by the session when its model reaches a background task by its
-    /// completion only ([`TaskReach::Completion`]); clear — the default — while
-    /// the task tools reach it.
-    completion_only: Arc<AtomicBool>,
+    /// How the model this registry serves reaches a background task.
+    reach: Arc<Mutex<TaskReach>>,
     pub(crate) promoted_groups: Arc<Mutex<crate::bash::promoted::Groups>>,
     // The Bash drainer holds only receivers; it never keeps a session alive.
     held_output_scope: tokio::sync::watch::Sender<bool>,
+    /// The person's word that the foreground Bash commands go on in the
+    /// background. Each of them holds a receiver while it runs.
+    foreground_runs: tokio::sync::watch::Sender<()>,
 }
 
 /// Closes held Bash pipes at session exit even when an explicit background
-/// task still owns a registry clone.
+/// task still owns a registry clone, and ends the commands that moved.
 pub struct HeldBashOutputGuard {
     closed: tokio::sync::watch::Sender<bool>,
-    promoted: Arc<Mutex<crate::bash::promoted::Groups>>,
+    _moved: MovedBashGuard,
 }
 
 impl Drop for HeldBashOutputGuard {
     fn drop(&mut self) {
-        lock_recovered(&self.promoted).close();
         self.closed.send_replace(true);
     }
 }
 
-/// How the model of the session a registry serves reaches a background task.
+/// Ends the Bash commands that moved to the background when their owner ends.
+/// A helper holds this one alone: closing the held pipes as well would break
+/// the pipe of a `server &` it left running.
+pub struct MovedBashGuard(Arc<Mutex<crate::bash::promoted::Groups>>);
+
+impl Drop for MovedBashGuard {
+    fn drop(&mut self) {
+        lock_recovered(&self.0).close();
+    }
+}
+
+/// How the model of the session or helper a registry serves reaches a
+/// background task.
 /// The start line, the timeout advice and the completion notice name this road
 /// and no other (`crate::background_log`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -293,6 +305,9 @@ pub enum TaskReach {
     /// The session was given neither: the output comes back when the task
     /// exits.
     Completion,
+    /// A helper inside zo: no completion reaches it either, so it reads the
+    /// files the output goes to.
+    Files,
 }
 
 impl std::fmt::Debug for TaskRegistry {
@@ -457,8 +472,9 @@ impl TaskRegistry {
             persist_disabled: Arc::default(),
             completion_callback: Arc::new(Mutex::new(None)),
             live_background_processes: Arc::default(),
-            completion_only: Arc::default(),
+            reach: Arc::default(),
             held_output_scope: tokio::sync::watch::Sender::default(),
+            foreground_runs: tokio::sync::watch::Sender::default(),
             promoted_groups: Arc::default(),
         }
     }
@@ -467,26 +483,45 @@ impl TaskRegistry {
         self.held_output_scope.subscribe()
     }
 
+    pub(crate) fn foreground_run(&self) -> tokio::sync::watch::Receiver<()> {
+        self.foreground_runs.subscribe()
+    }
+
+    /// Whether a foreground Bash command runs that can go on in the background.
+    #[must_use]
+    pub fn has_foreground_run(&self) -> bool {
+        self.foreground_runs.receiver_count() > 0
+    }
+
+    /// Let every foreground Bash command that runs now go on in the
+    /// background. `false` when none runs.
+    #[must_use]
+    pub fn move_foreground_runs(&self) -> bool {
+        self.foreground_runs.send(()).is_ok()
+    }
+
     /// Give the session host an owner for Bash's kept output pipes.
     #[must_use]
     pub fn held_bash_output_guard(&self) -> HeldBashOutputGuard {
-        HeldBashOutputGuard { closed: self.held_output_scope.clone(), promoted: Arc::clone(&self.promoted_groups) }
+        HeldBashOutputGuard { closed: self.held_output_scope.clone(), _moved: self.moved_bash_guard() }
     }
 
-    /// Say how the session's model reaches its background tasks. Set once,
-    /// when the session opens, and shared by every clone of this registry.
+    /// Give a helper an owner for the commands that move to the background.
+    #[must_use]
+    pub fn moved_bash_guard(&self) -> MovedBashGuard {
+        MovedBashGuard(Arc::clone(&self.promoted_groups))
+    }
+
+    /// Say how the model reaches its background tasks. Set once, when the
+    /// session or the helper starts, and shared by every clone of this registry.
     pub fn set_reach(&self, reach: TaskReach) {
-        self.completion_only.store(reach == TaskReach::Completion, Ordering::Relaxed);
+        *lock_recovered(&self.reach) = reach;
     }
 
-    /// How the session's model reaches its background tasks.
+    /// How the model reaches its background tasks.
     #[must_use]
     pub fn reach(&self) -> TaskReach {
-        if self.completion_only.load(Ordering::Relaxed) {
-            TaskReach::Completion
-        } else {
-            TaskReach::TaskTools
-        }
+        *lock_recovered(&self.reach)
     }
 
     /// Install the terminal-status completion callback (last set wins; `None`

@@ -10,20 +10,33 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use telemetry::SessionTracer;
 
-use crate::hooks::HookProgressEvent;
-
 use super::{
     auto_compaction_threshold_from_env_or_policy, estimate_session_tokens,
     lifecycle_hook_outcome, precompaction_threshold_from_policy, trace_attrs,
     AgentNotification,
     AgentNotificationInbox, ApiClient, AsyncApiClient, CompactionConfig, CompactionResult, ConcurrentDispatchFn, ContextPolicy, ConversationRuntime,
-    HookAbortSignal, HookEvent, HookProgressReporter, HookRunResult,
+    HookAbortSignal, HookEvent, HookRunResult,
     MemoryRetriever, PermissionPolicy, RuntimeError, Session, SteeringQueue,
     TemporaryAllowGrant, ToolExecutor, UsageTracker,
 };
 use super::tool::ToldCall;
 use crate::permissions::PermissionMode;
 use crate::tool_cancel::ToolCancelSignal;
+
+/// Run one blocking hook closure on a `spawn_blocking` worker, so that the
+/// turn's loop goes on while the hook runs. The three async tool-hook twins
+/// share it.
+///
+/// A worker panic (`JoinError`) maps to [`HookRunResult::failed`], not a
+/// silent allow: the pre-hook path then denies the tool, so a crashed hook
+/// never bypasses policy, and the post-hook path tells of the failure.
+pub(super) async fn run_hook_off_task(
+    run: impl FnOnce() -> HookRunResult + Send + 'static,
+) -> HookRunResult {
+    tokio::task::spawn_blocking(run).await.unwrap_or_else(|join_error| {
+        HookRunResult::failed(format!("hook worker panicked: {join_error}"))
+    })
+}
 
 impl<C, T> ConversationRuntime<C, T>
 where
@@ -543,15 +556,6 @@ where
 
 
     #[must_use]
-    pub fn with_hook_progress_reporter(
-        mut self,
-        hook_progress_reporter: Box<dyn HookProgressReporter + Send>,
-    ) -> Self {
-        self.hook_progress_reporter = Some(hook_progress_reporter);
-        self
-    }
-
-    #[must_use]
     pub fn with_session_tracer(mut self, session_tracer: SessionTracer) -> Self {
         self.session_tracer = Some(session_tracer);
         self
@@ -579,9 +583,6 @@ where
             &told.name,
             &told.input,
             Some(&self.hook_abort_signal),
-            self.hook_progress_reporter
-                .as_mut()
-                .map(|r| r.as_mut() as &mut dyn HookProgressReporter),
         );
         told.answered(result)
     }
@@ -600,9 +601,6 @@ where
             output,
             is_error,
             Some(&self.hook_abort_signal),
-            self.hook_progress_reporter
-                .as_mut()
-                .map(|r| r.as_mut() as &mut dyn HookProgressReporter),
         )
     }
 
@@ -618,15 +616,11 @@ where
             &told.input,
             output,
             Some(&self.hook_abort_signal),
-            self.hook_progress_reporter
-                .as_mut()
-                .map(|r| r.as_mut() as &mut dyn HookProgressReporter),
         )
     }
 
     /// Async twin of [`Self::run_pre_tool_use_hook`]. Blocking hook work runs
-    /// off-task and progress is forwarded live without holding the reporter
-    /// borrow across an `.await`; result semantics match the sync path.
+    /// off-task; result semantics match the sync path.
     pub(super) async fn run_pre_tool_use_hook_async(
         &mut self,
         tool_name: &str,
@@ -636,16 +630,10 @@ where
         let abort_signal = self.hook_abort_signal.clone();
         let told = ToldCall::of(tool_name, input);
         let (tool_name, input) = (told.name.to_string(), told.input.to_string());
-        let result = self
-            .run_hook_off_task(move |mut reporter| {
-                runner.run_pre_tool_use_with_context(
-                    &tool_name,
-                    &input,
-                    Some(&abort_signal),
-                    Some(&mut reporter),
-                )
-            })
-            .await;
+        let result = run_hook_off_task(move || {
+            runner.run_pre_tool_use_with_context(&tool_name, &input, Some(&abort_signal))
+        })
+        .await;
         told.answered(result)
     }
 
@@ -663,14 +651,13 @@ where
         let told = ToldCall::of(tool_name, input);
         let (tool_name, input) = (told.name.into_owned(), told.input.into_owned());
         let output = output.to_string();
-        self.run_hook_off_task(move |mut reporter| {
+        run_hook_off_task(move || {
             runner.run_post_tool_use_with_context(
                 &tool_name,
                 &input,
                 &output,
                 is_error,
                 Some(&abort_signal),
-                Some(&mut reporter),
             )
         })
         .await
@@ -689,99 +676,15 @@ where
         let told = ToldCall::of(tool_name, input);
         let (tool_name, input) = (told.name.into_owned(), told.input.into_owned());
         let output = output.to_string();
-        self.run_hook_off_task(move |mut reporter| {
+        run_hook_off_task(move || {
             runner.run_post_tool_use_failure_with_context(
                 &tool_name,
                 &input,
                 &output,
                 Some(&abort_signal),
-                Some(&mut reporter),
             )
         })
         .await
-    }
-
-    /// Run one blocking hook closure on a `spawn_blocking` worker, forwarding its
-    /// progress events to the live reporter *as they arrive*. Factored out so the
-    /// three async hook twins share exactly one offload policy (the
-    /// `spawn_blocking` join, the live event forwarding, and the panic mapping)
-    /// rather than repeating it.
-    ///
-    /// `run` receives a [`ChannelHookProgressReporter`] and returns the
-    /// `HookRunResult`; every event it emits is sent over an unbounded channel
-    /// that this loop drains *while* the worker still runs — so a `Started`
-    /// reaches the reporter the moment the hook begins, not only after it exits.
-    /// The live reporter borrow is taken per event and never held across an
-    /// `.await`, the constraint the sync path could not satisfy. Channel FIFO
-    /// preserves event order; a trailing drain flushes any queued events before
-    /// returning.
-    ///
-    /// A worker panic (`JoinError`) maps to [`HookRunResult::failed`], not a
-    /// silent allow: the pre-hook path then denies the tool and the post-hook
-    /// path marks the result an error, so a crashed hook never bypasses policy.
-    async fn run_hook_off_task(
-        &mut self,
-        run: impl FnOnce(crate::hooks::ChannelHookProgressReporter) -> HookRunResult + Send + 'static,
-    ) -> HookRunResult {
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut join = tokio::task::spawn_blocking(move || {
-            run(crate::hooks::ChannelHookProgressReporter::new(event_tx))
-        });
-
-        // Forward events live while the worker runs. `recv()` resolves `None`
-        // once the worker drops its sender (i.e. finished), ending the loop.
-        loop {
-            tokio::select! {
-                biased;
-                event = event_rx.recv() => match event {
-                    Some(event) => self.forward_hook_progress_event(&event),
-                    None => break,
-                },
-                join_result = &mut join => {
-                    // Worker finished (or panicked) before the sender closed the
-                    // channel; fall through to the trailing drain, then return.
-                    return self.finish_off_task(join_result, event_rx);
-                }
-            }
-        }
-
-        self.finish_off_task(join.await, event_rx)
-    }
-
-    /// Drain any events still queued after the worker finished (so none are
-    /// dropped), then translate the join outcome into a `HookRunResult`: the
-    /// worker's own result on success, or a hard failure on panic.
-    fn finish_off_task(
-        &mut self,
-        join_result: Result<HookRunResult, tokio::task::JoinError>,
-        mut event_rx: tokio::sync::mpsc::UnboundedReceiver<HookProgressEvent>,
-    ) -> HookRunResult {
-        while let Ok(event) = event_rx.try_recv() {
-            self.forward_hook_progress_event(&event);
-        }
-        match join_result {
-            Ok(result) => result,
-            Err(join_error) => {
-                HookRunResult::failed(format!("hook worker panicked: {join_error}"))
-            }
-        }
-    }
-
-    /// Forward one hook progress event to the live reporter, taking the borrow
-    /// per event so it is never held across an `.await`.
-    fn forward_hook_progress_event(&mut self, event: &HookProgressEvent) {
-        if let Some(reporter) = self.hook_progress_reporter.as_mut() {
-            reporter.on_event(event);
-        }
-    }
-
-    /// Test seam: drive [`Self::run_hook_off_task`] with a worker that panics,
-    /// so a test can assert a `JoinError` maps to a failed (not silently
-    /// allowed) `HookRunResult` at the shared off-task boundary.
-    #[cfg(test)]
-    pub(super) async fn run_hook_off_task_panicking_for_test(&mut self) -> HookRunResult {
-        self.run_hook_off_task(|_reporter| panic!("simulated hook worker panic"))
-            .await
     }
 
     /// Compact the session, API-first with a deterministic local fallback.
@@ -918,19 +821,27 @@ where
         self.system_prompt = Arc::from(sections);
     }
 
+    /// Judge every call by `own` and by the rules `above` it
+    /// ([`PermissionPolicy::with_rules_above`]): a teammate pane applying the
+    /// permission rules its parent's harness carried (t-2513 §2.1). The mode
+    /// and the tool requirements stay.
+    pub fn add_permission_rules(
+        &mut self,
+        own: &crate::RuntimePermissionRuleConfig,
+        above: &[(std::path::PathBuf, crate::RuntimePermissionRuleConfig)],
+    ) {
+        self.permission_policy = self
+            .permission_policy
+            .clone()
+            .with_permission_rules(own)
+            .with_rules_above(above);
+    }
+
     /// Swap the permission policy in place (live `/permission` or Shift+Tab
     /// cycle). The policy is the only runtime component that depends on the
     /// permission mode, so hosts can switch modes without rebuilding the
     /// runtime — a full rebuild re-spawns MCP subsystems synchronously and
     /// freezes the TUI event loop for seconds.
-    /// Add a rule set to the policy in place — a teammate pane applying the
-    /// permission rules its parent's harness carried (t-2513 §2.1), on top
-    /// of the mode and tool requirements the session was built with.
-    pub fn add_permission_rules(&mut self, rules: &crate::RuntimePermissionRuleConfig) {
-        let policy = self.permission_policy.clone().with_permission_rules(rules);
-        self.permission_policy = policy;
-    }
-
     pub fn set_permission_policy(&mut self, permission_policy: PermissionPolicy) {
         self.hook_runner
             .set_permission_mode(permission_policy.active_mode().as_str());
@@ -1081,7 +992,7 @@ where
             .ok()
             .and_then(|mut guard| guard.take());
         if let Some(reminder) = pending {
-            self.replace_transient_system_reminder_by_prefix(
+            self.set_persisted_compaction_notice(
                 super::reminders::SESSION_START_HOOK_CONTEXT_REMINDER_PREFIX,
                 Some(&reminder),
             );
@@ -1262,7 +1173,7 @@ where
         let context = context.clone();
         let abort = self.hook_abort_signal.clone();
         let result = tokio::task::spawn_blocking(move || {
-            runner.run_lifecycle_event_with_context(event, &context, Some(&abort), None)
+            runner.run_lifecycle_event_with_context(event, &context, Some(&abort))
         })
         .await
         .unwrap_or_else(|error| {
@@ -1287,7 +1198,6 @@ where
             event,
             context,
             Some(&self.hook_abort_signal),
-            None,
         );
         if command_count > 0 {
             self.record_lifecycle_hook_audit(

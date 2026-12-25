@@ -101,51 +101,46 @@ pub(super) fn parse(args: &[String]) -> Result<Request, Refused> {
 
 pub(super) fn run(request: &Request, home: &Path, now_ms: i64) -> Result<Report, Refused> {
     let store = Store::at(home);
-    if let Request::Archive { path, seat, rubric, include_unreviewed } = request {
-        let archived = store.archive(path, seat.as_deref(), *rubric, *include_unreviewed)
-            .map_err(|error| refused(error.to_string()))?;
-        return Ok(Report { text: json!({"archive":path,"result":archived,"settingsChanged":false}).to_string(), exit: 0 });
-    }
-    if let Request::Outcome { case_id, question, correct, reviewer, note } = request {
-        let outcome = Outcome { case_id: case_id.clone(), question: question.clone(), at: now_ms,
-            correct: *correct, reviewer: *reviewer, note: note.clone() };
-        store.outcome(outcome).map_err(|error| refused(error.to_string()))?;
-        return Ok(Report { text: json!({"recorded":true,"caseId":case_id,"question":question}).to_string(), exit: 0 });
-    }
-    if let Request::Review { seat, limit, audit, seed, json } = request {
-        let review = store.review(seat.as_deref(), None, *limit, *audit, *seed)
-            .map_err(|error| refused(error.to_string()))?;
-        let text = if *json {
-            json!({"schemaVersion":1,"cases":review.cases,"invalid":review.invalid,
-                "capacity":learning::store::MAX_CASES,"samples":review.samples}).to_string()
-        } else {
-            let mut text = format!("{} cases selected; {} invalid records. Retention uses smart.jev.labelDrafts.\n",
-                review.samples.len(), review.invalid);
-            for sample in &review.samples {
-                let case = &sample.case;
-                let _ = writeln!(text, "\n{} · {} · rubric {} · {} · {:?}\nQuestions: {}\nRequest: {}\nAnswers: {}",
-                    case.id, case.seat, case.rubric_version, case.model, sample.reason,
-                    sample.remaining.join(", "), case.request, case.answers);
+    let text = match request {
+        Request::Archive { path, seat, rubric, include_unreviewed } => {
+            let archived = store.archive(path, seat.as_deref(), *rubric, *include_unreviewed)
+                .map_err(|error| refused(error.to_string()))?;
+            json!({"archive":path,"result":archived,"settingsChanged":false}).to_string()
+        }
+        Request::Outcome { case_id, question, correct, reviewer, note } => {
+            let outcome = Outcome { case_id: case_id.clone(), question: question.clone(), at: now_ms,
+                correct: *correct, reviewer: *reviewer, note: note.clone() };
+            store.outcome(outcome).map_err(|error| refused(error.to_string()))?;
+            json!({"recorded":true,"caseId":case_id,"question":question}).to_string()
+        }
+        Request::Review { seat, limit, audit, seed, json } => {
+            let review = store.review(seat.as_deref(), None, *limit, *audit, *seed)
+                .map_err(|error| refused(error.to_string()))?;
+            if *json {
+                json!({"schemaVersion":1,"cases":review.cases,"invalid":review.invalid,
+                    "capacity":learning::store::MAX_CASES,"samples":review.samples}).to_string()
+            } else {
+                let mut text = format!("{} cases selected; {} invalid records. Retention uses smart.jev.labelDrafts.\n",
+                    review.samples.len(), review.invalid);
+                for sample in &review.samples {
+                    let case = &sample.case;
+                    let _ = writeln!(text, "\n{} · {} · rubric {} · {} · {:?}\nQuestions: {}\nRequest: {}\nAnswers: {}",
+                        case.id, case.seat, case.rubric_version, case.model, sample.reason,
+                        sample.remaining.join(", "), case.request, case.answers);
+                }
+                text
             }
-            text
-        };
-        return Ok(Report { text, exit: 0 });
-    }
-    let mut snapshot = store.snapshot().map_err(|error| refused(error.to_string()))?;
-    let seat = match request {
-        Request::Review { seat, .. } | Request::Export { seat } => seat.as_deref(),
-        Request::Outcome { .. } | Request::Archive { .. } => None,
+        }
+        Request::Export { seat } => {
+            let mut snapshot = store.snapshot().map_err(|error| refused(error.to_string()))?;
+            if let Some(seat) = seat { snapshot.cases.retain(|case| case.seat == *seat); }
+            let selected_ids = snapshot.cases.iter().map(|case| case.id.as_str()).collect::<std::collections::HashSet<_>>();
+            snapshot.outcomes.retain(|outcome| selected_ids.contains(outcome.case_id.as_str()));
+            json!({"schemaVersion":1,
+                "cases":snapshot.cases,"outcomes":snapshot.outcomes,"invalid":snapshot.invalid}).to_string()
+        }
     };
-    if let Some(seat) = seat { snapshot.cases.retain(|case| case.seat == seat); }
-    let selected_ids = snapshot.cases.iter().map(|case| case.id.as_str()).collect::<std::collections::HashSet<_>>();
-    snapshot.outcomes.retain(|outcome| selected_ids.contains(outcome.case_id.as_str()));
-    match request {
-        Request::Review { .. } => Err(refused("review was not selected")),
-        Request::Export { .. } => Ok(Report { text: json!({"schemaVersion":1,
-            "cases":snapshot.cases,"outcomes":snapshot.outcomes,"invalid":snapshot.invalid}).to_string(), exit: 0 }),
-        Request::Outcome { .. } => Err(refused("outcome was not recorded")),
-        Request::Archive { .. } => Err(refused("archive was not recorded")),
-    }
+    Ok(Report { text, exit: 0 })
 }
 
 #[cfg(test)]

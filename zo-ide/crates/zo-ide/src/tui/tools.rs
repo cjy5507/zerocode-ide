@@ -247,23 +247,21 @@ impl ToolKind {
     }
 
     /// A shell read the runtime ran as its dedicated tool
-    /// ([`tools::redirected_read`]), as a person reads it: the explore row
-    /// that read draws, and the dedicated tool's own result — not the note
-    /// the model reads before it, nor the tool's JSON.
+    /// ([`runtime::split_dedicated_read`]), as a person reads it: the explore
+    /// row that read draws, and the dedicated tool's own result — not the note
+    /// the model reads before it, nor the tool's JSON. A search a saved
+    /// session holds this way keeps the row of its command.
     #[must_use]
-    pub fn redirected_read(body: &ToolResultBody) -> Option<(Self, ToolResultBody)> {
+    pub fn redirected_read(body: &ToolResultBody) -> Option<(Option<Self>, ToolResultBody)> {
         let ToolResultBody::Bash(result) = body else {
             return None;
         };
-        let (read, output) = tools::redirected_read(&result.stdout)?;
+        let (command, tool, output) = runtime::split_dedicated_read(&result.stdout)?;
         let value: serde_json::Value = serde_json::from_str(output).ok()?;
-        let shown = runtime::message_stream::anthropic::tools::format_tool_result(read.tool_name(), &value, false);
-        let explored = match read {
-            tools::DedicatedRead::ReadFile { path, .. } => Explored::Read { name: path },
-            tools::DedicatedRead::Grep { pattern, path, .. } => Explored::Search { query: pattern, path },
-            tools::DedicatedRead::Glob { pattern, .. } => Explored::List { path: pattern },
-        };
-        Some((Self::Explore(vec![explored]), shown))
+        let shown = runtime::message_stream::anthropic::tools::format_tool_result(tool.handler(), &value, false);
+        let kind = tools::dedicated_read_for(command)
+            .map(|read| Self::Explore(vec![Explored::Read { name: read.path }]));
+        Some((kind, shown))
     }
 
     /// A result body that changes the history-cell grammar after completion.
@@ -1478,12 +1476,6 @@ impl ToolGroup {
         self.calls.is_empty()
     }
 
-    /// How many calls the cell holds, finished or not.
-    #[must_use]
-    pub fn call_count(&self) -> usize {
-        self.calls.len()
-    }
-
     /// The group's link and the id it carries, made on the first ask.
     fn link_pair(&self) -> &(String, Hyperlink) {
         self.disclosure.get_or_init(|| {
@@ -1999,7 +1991,7 @@ impl ToolGroup {
     }
 
     /// 가장 오래 도는 호출의 시작 시각 — 활동 표시가 이걸 훑는다.
-    fn active_started(&self) -> Option<Instant> {
+    pub(super) fn active_started(&self) -> Option<Instant> {
         self.calls
             .iter()
             .find(|call| call.done.is_none())
@@ -5320,29 +5312,44 @@ mod row_tests {
 
     const WIDTH: usize = 60;
 
-    /// A `grep` the runtime ran as its search tool shows as that search —
-    /// the read and its matches — and neither the note meant for the model
-    /// nor the search tool's JSON reaches the person.
+    /// A `sed -n` the runtime ran as its read tool shows as that read, and
+    /// neither the note meant for the model nor the tool's JSON reaches the
+    /// person. A saved session also holds searches that ran this way, under
+    /// the handler's name: those keep the row of their command.
     #[test]
-    fn a_shell_read_the_runtime_ran_as_a_search_shows_as_that_search() {
-        let command = "grep -n 'continue' src/parser.rs";
-        let read = tools::dedicated_read_for(command).expect("a plain grep is a dedicated read");
-        let json = r#"{"mode":"content","numFiles":1,"filenames":["src/parser.rs"],"content":"15:            continue;","numLines":1}"#;
-        let body = ToolResultBody::Bash(BashResult {
-            backgrounded: false,
-            exit_code: 0,
-            stdout: format!("{}\n{json}", tools::redirect_note(&read, command)),
-            stderr: String::new(),
-            truncated: false,
-        });
-        let (kind, shown) = ToolKind::redirected_read(&body).expect("seen as the read it was");
-        assert!(
-            matches!(&kind, ToolKind::Explore(items) if matches!(items.as_slice(),
-                [Explored::Search { query, path: Some(path) }] if query == "continue" && path == "src/parser.rs")),
-            "{kind:?}"
+    fn a_shell_read_the_runtime_ran_as_its_own_tool_shows_as_that_read() {
+        let shown = |command: &str, tool: &str, json: &str| {
+            let body = ToolResultBody::Bash(BashResult {
+                backgrounded: false,
+                exit_code: 0,
+                stdout: format!(
+                    "[zo] `{command}` ran as {tool} — the shell is for what the dedicated tools cannot do; call {tool} directly next time.\n{json}"
+                ),
+                stderr: String::new(),
+                truncated: false,
+            });
+            let (kind, shown) = ToolKind::redirected_read(&body).expect("seen as the read it was");
+            let text = super::body_text(&shown);
+            assert!(text.contains("continue;"), "{text}");
+            assert!(!text.contains("[zo]") && !text.contains("numLines"), "{text}");
+            kind
+        };
+        let read = shown(
+            "sed -n 15p src/parser.rs",
+            "Read",
+            r#"{"type":"text","file":{"filePath":"src/parser.rs","content":"continue;","numLines":1,"startLine":15,"totalLines":20}}"#,
         );
-        let text = super::body_text(&shown);
-        assert!(!text.contains("[zo]") && !text.contains("numLines"), "{text}");
+        assert!(
+            matches!(&read, Some(ToolKind::Explore(items)) if matches!(items.as_slice(),
+                [Explored::Read { name }] if name == "src/parser.rs")),
+            "{read:?}"
+        );
+        let search = shown(
+            "grep -n 'continue' src/parser.rs",
+            "grep_search",
+            r#"{"mode":"content","numFiles":1,"filenames":["src/parser.rs"],"content":"15:            continue;","numLines":1}"#,
+        );
+        assert!(search.is_none(), "{search:?}");
     }
 
     /// Any other shell output stays a shell result.

@@ -1527,23 +1527,23 @@ fn a_skill_with_trigger_keys_still_loads_with_its_invocation() {
     );
 }
 
-/// The prompt index stops at its cap; the list a person scrolls and the
-/// names a person types do not. A proposed draft is in neither.
+/// The prompt says how many skills there are and lists as many as its token
+/// budget holds; the list a person scrolls and the names a person types hold
+/// them all. A proposed draft is in none of them.
 #[test]
-fn every_active_skill_is_callable_past_the_prompt_index_cap() {
-    use super::{discover_all_skills, discover_skills_index, MAX_SKILL_INDEX_ENTRIES};
+fn every_active_skill_is_callable_and_counted_in_the_prompt() {
+    use super::discover_all_skills;
 
     let root = own_root().unwrap_or_else(temp_dir);
     let homes = no_global_homes(&root);
     with_root_exported(
-        "every_active_skill_is_callable_past_the_prompt_index_cap",
+        "every_active_skill_is_callable_and_counted_in_the_prompt",
         &root,
         &homes,
         false,
         |root| {
             let skills = root.join(".zo").join("skills");
-            let past_the_cap = MAX_SKILL_INDEX_ENTRIES + 3;
-            for index in 0..past_the_cap {
+            for index in 0..60 {
                 let dir = skills.join(format!("skill-{index:02}"));
                 fs::create_dir_all(&dir).expect("skill dir");
                 fs::write(dir.join("SKILL.md"), format!("---\ndescription: number {index}\n---\nBody {index}\n"))
@@ -1554,10 +1554,12 @@ fn every_active_skill_is_callable_past_the_prompt_index_cap() {
             fs::write(draft.join("SKILL.md"), "---\ndescription: a draft\nstate: proposed\n---\nDraft\n")
                 .expect("write draft");
 
-            assert_eq!(discover_skills_index(root).len(), MAX_SKILL_INDEX_ENTRIES);
+            let context = ProjectContext::discover(root, "2026-12-25").expect("context");
+            let prompt = SystemPromptBuilder::new().with_project_context(context).build().join("\n");
+            assert!(prompt.contains("Project skills discovered: 60."), "{prompt}");
+            assert!(prompt.contains("`skill-59`"), "the budget holds every short line: {prompt}");
             let all = discover_all_skills(root);
-            assert_eq!(all.len(), past_the_cap);
-            assert!(all.iter().any(|entry| entry.name == format!("skill-{:02}", past_the_cap - 1)));
+            assert_eq!(all.len(), 60);
             assert!(all.iter().all(|entry| entry.name != "zz-draft"), "a proposed draft is callable");
         },
     );
@@ -2011,7 +2013,7 @@ fn a_section_that_teaches_a_tool_is_sent_only_to_a_session_that_reaches_it() {
     let teaching: [(&str, &[&str]); 4] = [
         ("AskUserQuestion", &["# Clarifying questions"]),
         ("Workflow", &["# Delegation and workflow routing"]),
-        ("skill_load", &["# Skills and library documentation", super::SKILLS_INDEX_HEADING]),
+        ("skill_search", &["# Skills and library documentation", super::SKILLS_INDEX_HEADING]),
         ("MemoryWrite", &["# Persistent memory"]),
     ];
     let taught: Vec<&str> = teaching.iter().flat_map(|(_, headings)| headings.iter().copied()).collect();
@@ -2044,7 +2046,7 @@ fn a_section_that_teaches_a_tool_is_sent_only_to_a_session_that_reaches_it() {
         }
         assert_eq!(one.len(), core.len() + headings.len(), "{tool} keeps {headings:?} alone");
     }
-    for tool in ["Skill", "skill_load", "skill_search"] {
+    for tool in ["Skill", "skill_search"] {
         let one = build(PromptToolReach::from_fn(|name| name == tool));
         assert_eq!(skill_page_bullet(&one), Some(page_bullet), "{tool} keeps the Skill bullet");
         assert!(
@@ -3316,20 +3318,16 @@ fn the_tool_road_gives_descriptions_the_room_the_names_leave() {
     }
 }
 
-/// The tool road names two deferred tools, and a deferred tool whose input the
+/// The tool road names a deferred tool, and a deferred tool whose input the
 /// model was never shown costs a lookup turn before its first use. The
-/// section therefore writes both calls out, and never sends the model to
-/// look the schemas up.
+/// section therefore writes the call out, and never sends the model to
+/// look the schema up.
 #[test]
-fn the_tool_road_shows_both_calls_so_neither_needs_a_lookup_turn() {
+fn the_tool_road_writes_the_search_call_out_so_it_needs_no_lookup_turn() {
     let tools = super::render_skills_tools(&skill_catalog(40, 30));
     assert!(
         tools.contains(r#"{"name":"skill_search","input":{"task":"#),
         "the search call is written out: {tools}"
-    );
-    assert!(
-        tools.contains(r#"{"name":"skill_load","input":{"names":["#),
-        "the load call is written out: {tools}"
     );
     assert!(tools.contains("`CapabilityInvoke`"), "{tools}");
     assert!(
@@ -3363,7 +3361,7 @@ fn a_rendered_prompt_carries_one_road_or_the_other_and_never_both() {
     context.skills_index_road = super::SkillsIndexRoad::Tools;
     let with_tools = rendered(&context);
     assert!(with_tools.contains("`skill-00`"));
-    assert!(with_tools.contains("skill_search") && with_tools.contains("skill_load"));
+    assert!(with_tools.contains("skill_search"));
     // Both still carry the heading the prompt-input report bills by.
     for prompt in [&with_index, &with_tools] {
         assert!(prompt.contains(super::SKILLS_INDEX_HEADING));

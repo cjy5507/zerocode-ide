@@ -598,6 +598,36 @@ mod pricing_contract {
     }
 
     #[test]
+    fn each_release_is_priced_at_its_own_rates_under_the_names_clients_send() {
+        let day = pricing_day("2026-11-23").unwrap();
+        for (model, input, cache_read, output) in [
+            ("claude-3-5-sonnet-20241022", 3.0, 0.3, 15.0),
+            ("claude-sonnet-4-20250514", 3.0, 0.3, 15.0),
+            ("Claude-Sonnet-4", 3.0, 0.3, 15.0),
+            ("claude-sonnet-4-6", 3.0, 0.3, 15.0),
+            ("claude-3-opus-20240229", 15.0, 1.5, 75.0),
+            ("CLAUDE-OPUS-4", 15.0, 1.5, 75.0),
+            ("claude-opus-4-6", 5.0, 0.5, 25.0),
+            ("claude-opus-4-8", 5.0, 0.5, 25.0),
+            ("Claude-HAIKU-3", 0.25, 0.025, 1.25),
+            ("claude-haiku-4-5-20251001", 1.0, 0.1, 5.0),
+            ("claude-fable-5", 10.0, 1.0, 50.0),
+            // The point release differs from its parent in the cache read alone.
+            ("claude-fable-5-1", 10.0, 0.25, 50.0),
+            ("gpt-5.5", 5.0, 0.5, 30.0),
+            ("gemini-3.5-flash", 1.5, 0.15, 9.0),
+            ("gemini-3.1-pro-preview", 2.0, 0.2, 12.0),
+        ] {
+            let price =
+                price_at(model, day).map(|price| (price.input, price.cache_read, price.output));
+            assert_eq!(price, Some((input, cache_read, output)), "{model}");
+        }
+        for unknown in ["mistral-large-2", ""] {
+            assert!(price_at(unknown, day).is_none(), "{unknown:?}");
+        }
+    }
+
+    #[test]
     fn a_new_model_id_is_read_from_data() {
         let mut data: serde_json::Value = serde_json::from_str(DATA).unwrap();
         data["rows"]

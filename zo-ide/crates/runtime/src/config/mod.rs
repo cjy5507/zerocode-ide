@@ -42,9 +42,6 @@ use self::parsers::{
     validate_optional_hooks_config,
 };
 
-/// Schema name advertised by generated settings files.
-pub const ZO_SETTINGS_SCHEMA_NAME: &str = "SettingsSchema";
-
 /// The project's record of the MCP servers an operator has consented to run,
 /// as a person types it. The one spelling: the parser that reads the record,
 /// the writer that records a name in it, and the message that explains the
@@ -506,6 +503,7 @@ pub struct McpRemoteServerConfig {
     pub headers: BTreeMap<String, String>,
     pub headers_helper: Option<String>,
     pub oauth: Option<McpOAuthConfig>,
+    pub tool_call_timeout_ms: Option<u64>,
 }
 
 /// Configuration for an MCP server reached over WebSocket.
@@ -514,6 +512,7 @@ pub struct McpWebSocketServerConfig {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub headers_helper: Option<String>,
+    pub tool_call_timeout_ms: Option<u64>,
 }
 
 /// Configuration for an MCP server addressed through an SDK name.
@@ -1682,7 +1681,7 @@ pub fn write_local_settings_for_a_tool(
     };
     let read_now = match &standing {
         Some((_, contents)) if !contents.trim().is_empty() => {
-            match serde_json::from_str::<serde_json::Value>(contents) {
+            match core_types::json::settings_value(contents) {
                 Ok(serde_json::Value::Object(document)) => document,
                 _ => {
                     return Err(ConfigError::Parse(format!(
@@ -3348,25 +3347,6 @@ impl RuntimeHookConfig {
             })
             .cloned()
             .collect()
-    }
-
-    /// Whether at least one enabled rule matches `event` and `tool_name`.
-    #[must_use]
-    pub fn has_matching_rules(
-        &self,
-        event: crate::hooks::HookEvent,
-        tool_name: Option<&str>,
-    ) -> bool {
-        if self.disabled_all {
-            return false;
-        }
-        self.rules_for_event(event).iter().any(|rule| {
-            rule.enabled
-                && match tool_name {
-                    Some(name) => rule.matcher.matches(name),
-                    None => true,
-                }
-        })
     }
 
     /// Commands for `event` whose matcher accepts `tool_name`. Pass `None` for

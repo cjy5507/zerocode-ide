@@ -98,6 +98,10 @@ pub(crate) struct Overview {
     /// read, counted in lines; `None` when the registry had cut that log's
     /// head off, so no count lines up with an earlier one (t-167212).
     shell_start: Option<usize>,
+    /// The selected row, or the agent whose page was open, has left by itself,
+    /// so the cursor stands on a row nobody chose: `s` waits until the person
+    /// moves it.
+    unchosen: bool,
 }
 
 impl Overview {
@@ -118,6 +122,7 @@ impl Overview {
             registry,
             shell_source,
             shell_start: None,
+            unchosen: false,
         }
     }
 
@@ -129,13 +134,7 @@ impl Overview {
         let selected_id = self.selected_id();
         self.shells = read_shells(&self.shell_source, &self.shells);
         match self.stage.clone() {
-            Stage::List => {
-                let selected = selected_id
-                    .as_deref()
-                    .and_then(|id| self.index_of(id))
-                    .unwrap_or(self.view.selected);
-                self.view = list_view(&self.agents, &self.shells, selected, now_unix());
-            }
+            Stage::List => self.read_list_again(selected_id.as_deref(), self.view.selected),
             Stage::Shell(task_id) => {
                 // The page follows the output while its newest line is in
                 // view; scrolled back, it stays on the line the person put
@@ -424,18 +423,13 @@ impl Overview {
         };
         self.agents = agents;
         match self.stage.clone() {
-            Stage::List => {
-                let selected = selected_id
-                    .as_deref()
-                    .and_then(|id| self.index_of(id))
-                    .unwrap_or(0);
-                self.view = list_view(&self.agents, &self.shells, selected, now_unix());
-            }
+            Stage::List => self.read_list_again(selected_id.as_deref(), 0),
             Stage::Detail(id) => {
                 if let Some(agent) = self.agent(&id) {
                     self.view = detail_view(agent, self.view.selected);
                 } else {
                     self.show_list();
+                    self.read_list_again(Some(&id), 0);
                 }
             }
             Stage::Stop(id) => {
@@ -447,6 +441,17 @@ impl Overview {
             // existing SendMessage contract resumes a just-finished agent with
             // its transcript intact. A shell's page is not the agents' to move.
             Stage::Message(_) | Stage::Shell(_) => {}
+        }
+    }
+
+    /// The list with the cursor on the row `selected_id` still, or, once that
+    /// row has left, at `otherwise`.
+    fn read_list_again(&mut self, selected_id: Option<&str>, otherwise: usize) {
+        let at = selected_id.and_then(|id| self.index_of(id));
+        self.unchosen |= selected_id.is_some() && at.is_none();
+        self.view = list_view(&self.agents, &self.shells, at.unwrap_or(otherwise), now_unix());
+        if self.unchosen {
+            self.view.footer = format!("up/down select · {OPEN_KEY_LABEL}/esc close");
         }
     }
 
@@ -467,9 +472,10 @@ impl Overview {
     }
 
     /// The list's footer says what the keys do to the row under the cursor:
-    /// a shell is opened and read, never messaged or stopped from here.
+    /// a shell is opened, read and stopped, never messaged.
     fn name_the_rows_keys(&mut self) {
         if self.stage == Stage::List {
+            self.unchosen = false;
             self.view.footer = list_footer(self.view.selected >= self.agents.len() && !self.shells.is_empty());
         }
     }
@@ -536,15 +542,23 @@ impl Overview {
     }
 
     fn begin_stop(&mut self) {
+        if self.unchosen && self.stage == Stage::List {
+            return;
+        }
         let agent_id = match &self.stage {
             Stage::Detail(id) => id.clone(),
             Stage::List => {
                 let Some(agent) = self.agents.get(self.view.selected) else {
+                    self.stop_shell();
                     return;
                 };
                 agent.agent_id.clone()
             }
-            Stage::Message(_) | Stage::Stop(_) | Stage::Shell(_) => return,
+            Stage::Shell(_) => {
+                self.stop_shell();
+                return;
+            }
+            Stage::Message(_) | Stage::Stop(_) => return,
         };
         let Some(agent) = self.agent(&agent_id) else {
             self.show_list();
@@ -552,6 +566,17 @@ impl Overview {
         };
         self.view = stop_view(&agent.label);
         self.stage = Stage::Stop(agent_id);
+    }
+
+    /// End the shell under the cursor, or the open page's, as `TaskStop` ends
+    /// it. No question comes first: the command can be run again. Its page
+    /// stands open to say so, and a second press there finds no other shell.
+    fn stop_shell(&mut self) {
+        self.enter();
+        if let Stage::Shell(task_id) = &self.stage {
+            let _ = self.shell_source.tasks.stop(task_id);
+            self.tend_shells();
+        }
     }
 
     /// Move one level back. Returns `true` when the whole overview should close.
@@ -584,6 +609,7 @@ impl Overview {
         self.composer.clear();
         self.message = None;
         self.stage = Stage::List;
+        self.unchosen = false;
         self.view = list_view(&self.agents, &self.shells, 0, now_unix());
     }
 
@@ -701,7 +727,7 @@ fn list_view(agents: &[SubagentProgress], shells: &[Shell], selected: usize, now
 
 fn list_footer(shell_selected: bool) -> String {
     if shell_selected {
-        format!("enter output · {OPEN_KEY_LABEL}/esc close")
+        format!("enter output · s stop · {OPEN_KEY_LABEL}/esc close")
     } else {
         format!("enter details · m message · s stop · {OPEN_KEY_LABEL}/esc close")
     }
@@ -799,7 +825,7 @@ fn shell_view(task: Option<&Task>, now: u64, kept: Option<(usize, Option<usize>)
         note_effort: None,
         selected: selected.min(last),
         rows,
-        footer: "up/down scroll · esc back".to_string(),
+        footer: if running { "s stop · up/down scroll · esc back" } else { "up/down scroll · esc back" }.to_string(),
         preview: Vec::new(),
         highlight_selected_row: false,
     };
@@ -1105,7 +1131,7 @@ mod tests {
 
     /// t-167212: a running shell is a row after the agents, by its command;
     /// Enter opens its page on the newest line of its output, Esc goes back.
-    /// It is read there, never messaged or stopped.
+    /// It takes no message.
     #[test]
     fn a_shell_is_a_row_after_the_agents_and_opens_on_the_end_of_its_output() {
         let (source, _) = running_shell("cargo test --workspace", "compiling\nrunning 3 tests\ntest a ... ok\n");
@@ -1118,9 +1144,8 @@ mod tests {
         assert!(list.footer.starts_with("enter details · m message"), "{:?}", list.footer);
 
         press(&mut overview, KeyCode::Down);
-        assert_eq!(overview.picker().expect("list").footer, "enter output · alt+a/esc close");
+        assert_eq!(overview.picker().expect("list").footer, "enter output · s stop · alt+a/esc close");
         press(&mut overview, KeyCode::Char('m'));
-        press(&mut overview, KeyCode::Char('s'));
         assert!(overview.question().is_none(), "a shell takes no message");
         assert_eq!(overview.picker().expect("still the list").title, "Running agents and shells");
 
@@ -1132,10 +1157,81 @@ mod tests {
         assert_eq!(output, ["compiling", "running 3 tests", "test a ... ok"]);
         assert_eq!(page.rows[0].label, "output");
         assert_eq!(page.selected, 2, "opened on the newest line");
-        assert_eq!(page.footer, "up/down scroll · esc back");
+        assert_eq!(page.footer, "s stop · up/down scroll · esc back");
 
         press(&mut overview, KeyCode::Esc);
         assert_eq!(overview.picker().expect("back at the list").title, "Running agents and shells");
+    }
+
+    /// `s` stops the shell under the cursor, or the one whose page is open,
+    /// and nothing else: the page stands there after it, saying `stopped`.
+    #[test]
+    fn s_stops_the_shell_and_a_second_press_reaches_no_other() {
+        use runtime::background_log::BACKGROUND_BASH;
+        use runtime::task_registry::TaskStatus;
+
+        for from_the_page in [false, true] {
+            let (source, _) = running_shell("make serve", "ready\n");
+            let tasks = std::sync::Arc::clone(&source.tasks);
+            let second = tasks.create_background_process("make watch", Some(BACKGROUND_BASH), Some("session-a"));
+            tasks.set_status(&second.task_id, TaskStatus::Running).unwrap();
+            let mut overview = Overview::new(Vec::new(), test_registry(), source);
+            if from_the_page {
+                press(&mut overview, KeyCode::Enter);
+            }
+            press(&mut overview, KeyCode::Char('s'));
+            press(&mut overview, KeyCode::Char('s'));
+
+            let stopped = tasks.list(Some(TaskStatus::Stopped));
+            assert_eq!(stopped.len(), 1, "{stopped:?}");
+            let page = overview.picker().expect("the stopped shell's page");
+            assert_eq!(page.title, stopped[0].prompt);
+            assert!(page.note.ends_with(" · stopped"), "{:?}", page.note);
+            assert_eq!(page.footer, "up/down scroll · esc back");
+        }
+    }
+
+    /// A shell that ends by itself just before the key leaves the cursor on
+    /// its neighbour: `s` stops nothing until the person has moved the cursor.
+    #[test]
+    fn s_reaches_no_neighbour_when_the_selected_shell_has_just_ended() {
+        use runtime::background_log::BACKGROUND_BASH;
+        use runtime::task_registry::TaskStatus;
+
+        let (source, _) = running_shell("make serve", "ready\n");
+        let tasks = std::sync::Arc::clone(&source.tasks);
+        let second = tasks.create_background_process("make watch", Some(BACKGROUND_BASH), Some("session-a"));
+        tasks.set_status(&second.task_id, TaskStatus::Running).unwrap();
+        let mut overview = Overview::new(vec![agent("agent-1", "scout")], test_registry(), source);
+        press(&mut overview, KeyCode::Down);
+        let ended = overview.selected_id().expect("a shell");
+        tasks.set_status(&ended, TaskStatus::Completed).unwrap();
+        overview.tend_shells();
+
+        press(&mut overview, KeyCode::Char('s'));
+        assert!(tasks.list(Some(TaskStatus::Stopped)).is_empty(), "nobody chose the other shell");
+        assert_eq!(overview.picker().expect("list").footer, "up/down select · alt+a/esc close");
+
+        press(&mut overview, KeyCode::Up);
+        press(&mut overview, KeyCode::Down);
+        press(&mut overview, KeyCode::Char('s'));
+        assert_eq!(tasks.list(Some(TaskStatus::Stopped)).len(), 1, "chosen, it is stopped");
+    }
+
+    /// An agent that ends while its page is open gives the list back with the
+    /// cursor on a row nobody chose: `s`, meant for that agent, stops nothing.
+    #[test]
+    fn s_reaches_no_shell_when_the_agent_on_the_page_has_just_ended() {
+        use runtime::task_registry::TaskStatus;
+
+        let (source, _) = running_shell("make serve", "ready\n");
+        let tasks = std::sync::Arc::clone(&source.tasks);
+        let mut overview = Overview::new(vec![agent("agent-1", "scout")], test_registry(), source);
+        press(&mut overview, KeyCode::Enter);
+        overview.refresh(Vec::new());
+
+        press(&mut overview, KeyCode::Char('s'));
+        assert!(tasks.list(Some(TaskStatus::Stopped)).is_empty(), "nobody chose the shell");
     }
 
     /// t-167212: the open page follows the shell's output, keeps a place the

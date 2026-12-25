@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use plugins::PluginTool;
-use runtime::{permission_enforcer::PermissionEnforcer, McpDegradedReport, PermissionMode, PermissionPolicy};
+use runtime::{permission_enforcer::PermissionEnforcer, PermissionMode, PermissionPolicy};
 use serde_json::Value;
 
 use core_types::tool_names::CoreTool;
@@ -97,6 +97,10 @@ pub struct GlobalToolRegistry {
     /// `Vec` clone would leave those copies stale (the G20 inbound-MCP gap).
     /// `Clone` stays derived: cloning an `Arc` shares the same `Mutex`.
     runtime_tools: Arc<Mutex<Vec<RuntimeToolDefinition>>>,
+    /// Why a configured MCP server has no tools here, a line for each
+    /// ([`Self::set_unavailable_mcp_servers`]). Shared by every clone, like
+    /// `runtime_tools`.
+    unavailable_mcp_servers: Arc<Mutex<Vec<String>>>,
     enforcer: Option<PermissionEnforcer>,
     context: ToolContext,
     /// What this process can reach of the tools that run through a road
@@ -206,32 +210,6 @@ impl McpPassthrough {
 pub(crate) struct SearchableToolSpec {
     pub name: String,
     pub description: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToggleableToolSource {
-    Builtin,
-    Runtime,
-    Plugin,
-}
-
-impl ToggleableToolSource {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Builtin => "builtin",
-            Self::Runtime => "mcp",
-            Self::Plugin => "plugin",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToggleableTool {
-    pub name: String,
-    pub description: Option<String>,
-    pub source: ToggleableToolSource,
-    pub enabled: bool,
 }
 
 type ToolSpecFactory = fn() -> Vec<ToolSpec>;
@@ -363,19 +341,18 @@ const DEFERRED_TOOL_NAMES_EXTRA: &[&str] = &[
     "SendUserMessage",
     "SkillDistill",
     "SkillReview",
-    // The skill index's replacement (t-5629), deferred for the reason every
+    // The search beside the skill index (t-5629), deferred for the reason every
     // ranked list is: a turn that needs no skill never looks, and a turn that
     // does pays one lookup against the 900 tokens the index spent on every
     // request.
     //
-    // They carry no `DEFERRED_TOOL_HOOKS` line — the prompt section that
-    // replaces the index already says when to reach for them, on the one road
-    // where they matter — but they ARE named in the manifest, because a
+    // It carries no `DEFERRED_TOOL_HOOKS` line — the prompt section that
+    // replaces the index already says when to reach for it, on the one road
+    // where it matters — but it IS named in the manifest, because a
     // deferred tool the fixed harness never promises is one the model has no
     // reason to open on the other road (`harness_budget`'s
     // `every_fixed_harness_tool_name_is_registered_or_deferred_reachable`).
     "skill_search",
-    "skill_load",
     "Sleep",
     // Only reachable once you hold an agent id, and the result that hands you
     // one names this tool — so the name in the deferred list is enough.
@@ -820,6 +797,7 @@ impl GlobalToolRegistry {
         Self {
             plugin_tools: Vec::new(),
             runtime_tools: Arc::new(Mutex::new(Vec::new())),
+            unavailable_mcp_servers: Arc::default(),
             enforcer: None,
             context: ToolContext::new(),
             reach: ToolReach::here(),
@@ -847,6 +825,7 @@ impl GlobalToolRegistry {
         Ok(Self {
             plugin_tools,
             runtime_tools: Arc::new(Mutex::new(Vec::new())),
+            unavailable_mcp_servers: Arc::default(),
             enforcer: None,
             context: ToolContext::new(),
             reach: ToolReach::here(),
@@ -917,6 +896,16 @@ impl GlobalToolRegistry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = runtime_tools;
         Ok(())
+    }
+
+    /// What `ToolSearch` says of the MCP servers whose tools it cannot find:
+    /// one line for each, with the reason. It takes the place of what was said
+    /// before.
+    pub fn set_unavailable_mcp_servers(&self, lines: Vec<String>) {
+        *self
+            .unavailable_mcp_servers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = lines;
     }
 
     /// Withhold from the offer the tools `policy` — the session's permission
@@ -1224,48 +1213,8 @@ impl GlobalToolRegistry {
     }
 
     #[must_use]
-    pub fn toggleable_tools(&self) -> Vec<ToggleableTool> {
-        let builtin = mvp_tool_specs()
-            .iter()
-            .map(|spec| ToggleableTool {
-                name: spec.name.to_string(),
-                description: Some(spec.description.to_string()),
-                source: ToggleableToolSource::Builtin,
-                enabled: !self.is_tool_disabled(spec.name),
-            });
-        let runtime = self
-            .runtime_tools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|tool| ToggleableTool {
-                name: tool.name.clone(),
-                description: tool.description.clone(),
-                source: ToggleableToolSource::Runtime,
-                enabled: !self.is_tool_disabled(&tool.name),
-            })
-            .collect::<Vec<_>>();
-        let plugin = self.plugin_tools.iter().map(|tool| {
-            let definition = tool.definition();
-            ToggleableTool {
-                name: definition.name.clone(),
-                description: definition.description.clone(),
-                source: ToggleableToolSource::Plugin,
-                enabled: !self.is_tool_disabled(&definition.name),
-            }
-        });
-        builtin.chain(runtime).chain(plugin).collect()
-    }
-
-    #[must_use]
-    pub fn search(
-        &self,
-        query: &str,
-        max_results: usize,
-        pending_mcp_servers: Option<Vec<String>>,
-        mcp_degraded: Option<McpDegradedReport>,
-    ) -> ToolSearchOutput {
-        self.search_with_work_browser(query, max_results, pending_mcp_servers, mcp_degraded, || {
+    pub fn search(&self, query: &str, max_results: usize) -> ToolSearchOutput {
+        self.search_with_work_browser(query, max_results, || {
             crate::browser_execution::installed_program().is_some()
         })
     }
@@ -1279,8 +1228,6 @@ impl GlobalToolRegistry {
         &self,
         query: &str,
         max_results: usize,
-        pending_mcp_servers: Option<Vec<String>>,
-        mcp_degraded: Option<McpDegradedReport>,
         work_browser_installed: impl FnOnce() -> bool,
     ) -> ToolSearchOutput {
         let query = query.trim().to_string();
@@ -1317,8 +1264,11 @@ impl GlobalToolRegistry {
             query,
             normalized_query,
             total_deferred_tools: specs.len(),
-            pending_mcp_servers,
-            mcp_degraded,
+            unavailable_mcp_servers: self
+                .unavailable_mcp_servers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
         }
     }
 
@@ -1470,8 +1420,7 @@ impl GlobalToolRegistry {
     fn execute_tool_search(&self, input: &Value) -> Result<String, ToolError> {
         maybe_enforce_permission_check(self.enforcer.as_ref(), "ToolSearch", input)?;
         let asked = from_value::<misc_tools::ToolSearchInput>(input)?;
-        let raw =
-            to_pretty_json(self.search(&asked.query, asked.max_results.unwrap_or(5), None, None))?;
+        let raw = to_pretty_json(self.search(&asked.query, asked.max_results.unwrap_or(5)))?;
         Ok(finish_successful_tool_output(&self.context, "ToolSearch", input, raw, None))
     }
 
@@ -1567,6 +1516,11 @@ impl GlobalToolRegistry {
     }
 }
 
+/// A tool of 1.1.243 whose work `Skill` does now. The prompt of a conversation
+/// opened then still tells the model to call it, so nobody is asked for leave
+/// first, and the answer names `Skill`.
+pub const FORMER_SKILL_TOOL: &str = "skill_load";
+
 /// Compose the human/model-readable body of an "unsupported tool" error:
 /// the offending name, up to two nearest registered names (only when close
 /// enough to be a real typo — never a noise guess), and, always, where a name
@@ -1607,6 +1561,7 @@ fn unknown_tool_message(name: &str, candidates: &[String]) -> String {
 /// the edit distance is at most a third of the longer name (clamped to 2..=4),
 /// so a genuine typo (`reed`→`Read`, `tool_serch`→`ToolSearch`) is offered while
 /// an unrelated name (`frobnicate`) yields nothing — the "no wild guesses" bar.
+/// [`FORMER_SKILL_TOOL`] gets `Skill`, however far apart the two names are.
 fn closest_tool_names(name: &str, candidates: &[String]) -> Vec<String> {
     let query = name.to_ascii_lowercase();
     let mut ranked: Vec<(usize, &str)> = candidates
@@ -1617,6 +1572,9 @@ fn closest_tool_names(name: &str, candidates: &[String]) -> Vec<String> {
                 // Identical modulo case — the caller already failed to resolve
                 // it, so echoing it back as a suggestion would be noise.
                 return None;
+            }
+            if query == FORMER_SKILL_TOOL && lowered == "skill" {
+                return Some((0, candidate.as_str()));
             }
             let distance = core_types::text::levenshtein_distance(&query, &lowered);
             let longer = query.chars().count().max(lowered.chars().count());
@@ -1701,7 +1659,7 @@ mod tests {
         };
         let reachable = |registry: &GlobalToolRegistry| {
             registry
-                .search("select:imagegen", 1, None, None)
+                .search("select:imagegen", 1)
                 .schemas
                 .iter()
                 .any(|definition| definition.name == "imagegen")
@@ -1769,7 +1727,7 @@ mod tests {
         let registry = crate::tests::builtin_registry_outside_cwd_windows();
         registry.context().set_active_model("claude-opus-5-5");
 
-        let found = registry.search(&format!("select:{}", core_types::tool_names::APPLY_PATCH), 3, None, None);
+        let found = registry.search(&format!("select:{}", core_types::tool_names::APPLY_PATCH), 3);
 
         assert!(
             found.schemas.iter().all(|schema| schema.name != core_types::tool_names::APPLY_PATCH),
@@ -1890,7 +1848,7 @@ mod tests {
         };
         let before = wire(&registry);
         for query in ["select:Workflow", "select:REPL", "worktree", "cron schedule"] {
-            let found = registry.search(query, 10, None, None);
+            let found = registry.search(query, 10);
             assert!(
                 !found.schemas.is_empty(),
                 "{query} should still FIND tools — deferral is about advertising, not hiding"
@@ -2055,7 +2013,7 @@ mod tests {
     #[test]
     fn tool_search_returns_full_schemas_for_selected_deferred_tools() {
         let registry = crate::tests::builtin_registry_outside_cwd_windows();
-        let output = registry.search("select:Workflow", 3, None, None);
+        let output = registry.search("select:Workflow", 3);
 
         assert_eq!(output.matches, vec!["Workflow".to_string()]);
         let schema = output
@@ -2131,12 +2089,14 @@ mod tests {
             "find_symbol",
             "impact",
             "InstrumentLog",
+            "loop_schedule",
             "LSP",
             "MCPTool",
             "TaskCreate",
             "TaskGet",
             "TaskUpdate",
             "RunTaskPacket",
+            "skill_load",
             "Monitor",
             "SyntheticOutput",
             "WorkerCreate",
@@ -2251,6 +2211,25 @@ mod tests {
         );
     }
 
+    /// A name that only begins like a tool's is no call of that tool: it gets the
+    /// tool it is a slip of, or none.
+    #[test]
+    fn a_name_that_begins_like_a_tool_is_not_taken_for_it() {
+        let registry = crate::tests::builtin_registry_outside_cwd_windows();
+        let answer = |name: &str| registry.execute(name, &json!({})).expect_err("no such tool").to_string();
+        for (asked, offered) in [
+            (super::FORMER_SKILL_TOOL, "Skill"),
+            ("bash_output", "TaskOutput"),
+            ("workflow_runs", "WorkflowRuns"),
+            ("skill_review", "SkillReview"),
+        ] {
+            assert!(answer(asked).contains(&format!("did you mean `{offered}`?")), "{}", answer(asked));
+        }
+        for stranger in ["write_todos", "read_mcp_resource", "agent_stop"] {
+            assert!(!answer(stranger).contains("did you mean"), "{}", answer(stranger));
+        }
+    }
+
     #[test]
     fn unknown_tool_message_suggests_near_names_and_always_hints_toolsearch() {
         let candidates = vec![
@@ -2260,7 +2239,12 @@ mod tests {
             "grep_search".to_string(),
             "glob_search".to_string(),
             "ToolSearch".to_string(),
+            "Skill".to_string(),
+            "skill_search".to_string(),
         ];
+
+        let longer = super::unknown_tool_message("skill_load", &candidates);
+        assert!(longer.contains("did you mean `Skill`?"), "got: {longer}");
 
         // A near-miss typo yields a concrete "did you mean" plus the hint.
         // Offered under the name a model is shown.
@@ -2380,12 +2364,7 @@ mod tests {
         assert!(!permissions.contains("mcp__demo__echo"));
         assert!(!permissions.contains("plugin_demo"));
 
-        let search = registry.search(
-            "select:WebSearch,mcp__demo__echo,plugin_demo",
-            5,
-            None,
-            None,
-        );
+        let search = registry.search("select:WebSearch,mcp__demo__echo,plugin_demo", 5);
         assert!(search.matches.is_empty());
 
         let allowed = registry
@@ -2408,34 +2387,6 @@ mod tests {
                 "{name} should return PermissionDenied, got {error:?}"
             );
         }
-    }
-
-    #[test]
-    fn toggleable_tools_keep_disabled_tools_visible_with_state() {
-        let registry = crate::tests::with_plugin_tools_outside_cwd_windows(vec![plugin_tool("plugin_demo")])
-            .expect("plugin registry")
-            .with_runtime_tools(vec![runtime_tool("mcp__demo__echo")])
-            .expect("runtime tool")
-            .with_disabled_tools(BTreeSet::from([
-                "WebSearch".to_string(),
-                "mcp__demo__echo".to_string(),
-                "plugin_demo".to_string(),
-            ]));
-
-        let tools = registry.toggleable_tools();
-        for name in ["WebSearch", "mcp__demo__echo", "plugin_demo"] {
-            let tool = tools
-                .iter()
-                .find(|tool| tool.name == name)
-                .unwrap_or_else(|| panic!("{name} should stay visible in /tools"));
-            assert!(!tool.enabled, "{name} should be marked disabled");
-        }
-        assert!(
-            tools
-                .iter()
-                .any(|tool| tool.name == "read_file" && tool.enabled),
-            "enabled builtin tools remain visible and enabled"
-        );
     }
 
     #[test]
@@ -2465,7 +2416,7 @@ mod tests {
         );
         // Searching on the CLONE finds it for the ORIGINAL too — the tool list
         // is one shared Arc — and neither wire moves.
-        let output = clone.search("select:mcp_demo", 3, None, None);
+        let output = clone.search("select:mcp_demo", 3);
         assert_eq!(output.matches, vec!["mcp_demo".to_string()]);
         assert!(
             !registry
@@ -2574,7 +2525,7 @@ mod tests {
         // advertisement. A machine with several MCP servers connected is where
         // this matters most: activation would have put dozens of schemas at
         // the head of the cached prefix, one re-billing at a time.
-        let output = registry.search("select:mcp__demo__echo,plugin_demo", 5, None, None);
+        let output = registry.search("select:mcp__demo__echo,plugin_demo", 5);
         assert_eq!(
             output.matches,
             vec!["mcp__demo__echo".to_string(), "plugin_demo".to_string()]
@@ -2604,7 +2555,7 @@ mod tests {
                 .any(|definition| definition.name == "Workflow")
         };
         assert!(!advertised(&registry), "precondition: Workflow is deferred");
-        let output = registry.search("select:Workflow", 3, None, None);
+        let output = registry.search("select:Workflow", 3);
         assert_eq!(output.matches, vec!["Workflow".to_string()]);
         let schema = output
             .schemas
@@ -2637,7 +2588,7 @@ mod tests {
                 .runtime_tool_definitions()
                 .iter()
                 .any(|tool| tool.name == disabled_name),
-            "the raw refreshed tool remains registered so /tools can show it"
+            "the raw refreshed tool stays registered, so the next refresh keeps it"
         );
         assert!(
             !clone.has_runtime_tool(disabled_name),
@@ -2666,18 +2617,11 @@ mod tests {
         );
         assert!(
             clone
-                .search(disabled_name, 5, None, None)
+                .search(disabled_name, 5)
                 .matches
                 .is_empty(),
             "disabled refreshed tools are not discoverable through search"
         );
-
-        let toggleable = clone
-            .toggleable_tools()
-            .into_iter()
-            .find(|tool| tool.name == disabled_name)
-            .expect("disabled refreshed tool remains visible in /tools");
-        assert!(!toggleable.enabled);
     }
 
     #[test]
@@ -2714,7 +2658,7 @@ mod tests {
     fn tool_search_returns_send_to_user_without_hidden_legacy_aliases() {
         let registry = crate::tests::builtin_registry_outside_cwd_windows();
         for query in ["send user message", "push message"] {
-            let output = registry.search(query, 10, None, None);
+            let output = registry.search(query, 10);
             assert!(
                 output.matches.iter().any(|name| name == "send_to_user"),
                 "query `{query}` should return send_to_user: {:?}",

@@ -2,25 +2,25 @@
 //! decided per STEP of the turn, not once per turn
 //! (docs/design/zo-step-effort-governor-20260921.md, t-5633).
 //!
-//! A turn's effort used to be one value: the person's `--effort`, static or
-//! a Smart band, put on the client at turn start and sent unchanged by every
-//! request of the agent loop. The signals that say a step is stuck were all
-//! already here — the tool-fingerprint repetition tally, the check-shaped
-//! bash command that did not exit 0, a run of tool errors — and were spent on
-//! nudges and hard stops only. This module reads them through ONE table
-//! ([`decide`]) and moves the next request's effort by a rung or two: up when
-//! the step is stuck, down when the last batch was routine reads, unchanged
-//! while the model is doing work. On the strong signals alone it may also
-//! move the model a rung, through the same-provider wire override the
+//! A turn's effort used to be one value: the person's `--effort`, put on the
+//! client at turn start and sent unchanged by every request of the agent
+//! loop. The signals that say a step is stuck were all already here — the
+//! tool-fingerprint repetition tally, the check-shaped bash command that did
+//! not exit 0, a run of tool errors — and were spent on nudges and hard stops
+//! only. This module reads them through ONE table
+//! ([`decide`]) and moves the next request's effort inside the person's own: a
+//! rung down when the last batch was routine reads, back to the person's level
+//! while the model is doing work or stuck. On the strong signals alone it may
+//! also move the model a rung, through the same-provider wire override the
 //! runtime already has (`escalation_model_override`), never through a road of
 //! its own.
 //!
 //! What it deliberately is not:
 //!
 //! - a second effort→wire mapping: the decision lands on the request as
-//!   [`EffortStep`] — the same two fields (`effort`, `effort_band_ceiling`)
-//!   every backend already reads — and the host's client derives the thinking
-//!   budget from the same level ladder it always did;
+//!   [`EffortStep`] — the same field (`effort`) every backend already reads —
+//!   and the host's client derives the thinking budget from the same level
+//!   ladder it always did;
 //! - a question to Jev every step: the seat a host installs
 //!   ([`StepEffortSeat`]) is asked only when the signals disagree with one
 //!   another or every [`STEP_JUDGMENT_EVERY`] steps, detached, and its answer
@@ -51,7 +51,7 @@ use crate::model_router::{RouteTaskComplexity, RubricAxis, COMPLEXITY_AXIS, INTE
 pub const STEP_JUDGMENT_EVERY: u32 = 5;
 
 /// Strong signals in a row before the governor moves the model a rung up.
-/// One strong step is a rung of effort; a second one on the raised effort is
+/// One strong step goes out at the person's own effort; a second one there is
 /// what says the effort was not the wall.
 pub const STRONG_STEPS_FOR_HEAVIER: u32 = 2;
 
@@ -306,36 +306,22 @@ pub fn decide(step: u32, signals: &StepSignals, judgment: Option<StepJudgment>) 
     }
 }
 
-/// The effort one request carries, as the governor resolved it: the same two
-/// fields a wire request reads (`effort`, `effort_band_ceiling`), so a
-/// static pin stays a pin and a Smart band stays a band.
+/// The effort one request carries, as the governor resolved it: the same
+/// field a wire request reads (`effort`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffortStep {
     pub effort: EffortLevel,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub band_ceiling: Option<EffortLevel>,
 }
 
-/// Move a turn's effort by `delta` rungs, both ends of a band alike, inside
-/// `[low ..= cap]` — `cap` being the person's own ceiling, which the
-/// governor never spends past.
+/// Move a turn's effort by `delta` rungs inside `[low ..= effort]`: the
+/// turn's own effort is the person's, and the governor never spends past it.
 #[must_use]
-pub fn shift(
-    floor: EffortLevel,
-    ceiling: Option<EffortLevel>,
-    cap: EffortLevel,
-    delta: i8,
-) -> EffortStep {
-    let top = cap.rung();
-    let moved = |level: EffortLevel| {
-        let rung = i64::try_from(level.rung()).unwrap_or(0) + i64::from(delta);
-        let rung = rung.clamp(0, i64::try_from(top).unwrap_or(0));
-        EffortLevel::LADDER[usize::try_from(rung).unwrap_or(0)]
-    };
+pub fn shift(effort: EffortLevel, delta: i8) -> EffortStep {
+    let top = i64::try_from(effort.rung()).unwrap_or(0);
+    let rung = (top + i64::from(delta)).clamp(0, top);
     EffortStep {
-        effort: moved(floor),
-        band_ceiling: ceiling.map(moved),
+        effort: EffortLevel::LADDER[usize::try_from(rung).unwrap_or(0)],
     }
 }
 
@@ -413,10 +399,6 @@ pub struct StepRow {
     pub delta: i8,
     pub effort_before: &'static str,
     pub effort_after: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ceiling_before: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ceiling_after: Option<&'static str>,
     pub reason: &'static str,
     /// Whether the request that follows carries `effort_after`.
     pub applied: bool,
@@ -616,10 +598,9 @@ pub struct StepEffortConfig {
     /// Whether the requests carry the governor's effort (and the model
     /// moves are made): the person's `on`, or an `auto` its evidence raised.
     pub applies: bool,
-    /// The turn's effort floor, as the person's `--effort` set it.
-    pub floor: EffortLevel,
-    /// The band ceiling under Smart, `None` for a static pin.
-    pub ceiling: Option<EffortLevel>,
+    /// The turn's effort, as the person's `--effort` set it: where every step
+    /// starts, and the most a step may ask for.
+    pub effort: EffortLevel,
     pub band: RouteTaskComplexity,
     /// The same provider's model a band above the wire model, if any.
     pub heavier_model: Option<String>,
@@ -639,8 +620,7 @@ impl std::fmt::Debug for StepEffortConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StepEffortConfig")
             .field("applies", &self.applies)
-            .field("floor", &self.floor)
-            .field("ceiling", &self.ceiling)
+            .field("effort", &self.effort)
             .field("band", &self.band)
             .field("heavier_model", &self.heavier_model)
             .field("lighter_model", &self.lighter_model)
@@ -649,14 +629,6 @@ impl std::fmt::Debug for StepEffortConfig {
             .field("observer", &self.observer.is_some())
             .field("held", &self.held)
             .finish()
-    }
-}
-
-impl StepEffortConfig {
-    /// The person's own ceiling: the band's top, or the pin itself.
-    #[must_use]
-    pub fn cap(&self) -> EffortLevel {
-        self.ceiling.unwrap_or(self.floor)
     }
 }
 
@@ -1003,7 +975,7 @@ impl StepEffortState {
     /// the request carried it.
     fn owe_label(&mut self, step: u32, asked_at_step: u32, signals: &StepSignals, shifted: EffortStep, carried: bool) {
         let table = decide(step, signals, None);
-        let ruled = shift(self.config.floor, self.config.ceiling, self.config.cap(), table.delta);
+        let ruled = shift(self.config.effort, table.delta);
         self.label_due = Some(LabelDue {
             step,
             asked_at_step,
@@ -1043,7 +1015,7 @@ impl StepEffortState {
         self.strong_streak = if decision.strong { self.strong_streak + 1 } else { 0 };
         let progressed = batch.calls > 0 && !decision.strong && !decision.slipping && !batch.check_red;
         let label = self.label_owed(attempt, progressed);
-        let shifted = shift(self.config.floor, self.config.ceiling, self.config.cap(), decision.delta);
+        let shifted = shift(self.config.effort, decision.delta);
         let applied = self.applies_now();
         if let Some(judged) = decision.judged {
             self.owe_label(step, judged.at_step, &signals, shifted, applied);
@@ -1082,10 +1054,8 @@ impl StepEffortState {
             check_red: signals.check_red,
             routine_streak: signals.routine_streak,
             delta: decision.delta,
-            effort_before: self.config.floor.label(),
+            effort_before: self.config.effort.label(),
             effort_after: shifted.effort.label(),
-            ceiling_before: self.config.ceiling.map(EffortLevel::label),
-            ceiling_after: shifted.band_ceiling.map(EffortLevel::label),
             reason: decision.reason.token(),
             applied,
             held: self.config.held,
@@ -1122,7 +1092,7 @@ fn plan_move(
     routine_streak: u32,
     shifted: EffortStep,
 ) -> Option<(RungMove, String)> {
-    let at_cap = shifted.effort.rung() >= config.cap().rung();
+    let at_cap = shifted.effort.rung() >= config.effort.rung();
     if decision.strong && strong_streak >= STRONG_STEPS_FOR_HEAVIER && at_cap {
         return config
             .heavier_model
@@ -1154,13 +1124,6 @@ fn cap_effort_step(step: EffortStep, cap: EffortLevel) -> EffortStep {
         } else {
             step.effort
         },
-        band_ceiling: step.band_ceiling.map(|c| {
-            if c.rung() > cap.rung() {
-                cap
-            } else {
-                c
-            }
-        }),
     }
 }
 
@@ -1261,29 +1224,19 @@ mod tests {
     }
 
     #[test]
-    fn a_shift_moves_both_ends_of_a_band_inside_the_persons_cap() {
+    fn a_shift_goes_down_from_the_persons_effort_and_never_past_it() {
         use EffortLevel as L;
-        // Smart: [xhigh .. max], cap max.
-        assert_eq!(
-            shift(L::Xhigh, Some(L::Max), L::Max, -1),
-            EffortStep { effort: L::High, band_ceiling: Some(L::Xhigh) }
-        );
-        assert_eq!(
-            shift(L::Xhigh, Some(L::Max), L::Max, 2),
-            EffortStep { effort: L::Max, band_ceiling: Some(L::Max) }
-        );
-        // A static pin only ever goes down: the pin is the cap.
-        assert_eq!(shift(L::High, None, L::High, 2), EffortStep { effort: L::High, band_ceiling: None });
-        assert_eq!(shift(L::High, None, L::High, -1), EffortStep { effort: L::Medium, band_ceiling: None });
+        assert_eq!(shift(L::Xhigh, 2), EffortStep { effort: L::Xhigh });
+        assert_eq!(shift(L::High, 0), EffortStep { effort: L::High });
+        assert_eq!(shift(L::High, -1), EffortStep { effort: L::Medium });
         // Never under the ladder's floor.
-        assert_eq!(shift(L::Low, None, L::Low, -1), EffortStep { effort: L::Low, band_ceiling: None });
+        assert_eq!(shift(L::Low, -1), EffortStep { effort: L::Low });
     }
 
     fn config(applies: bool) -> StepEffortConfig {
         StepEffortConfig {
             applies,
-            floor: EffortLevel::Xhigh,
-            ceiling: Some(EffortLevel::Max),
+            effort: EffortLevel::Xhigh,
             band: RouteTaskComplexity::Medium,
             heavier_model: Some("heavier".to_string()),
             lighter_model: Some("lighter".to_string()),
@@ -1298,8 +1251,8 @@ mod tests {
     fn a_model_moves_only_on_a_second_strong_step_at_the_cap_or_a_fifth_routine_step_on_the_floor() {
         let config = config(true);
         let stuck = decide(3, &signals(StepBatch::Check, 1, 0, true, 0), None);
-        let at_cap = shift(config.floor, config.ceiling, config.cap(), stuck.delta);
-        assert_eq!(plan_move(&config, &stuck, 1, 0, at_cap), None, "one strong step is a rung of effort");
+        let at_cap = shift(config.effort, stuck.delta);
+        assert_eq!(plan_move(&config, &stuck, 1, 0, at_cap), None, "one strong step moves no model");
         assert_eq!(
             plan_move(&config, &stuck, STRONG_STEPS_FOR_HEAVIER, 0, at_cap),
             Some((RungMove::Heavier, "heavier".to_string()))
@@ -1311,9 +1264,9 @@ mod tests {
             Some((RungMove::CrossTop, "other-top".to_string()))
         );
         let routine = decide(6, &signals(StepBatch::ReadOnly, 1, 0, false, ROUTINE_STEPS_FOR_LIGHTER), None);
-        let one_down = shift(config.floor, config.ceiling, config.cap(), routine.delta);
+        let one_down = shift(config.effort, routine.delta);
         assert_eq!(plan_move(&config, &routine, 0, ROUTINE_STEPS_FOR_LIGHTER, one_down), None, "high is not the floor");
-        let on_floor = EffortStep { effort: EffortLevel::Low, band_ceiling: None };
+        let on_floor = EffortStep { effort: EffortLevel::Low };
         assert_eq!(
             plan_move(&config, &routine, 0, ROUTINE_STEPS_FOR_LIGHTER, on_floor),
             Some((RungMove::Lighter, "lighter".to_string()))
@@ -1338,8 +1291,6 @@ mod tests {
             delta: -1,
             effort_before: "xhigh",
             effort_after: "high",
-            ceiling_before: Some("max"),
-            ceiling_after: Some("xhigh"),
             reason: "routine_reads",
             applied: false,
             held: None,
@@ -1624,25 +1575,13 @@ mod tests {
 
     #[test]
     fn cap_effort_step_keeps_pinned_low_pinned_under_medium_cap() {
-        let pinned_low = EffortStep { effort: EffortLevel::Low, band_ceiling: None };
+        let pinned_low = EffortStep { effort: EffortLevel::Low };
         assert_eq!(cap_effort_step(pinned_low, EffortLevel::Medium), pinned_low);
 
-        let pinned_high = EffortStep { effort: EffortLevel::High, band_ceiling: None };
+        let pinned_high = EffortStep { effort: EffortLevel::High };
         assert_eq!(
             cap_effort_step(pinned_high, EffortLevel::Low),
-            EffortStep { effort: EffortLevel::Low, band_ceiling: None }
-        );
-
-        let banded = EffortStep {
-            effort: EffortLevel::High,
-            band_ceiling: Some(EffortLevel::Xhigh),
-        };
-        assert_eq!(
-            cap_effort_step(banded, EffortLevel::Medium),
-            EffortStep {
-                effort: EffortLevel::Medium,
-                band_ceiling: Some(EffortLevel::Medium),
-            }
+            EffortStep { effort: EffortLevel::Low }
         );
     }
 }

@@ -6,9 +6,7 @@ use core_types::session::ContentBlock;
 
 use crate::goal::{observe_gate, workspace_fingerprint, GateObservation, GoalTurnReport};
 use super::driver::TurnOutcome;
-use super::wakeup::{self, LoopScheduleRequest};
-
-pub struct AutonomyRunner;
+use super::loops::LoopScheduleRequest;
 
 #[must_use]
 pub fn elapsed_millis(started: std::time::Instant) -> u64 {
@@ -32,6 +30,7 @@ pub struct TurnReceipt {
     pub active_millis: u64,
     pub blocked: Option<BlockedReason>,
     pub todo_completed_delta: u32,
+    /// What the turn's `ScheduleWakeup` calls asked for, folded in after it.
     pub loop_schedule: Option<LoopScheduleRequest>,
 }
 
@@ -77,7 +76,7 @@ impl TurnReceipt {
             active_millis,
             blocked,
             todo_completed_delta: summary.map_or(0, completed_todos),
-            loop_schedule: wakeup::take_request(),
+            loop_schedule: None,
         }
     }
 

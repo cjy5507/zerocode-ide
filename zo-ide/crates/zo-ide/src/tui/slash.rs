@@ -71,8 +71,8 @@ pub fn could_list_fast(text: &str) -> bool {
 }
 
 /// Keep-list matches gated by the current model capability. Codex's fast
-/// command is dynamic: unsupported models do not get a `/fast` suggestion and
-/// a manually submitted command follows the same unrecognized-command path.
+/// command is dynamic: unsupported models do not get a `/fast` suggestion, and
+/// a typed one is answered with [`super::strings::NO_FAST_MODE`].
 #[must_use]
 pub fn matches_for_model(text: &str, fast_supported: bool) -> Vec<Slash> {
     if !opens_popup(text) {

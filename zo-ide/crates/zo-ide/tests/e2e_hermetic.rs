@@ -16,6 +16,12 @@ mod slash_e2e;
 mod conversation_controls;
 #[path = "e2e/questions.rs"]
 mod questions_e2e;
+// Tests start in the order of their names, and a few here wait for the real
+// clock: one for zo's thirty-second look at its terminal, one for the next full
+// minute, one 45 seconds. They carry an `a_` name, so they wait while the
+// others run; started last, the whole program waited for them.
+#[path = "e2e/pane_resize_and_wide_table.rs"]
+mod a_pane_resize_and_wide_table;
 
 use std::fs;
 use std::path::PathBuf;
@@ -82,7 +88,7 @@ impl Layout {
             home.join("settings.json"),
             br#"{"smart":{"autoClassifier":"off"}}"#,
         )
-        .expect("disable routing probe in e2e home");
+        .expect("write the e2e home's settings");
         Self {
             root,
             cwd,
@@ -103,13 +109,9 @@ impl Layout {
         fs::write(self.cwd.join("fixture.txt"), contents).expect("fixture file");
     }
 
-    /// Rewrite `settings.json` with hooks beside the routing-probe switch.
-    ///
-    /// The switch has to survive: without it the session opens a classifier
-    /// request no scenario scripted, and the hook cases count requests.
+    /// Rewrite `settings.json` with hooks alone.
     fn with_hooks(&self, hooks: &serde_json::Value) {
         let settings = serde_json::json!({
-            "smart": {"autoClassifier": "off"},
             "hooks": hooks.clone(),
         });
         fs::write(
@@ -119,12 +121,9 @@ impl Layout {
         .expect("rewrite e2e settings with hooks");
     }
 
-    /// Rewrite `settings.json` with the person's `permissions` beside the
-    /// routing-probe switch, which has to survive for the same reason as in
-    /// [`Self::with_hooks`].
+    /// Rewrite `settings.json` with the person's `permissions` alone.
     fn with_permissions(&self, permissions: &serde_json::Value) {
         let settings = serde_json::json!({
-            "smart": {"autoClassifier": "off"},
             "permissions": permissions.clone(),
         });
         fs::write(
@@ -993,40 +992,13 @@ async fn e2e_a_pasted_many_line_prompt_on_a_pipe_is_one_submission() {
     assert!(!stdout.contains("steer queued"), "nothing was steered:\n{stdout}");
 }
 
-/// The same lines without the envelope: the first line alone opens the turn,
-/// and a later line reaches the model only inside a `[User steering …]`
-/// block — why the second reader pastes. Whether the steers ride the first
-/// request or a later one is a race with the request, so neither is pinned.
+/// The same lines without the envelope reach the model just as whole: a pipe
+/// is one prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_the_same_lines_without_the_paste_are_a_first_line_and_steers() {
-    let stdin = format!("{READER_PROMPT}\n");
-    let (output, requests) = read_on_a_pipe(stdin.as_bytes()).await;
-    let mut lines = READER_PROMPT.lines().filter(|line| !line.is_empty());
-    let first_line = lines.next().expect("a first line");
-    assert!(
-        !requests.is_empty(),
-        "the first line opens a turn; stderr {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let opened = &requests[0][0];
-    assert_eq!(opened[0], first_line, "the turn opens on the first line alone: {opened:#?}");
-    let blocks: Vec<&String> = requests.iter().flatten().flatten().collect();
-    assert!(
-        !blocks.iter().any(|block| block.as_str() == READER_PROMPT),
-        "the whole prompt never reaches the model as one message: {blocks:#?}"
-    );
-    for line in lines {
-        for block in blocks.iter().filter(|block| block.ends_with(&format!("\n{line}"))) {
-            assert!(
-                block.starts_with("[User steering"),
-                "{line:?} reaches the model only as a steer: {block:?}"
-            );
-        }
-    }
-    assert!(
-        blocks.iter().any(|block| block.starts_with("[User steering")),
-        "the later lines are steers: {blocks:#?}"
-    );
+async fn e2e_a_many_line_prompt_on_a_pipe_is_one_submission_without_the_paste() {
+    let (output, requests) = read_on_a_pipe(format!("{READER_PROMPT}\n").as_bytes()).await;
+    assert!(output.status.success(), "stderr {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(requests, vec![vec![vec![READER_PROMPT.to_string()]]]);
 }
 
 /// `auth.reload` is received while no turn owns the channel. The TUI paints
@@ -3352,7 +3324,7 @@ async fn e2e_pipe_mode_keeps_hook_context_out_of_its_stdout() {
         &layout.sessions,
         &layout.state,
         service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"Run Bash once and Read fixture.txt once, then summarize\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -3867,7 +3839,7 @@ async fn e2e_rewind_command_works_in_the_shipped_tui() {
     let mut screen = Screen::new(40);
     screen.feed(&run.snapshot_output());
     assert!(
-        !screen.transcript().iter().any(|row| row.contains("is not in zo")),
+        !screen.transcript().iter().any(|row| row.contains(strings::UNRECOGNIZED_COMMAND)),
         "/rewind must not fall through to the unknown-command note: {:#?}",
         screen.transcript()
     );
@@ -5803,9 +5775,11 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
     const ROWS: u16 = 30;
     const DRAFT_HINTS: &str = "enter to add to this turn · tab to queue next turn";
     let layout = Layout::new();
-    let service = ScriptedAnthropicService::slow_tool("### Done\n\n- slow work settled\n")
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("make the held command's folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, "### Done\n\n- slow work settled\n")
         .await
-        .expect("start slow-tool provider");
+        .expect("start held-tool script");
     let args = interactive_args();
     let mut run = PtyRun::spawn_sized(
         ROWS,
@@ -5820,11 +5794,11 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
     )
     .expect("spawn zo in PTY");
     run.wait_for(READY, TEST_TIMEOUT);
-    run.send(b"Run the slow command\r").expect("send prompt");
-    run.wait_for("sleep 3", TEST_TIMEOUT);
-    run.wait_for_screen("esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
+    run.send(b"Run the held command\r").expect("send prompt");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+    run.wait_for_screen("esc stop · ctrl+b background · ctrl+o details · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
     run.send(b"\x0f").expect("expand live details");
-    run.wait_for_screen("esc stop · ctrl+o fold · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_screen("esc stop · ctrl+b background · ctrl+o fold · ctrl+t transcript · ? shortcuts", usize::from(ROWS), TEST_TIMEOUT);
     run.send(b"also check the tests").expect("type a draft mid-turn");
     run.wait_for_screen(DRAFT_HINTS, usize::from(ROWS), TEST_TIMEOUT);
     let live = settled_screen(&run.snapshot_output(), ROWS).visible();
@@ -5839,6 +5813,7 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
         "the model row and hint row stand under the field: {live:#?}"
     );
 
+    fs::write(hold.join("release"), "").expect("let the held command end");
     run.wait_for_history_row("slow work settled", TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
     let idle = settled_screen(&run.snapshot_output(), ROWS).visible();
@@ -8231,6 +8206,74 @@ async fn e2e_a_compactions_summary_is_written_while_the_turn_goes_on() {
     assert_eq!(beside, 1, "the cost ledger names the summary's row");
 }
 
+/// `/btw` typed while a command runs is answered before the command ends: it
+/// repeats the request the turn last sent and adds the question, its answer
+/// stands on a page that Esc closes without touching the turn, and the turn's
+/// next request holds neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_side_question_is_answered_while_a_command_runs_and_leaves_no_trace() {
+    const QUESTION: &str = "which folder is this about?";
+    const ANSWER: &str = "The answer to every later request.";
+    const ROWS: usize = 40;
+
+    let layout = Layout::new();
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("make the held command's folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, ANSWER).await.expect("start held-tool script");
+    let mut run = PtyRun::spawn(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &interactive_args(),
+    )
+    .expect("spawn zo in PTY");
+    run.wait_for(READY, TEST_TIMEOUT);
+    let painted = Instant::now();
+    run.send(b"Run the held command\r").expect("send prompt");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+
+    run.send(format!("/btw {QUESTION}\r").as_bytes()).expect("ask on the side");
+    run.wait_for_screen(ANSWER, ROWS, TEST_TIMEOUT);
+    assert_eq!(service.request_bodies().await.len(), 2, "the turn still waits for its command");
+
+    // An Esc in the first seconds reads as the head of a late palette reply.
+    std::thread::sleep(LATE_OSC_WINDOW.saturating_sub(painted.elapsed()));
+    run.send(b"\x1b").expect("close the page");
+    run.wait_until(0, TEST_TIMEOUT, |bytes| {
+        let mut screen = Screen::new(ROWS);
+        screen.feed(bytes);
+        !screen.visible().iter().any(|row| row.contains(ANSWER))
+    });
+    fs::write(hold.join("release"), "").expect("let the held command end");
+    run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
+    let _ = run.finish();
+
+    let bodies = service.request_bodies().await;
+    let [first, side, next] = &bodies[..] else {
+        panic!("two requests of the turn and one side question: {} came", bodies.len());
+    };
+    let (sent, read) = (conversation_blocks(first), conversation_blocks(side));
+    assert!(read.starts_with(&sent), "the side question reads something the turn had not sent");
+    assert_eq!(read.len(), sent.len() + 1, "it adds the question and nothing else");
+    assert!(side.contains(QUESTION) && !next.contains(QUESTION), "the question entered the conversation");
+    assert!(!next.contains(ANSWER), "the side answer entered the conversation");
+    // The cache marker the conversation has no use for stands on the last tool.
+    let part = |body: &str, key: &str| {
+        let mut body: serde_json::Value = serde_json::from_str(body).expect("a JSON body");
+        for tool in body["tools"].as_array_mut().expect("tools") {
+            tool.as_object_mut().expect("a tool").remove("cache_control");
+        }
+        body[key].take()
+    };
+    for key in ["model", "system", "tools", "thinking", "output_config"] {
+        assert_eq!(part(side, key), part(first, key), "`{key}` differs from the turn's");
+    }
+    let beside = read_request_rows(&layout).iter().filter(|(_, row)| row["beside_turn"] == true).count();
+    assert_eq!(beside, 1, "the cost ledger names the side question's row");
+}
+
 /// The conversation a request carries: each block with its role, without the
 /// cache marker, which moves from one request to the next.
 fn conversation_blocks(body: &str) -> Vec<(String, serde_json::Value)> {
@@ -9518,7 +9561,7 @@ async fn e2e_a_conversation_gpt_wrote_continues_on_claude() {
 const C10956_GPT_SESSION: &str = "session-1790000010956-1";
 /// ③ (t-10956): a conversation larger than the next model's window is
 /// compacted before the first request on it — a 1M-window model's
-/// conversation taken up by a 258k one — and the request that follows fits
+/// conversation taken up by a 200k one — and the request that follows fits
 /// and is answered. The summary request cannot fit that window either; the
 /// local fold ends the compaction, as it did before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9605,14 +9648,14 @@ const C10956_WIDE_SESSION: &str = "session-1790000010956-2";
 const C10956_CEILING_SESSION: &str = "session-1790000010956-3";
 /// Lines per message in the wide transcripts: about ten thousand characters.
 const C10956_WIDE_LINES: usize = 200;
-/// Exchanges past a 258k window (about 300k estimated tokens) and past a
+/// Exchanges past a 200k window (about 300k estimated tokens) and past a
 /// 200k ceiling but inside the declared 1M (about 230k).
 const C10956_WIDE_EXCHANGES: usize = 60;
 const C10956_CEILING_EXCHANGES: usize = 46;
 /// The smaller model's window, and the ceiling a provider serves under the
 /// window declared for its model — the one measured on 2026-09-10 (`211352
 /// tokens > 200000 maximum`).
-const C10956_SMALL_WINDOW: usize = 258_000;
+const C10956_SMALL_WINDOW: usize = 200_000;
 const C10956_CEILING: usize = 200_000;
 const C10956_SESSION: &str = "session-1790000010956-0";
 /// Exchanges in the long transcript, and lines per message: about 48k
@@ -9753,7 +9796,7 @@ async fn e2e_pipe_mode_keeps_the_append_only_exec_contract() {
         &layout.sessions,
         &layout.state,
         &service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"PARITY_SCENARIO:streaming_text pipe deterministic turn\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -9803,7 +9846,7 @@ async fn a_recalled_note_reaches_its_turn_without_moving_the_cached_prefix() {
         &layout.sessions,
         &layout.state,
         &service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"PARITY_SCENARIO:streaming_text what breaks in crates/runtime/src/memory/recall.rs\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -9816,6 +9859,7 @@ async fn a_recalled_note_reaches_its_turn_without_moving_the_cached_prefix() {
         &service.base_url(),
         &[
             "--plain",
+            "--stdin-lines",
             CONTINUE_ARGS[0],
             CONTINUE_ARGS[1],
             "danger-full-access",
@@ -10995,18 +11039,9 @@ async fn e2e_legacy_codex_settings_open_the_marks_header() {
     layout.set_preference("turnHintsInDivider", serde_json::json!(true));
     layout.set_preference("startScreen", serde_json::json!("line"));
     let head = format!("{}zo {PACKAGE_VERSION}", style::glyphs().thinking);
-    assert_legacy_marks_turn(&layout, &[], &head).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_legacy_codex_environment_opens_the_marks_start_page() {
-    assert_legacy_marks_turn(&Layout::new(), &[("ZO_TUI_STYLE", "codex")], strings::START_HEADING).await;
-}
-
-async fn assert_legacy_marks_turn(layout: &Layout, env: &[(&str, &str)], opening: &str) {
     let service = ScriptedAnthropicService::text("the one look").await.expect("start text script");
-    let mut run = pty_with_env(layout, service.base_url(), &interactive_args(), env);
-    run.wait_for_screen(opening, 40, TEST_TIMEOUT);
+    let mut run = pty(&layout, service.base_url(), &interactive_args());
+    run.wait_for_screen(&head, 40, TEST_TIMEOUT);
     run.send(b"say it\r").expect("send the prompt");
     run.wait_for_screen("• the one look", 40, TEST_TIMEOUT);
     let _ = run.finish();
@@ -11583,11 +11618,9 @@ impl Drop for FakeParent {
 
 impl Layout {
     /// The lifecycle numbers, small enough for a test to wait out
-    /// (`runtime::subagent_panes::Limits`, settings `subagents.*`), beside
-    /// the routing-probe switch every scenario needs.
+    /// (`runtime::subagent_panes::Limits`, settings `subagents.*`).
     fn with_subagent_limits(&self, limits: &serde_json::Value) {
         let settings = serde_json::json!({
-            "smart": {"autoClassifier": "off"},
             "subagents": limits,
         });
         fs::write(
@@ -12239,6 +12272,80 @@ async fn e2e_a_teammates_approval_rides_its_own_channel_and_auth_reload_reaches_
     let _ = run.finish();
 }
 
+/// A brief whose harness carries the parent's MCP tool `mcp__ctx7__query`,
+/// answered on `mcp_channel`.
+fn teammate_mcp_brief(
+    agent_id: &str,
+    parent_channel: Option<PathBuf>,
+    mcp_channel: PathBuf,
+) -> runtime::subagent_panes::Brief {
+    use runtime::subagent_panes::{channel_method, McpRoute, McpTool};
+    let mut brief = teammate_brief_v2(
+        agent_id,
+        "Look tokio up in the docs.",
+        "general-purpose",
+        "danger-full-access",
+        parent_channel,
+        Some(60_000),
+    );
+    let harness = brief.harness.as_mut().expect("harness");
+    harness.allowed_tools.insert("mcp__ctx7__query".to_string());
+    harness.mcp = Some(McpRoute {
+        tools: vec![McpTool {
+            name: "mcp__ctx7__query".to_string(),
+            description: Some("docs lookup".to_string()),
+            input_schema: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+            required_permission: Some("read-only".to_string()),
+        }],
+        channel: Some(mcp_channel),
+        method: channel_method::MCP_CALL.to_string(),
+    });
+    brief
+}
+
+/// A teammate that is stopped and closed while its parent still works on an
+/// MCP call leaves without the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_closed_teammate_does_not_wait_for_its_parents_mcp_answer() {
+    use runtime::subagent_panes::channel_method;
+
+    let layout = Layout::new();
+    layout.with_subagent_limits(&serde_json::json!({"channelTimeoutMs": 500}));
+    let service = ScriptedAnthropicService::mcp_tool("mcp__ctx7__query", "never asked for\n")
+        .await
+        .expect("start mcp script");
+    let directory = layout.root.path().join("agent-mcp-2");
+    fs::create_dir_all(&directory).expect("teammate directory");
+    // A parent that takes the call and never answers it.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let discovery = layout.root.path().join("zo-events-parent.addr");
+    let addr = listener.local_addr().expect("addr");
+    fs::write(&discovery, format!("{addr}\n\n{TEAMMATE_PARENT_SESSION}\n")).expect("write discovery file");
+    teammate_mcp_brief("agent-mcp-2", None, discovery)
+        .write(&directory)
+        .expect("write brief");
+    let dir_arg = directory.to_string_lossy().into_owned();
+    let mut run = pty(&layout, service.base_url(), &["--teammate", &dir_arg]);
+    let (held, _) = tokio::time::timeout(TEST_TIMEOUT, listener.accept())
+        .await
+        .expect("the teammate never called the parent's tool")
+        .expect("accept");
+    // The two words a parent's stop says (`close_pane_child`).
+    let (mut client, _) = connect_to_teammate(&directory).await;
+    client.call(method::CANCEL_TURN, serde_json::json!({})).await.expect("turn.cancel");
+    client
+        .call(channel_method::TEAMMATE_CLOSE, serde_json::json!({"reason": "closed_by_parent"}))
+        .await
+        .expect("teammate.close");
+    wait_for_closing(&directory, Duration::from_secs(10));
+    assert!(
+        run.exit_code(Duration::from_secs(10)).is_some(),
+        "the closed teammate still waits for an answer nobody asks for"
+    );
+    drop(held);
+    let _ = run.finish();
+}
+
 /// A pane child's MCP call goes to its PARENT's runtime over the parent's
 /// channel (design §2.1: `mcp` is a routing coordinate, and the inline
 /// passthrough's road with a socket in the middle): the harness advertises
@@ -12247,7 +12354,7 @@ async fn e2e_a_teammates_approval_rides_its_own_channel_and_auth_reload_reaches_
 /// next request carries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_teammates_mcp_call_is_answered_by_its_parent_over_the_channel() {
-    use runtime::subagent_panes::{channel_method, Exit, McpRoute, McpTool};
+    use runtime::subagent_panes::Exit;
 
     let layout = Layout::new();
     let service = ScriptedAnthropicService::mcp_tool("mcp__ctx7__query", "the docs say yes\n")
@@ -12256,28 +12363,7 @@ async fn e2e_a_teammates_mcp_call_is_answered_by_its_parent_over_the_channel() {
     let directory = layout.root.path().join("agent-mcp-1");
     fs::create_dir_all(&directory).expect("teammate directory");
     let parent = FakeParent::start(layout.root.path().join("zo-events-parent.addr"));
-    let mut brief = teammate_brief_v2(
-        "agent-mcp-1",
-        "Look tokio up in the docs.",
-        "general-purpose",
-        "danger-full-access",
-        Some(parent.discovery.clone()),
-        Some(60_000),
-    );
-    {
-        let harness = brief.harness.as_mut().expect("harness");
-        harness.allowed_tools.insert("mcp__ctx7__query".to_string());
-        harness.mcp = Some(McpRoute {
-            tools: vec![McpTool {
-                name: "mcp__ctx7__query".to_string(),
-                description: Some("docs lookup".to_string()),
-                input_schema: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
-                required_permission: Some("read-only".to_string()),
-            }],
-            channel: Some(parent.discovery.clone()),
-            method: channel_method::MCP_CALL.to_string(),
-        });
-    }
+    let brief = teammate_mcp_brief("agent-mcp-1", Some(parent.discovery.clone()), parent.discovery.clone());
     brief.write(&directory).expect("write brief");
     let dir_arg = directory.to_string_lossy().into_owned();
     let run = pty(&layout, service.base_url(), &["--teammate", &dir_arg]);
@@ -12480,13 +12566,14 @@ fn cron_expression_for_local_minute(secs: u64) -> String {
 
 /// H₁: a cron aimed at the next minute fires within five seconds of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_cron_aimed_at_the_next_minute_fires_within_five_seconds() {
+async fn a_long_wait_e2e_cron_aimed_at_the_next_minute_fires_within_five_seconds() {
     const MARKER: &str = "CRON_TURN_MARKER_T2901";
     let now = unix_secs();
     // The boot card and the registering turn must land before the minute the
-    // cron names; near the boundary aim one minute further.
+    // cron names; near the boundary aim one minute further. This test starts
+    // beside eleven others, each with its own zo.
     let mut boundary = now - now % 60 + 60;
-    if now % 60 >= 45 {
+    if now % 60 >= 35 {
         boundary += 60;
     }
     let schedule = cron_expression_for_local_minute(boundary);
@@ -12578,7 +12665,7 @@ async fn e2e_a_piped_plain_run_refuses_a_schedule_while_its_pipe_is_open() {
             &sessions,
             &state,
             &base_url,
-            &["--plain", "--permission-mode", "danger-full-access"],
+            &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
             b"register the schedule\n",
             move || {
                 let _ = closed.recv_timeout(Duration::from_secs(60));
@@ -12607,7 +12694,7 @@ async fn e2e_a_piped_plain_run_refuses_a_schedule_while_its_pipe_is_open() {
 
 /// H₂: a 45-second `ScheduleWakeup` fires once, inside a 90-second window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_schedule_wakeup_fires_once_inside_ninety_seconds() {
+async fn a_long_wait_e2e_schedule_wakeup_fires_once_inside_ninety_seconds() {
     const MARKER: &str = "WAKEUP_TURN_MARKER_T2901";
     let service = ScriptedAnthropicService::tool_calls(
         &[(
@@ -12934,7 +13021,7 @@ async fn e2e_headless_background_exit_reaches_the_model_at_a_tool_boundary() {
         ("bash", serde_json::json!({"command":"sleep 1; printf boundary-ready"})),
     ], "headless-background-finished").await.unwrap();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"], b"Run a background command and check it.\n/exit\n").unwrap();
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"], b"Run a background command and check it.\n/exit\n").unwrap();
     assert!(output.status.success());
     let requests = service.request_bodies().await;
     assert_eq!(requests.len(), 3);
@@ -13100,7 +13187,7 @@ with Server(("127.0.0.1", 0), ServerHandler) as server:
     ).await.unwrap();
     let zo_started = std::time::SystemTime::now();
     let output = run_pipe(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"], b"Start a background server.\n/exit\n").unwrap();
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"], b"Start a background server.\n/exit\n").unwrap();
     let zo_ran = zo_started.elapsed().unwrap_or_default();
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("background-server-started"), "{output:?}");
@@ -13214,7 +13301,7 @@ async fn e2e_a_pkill_aimed_at_the_window_is_refused_and_its_target_lives() {
         ("bash", serde_json::json!({ "command": format!("echo \"stop it with `pkill -f {marker}`\"") })),
     ], "kill-refused").await.unwrap();
     let output = run_pipe_with_env(&layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"], b"Stop the stray sleep.\n/exit\n",
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"], b"Stop the stray sleep.\n/exit\n",
         &[("ZEROCODE_WINDOW_PID", window.as_str())]).unwrap();
     let lived = bait.try_wait().expect("the bait can be asked").is_none();
     let pid = bait.id();
@@ -13464,7 +13551,7 @@ async fn e2e_the_narrowing_notice_is_said_once_at_the_next_tui_start() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_two_sessions_in_one_folder_keep_their_own_plans() {
     let layout = Layout::new();
-    let args = ["--plain", "--permission-mode", "danger-full-access"];
+    let args = ["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"];
     // A store override inherited from the shell that runs the suite would give
     // every session one plan; a blank value behaves as unset.
     let env = [("ZO_TODO_STORE", "")];
@@ -13525,7 +13612,7 @@ async fn e2e_two_sessions_in_one_folder_keep_their_own_plans() {
     let resumed = ScriptedAnthropicService::tool_calls(&[("TodoWrite", north_plan(1))], "north-plan-resumed")
         .await
         .expect("start the resumed session's script");
-    let resumed_args = ["--plain", "--permission-mode", "danger-full-access", "--resume", first_id.as_str()];
+    let resumed_args = ["--plain", "--stdin-lines", "--permission-mode", "danger-full-access", "--resume", first_id.as_str()];
     let output = run_pipe_with_env(&layout.cwd, &layout.home, &layout.sessions, &layout.state, resumed.base_url(),
         &resumed_args, b"Carry on with the north wing.\n/exit\n", &env).expect("resume the first session");
     assert!(output.status.success(), "the resumed session: {}", String::from_utf8_lossy(&output.stderr));
@@ -13967,7 +14054,7 @@ async fn e2e_help_in_a_short_window_prints_the_whole_card() {
     run.send(b"\x1b[1;1R").expect("answer cursor position query");
     run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"/help\r").expect("ask for help");
-    // The card's last row, which 80 columns cut at the right edge.
+    // The card's last entry.
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         settled_screen(bytes, ROWS)
             .transcript()
@@ -14000,7 +14087,7 @@ async fn e2e_a_deny_rule_in_claude_code_spelling_stops_the_models_rm() {
         &layout.sessions,
         &layout.state,
         service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"Remove victim.txt\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -14016,6 +14103,47 @@ async fn e2e_a_deny_rule_in_claude_code_spelling_stops_the_models_rm() {
         requests[1].contains("denied by rule 'Bash(rm:*)'"),
         "the model is not told which rule refused it: {}",
         requests[1]
+    );
+}
+
+/// A patch names its files inside its text, and the person's `Edit(*.env)`
+/// holds for each of them: a patch that changes `.env` is refused whole — the
+/// file it would add beside it, which no rule names, is not written either —
+/// and the model is told which file and which rule. The main conversation let
+/// such a patch through, where the same change by the edit tool was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_an_edit_deny_rule_stops_a_patch_of_the_file_and_all_it_changes() {
+    let layout = Layout::new();
+    layout.with_permissions(&serde_json::json!({"deny": ["Edit(*.env)"]}));
+    let secret = layout.cwd.join(".env");
+    fs::write(&secret, "TOKEN=1\n").expect("env file");
+    let patch = "*** Begin Patch\n*** Add File: notes.md\n+x\n*** Update File: .env\n-TOKEN=1\n+TOKEN=2\n*** End Patch";
+    let service = ScriptedAnthropicService::tool_calls(
+        &[("apply_patch", serde_json::json!({"input": patch}))],
+        "patch-rule-finished-marker",
+    )
+    .await
+    .expect("start patch script");
+    let output = run_pipe(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
+        b"Change the token\n/exit\n",
+    )
+    .expect("run zo in pipe mode");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(output.status.success(), "pipe exited with {:?}:\n{stdout}", output.status);
+    assert_eq!(fs::read_to_string(&secret).expect("env file"), "TOKEN=1\n", "the patch changed .env:\n{stdout}");
+    assert!(!layout.cwd.join("notes.md").exists(), "half of a refused patch was written:\n{stdout}");
+    let requests = service.request_bodies().await;
+    assert!(
+        requests
+            .get(1)
+            .is_some_and(|body| body.contains("apply_patch on .env has been denied by rule 'Edit(*.env)'")),
+        "the model is not told which file and which rule: {requests:?}"
     );
 }
 
@@ -14042,7 +14170,7 @@ async fn e2e_a_settings_file_named_on_the_command_line_is_read() {
         &layout.sessions,
         &layout.state,
         service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access", "--settings", extra.to_str().expect("utf8")],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access", "--settings", extra.to_str().expect("utf8")],
         b"Remove victim.txt\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -14088,7 +14216,7 @@ async fn e2e_a_models_plain_call_of_trust_local_records_nothing() {
         &layout.sessions,
         &layout.state,
         service.base_url(),
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         b"Record this folder's local settings as mine\n/exit\n",
     )
     .expect("run zo in pipe mode");
@@ -14480,8 +14608,8 @@ async fn e2e_theme_draws_the_conversation_again_in_the_theme_chosen() {
     );
 }
 
-/// `/theme dracula` in a real terminal (T3): the line is zo's own — no
-/// "is not in zo" — the footer is written again in the theme's colours
+/// `/theme dracula` in a real terminal (T3): the line is zo's own — not
+/// answered as unrecognized — the footer is written again in the theme's colours
 /// though its words did not change, and the choice is one new member of the
 /// run's own `settings.json` (the layout's temporary home; the person's is
 /// never read or written).
@@ -14520,12 +14648,12 @@ async fn e2e_theme_command_draws_dracula_and_saves_to_settings() {
     let at = run.output_len();
     run.send(b"/theme dracula\r").expect("send /theme dracula");
     run.wait_until(at, TEST_TIMEOUT, |bytes| {
-        find_bytes(bytes, FOOTER_CWD).is_some() || find_bytes(bytes, b"is not in zo").is_some()
+        find_bytes(bytes, FOOTER_CWD).is_some() || find_bytes(bytes, strings::UNRECOGNIZED_COMMAND.as_bytes()).is_some()
     });
     let output = run.finish();
     let after = &output[at..];
     assert!(
-        find_bytes(after, b"is not in zo").is_none(),
+        find_bytes(after, strings::UNRECOGNIZED_COMMAND.as_bytes()).is_none(),
         "/theme is zo's own command: {:?}",
         String::from_utf8_lossy(after)
     );
@@ -14597,7 +14725,7 @@ async fn e2e_theme_dracula_keeps_its_contrast_on_a_terminal_background_said_to_b
     run.wait_until(at, TEST_TIMEOUT, |bytes| {
         find_bytes(bytes, FITTED_CWD).is_some()
             || find_bytes(bytes, RAW_CWD).is_some()
-            || find_bytes(bytes, b"is not in zo").is_some()
+            || find_bytes(bytes, strings::UNRECOGNIZED_COMMAND.as_bytes()).is_some()
     });
     let output = run.finish();
     let after = &output[at..];
@@ -14789,9 +14917,10 @@ async fn marks_new_chat_reads_saved_roles_independently() {
     assert!(service.request_bodies().await.is_empty());
 }
 
-/// The key that steps the effort saves the effort alone. This conversation's
-/// model came with its run (`--settings`): the default stays what the person
-/// chose, and `/harness` names what `/new` opens on in this run.
+/// The key that steps the effort saves the effort alone, and so does an
+/// effort moved in `/model`. This conversation's model came with its run
+/// (`--settings`): the default stays what the person chose, and `/harness`
+/// names what `/new` opens on in this run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_stepping_the_effort_saves_no_model() {
     let layout = Layout::new();
@@ -14809,9 +14938,22 @@ async fn e2e_stepping_the_effort_saves_no_model() {
     let sonnet = api::resolve_catalog_alias("sonnet");
     run.wait_for_screen(&format!("Lead        {sonnet} medium"), 40, TEST_TIMEOUT);
     run.wait_for_screen(&format!("New chats: {sonnet} medium"), 40, TEST_TIMEOUT);
+    let saved = || {
+        let settings: serde_json::Value = serde_json::from_slice(&fs::read(&home).unwrap()).unwrap();
+        (settings["model"].as_str().map(str::to_owned), settings["reasoningEffort"].as_str().map(str::to_owned))
+    };
+    assert_eq!(saved(), (Some("opus".to_owned()), Some("medium".to_owned())));
+    run.send(b"\x1b").expect("close the setup panel");
+    run.wait_for_screen("Ask zo to do anything", 40, TEST_TIMEOUT);
+    let picker_at = run.output_len();
+    run.send(b"/model\r").expect("open the model menu");
+    run.wait_for_after("type to search", picker_at, TEST_TIMEOUT);
+    run.send(b"\x1b[D").expect("one step down in the menu");
+    run.wait_for_screen("‹ low ›", 40, TEST_TIMEOUT);
+    run.send(b"\r").expect("apply it");
+    run.wait_for_screen("Effort low · this chat and new chats", 40, TEST_TIMEOUT);
     let _ = run.finish();
-    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&home).unwrap()).unwrap();
-    assert_eq!((saved["model"].as_str(), saved["reasoningEffort"].as_str()), (Some("opus"), Some("medium")));
+    assert_eq!(saved(), (Some("opus".to_owned()), Some("low".to_owned())));
     assert!(service.request_bodies().await.is_empty());
 }
 
@@ -14874,7 +15016,6 @@ fn configure_hermetic_zo_command(
         .env("ANTHROPIC_BASE_URL", base_url)
         .env("ANTHROPIC_API_KEY", "test-dummy-key")
         .env("ZO_DISABLE_KEYCHAIN", "1")
-        .env_remove("ZO_TUI_STYLE")
         .env_remove(zo_ide::tui::theme::THEME_ENV)
         .env_remove(zo_ide::tui::ground::TERMINAL_BACKGROUND_ENV)
         .env_remove(zo_ide::tui::ground::COLORFGBG_ENV)
@@ -14923,7 +15064,7 @@ async fn run_plain_on_shared_pipe(
         &mut command,
         layout,
         base_url,
-        &["--plain", "--permission-mode", "danger-full-access"],
+        &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
     );
     let mut child = command
         .stdin(Stdio::from(child_stdin))
@@ -15075,7 +15216,7 @@ impl SharedPipePlain {
             &mut command,
             layout,
             base_url,
-            &["--plain", "--permission-mode", "danger-full-access"],
+            &["--plain", "--stdin-lines", "--permission-mode", "danger-full-access"],
         );
         let child = command
             .stdin(Stdio::from(child_stdin))
@@ -16146,7 +16287,7 @@ async fn e2e_plain_closing_tty_enter_confirmed_answer_before_eof_succeeds_and_pi
         &pipe_layout.sessions,
         &pipe_layout.state,
         pipe_service.base_url(),
-        &["--plain", "--permission-mode", "workspace-write"],
+        &["--plain", "--stdin-lines", "--permission-mode", "workspace-write"],
         b"Run bash then deny\nn\n",
     )
     .expect("run plain pipe with explicit n");

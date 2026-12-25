@@ -359,9 +359,8 @@ mod advertisement_tests {
         // The deny set is process-global, and so is the advertised set every other test of this
         // binary reads through `filter_tool_specs`: hold the one lock the crate keeps for
         // process-global state, or a reader on another thread sees the denied set for the length
-        // of this test. Seen once (t-41720, gate 2 of 2026-10-06):
-        // `loop_schedule_changes_only_the_loop_turn_request` counted 11 tools outside the loop
-        // scope and 13 inside — TodoWrite denied here, then restored, between its two reads.
+        // of this test. Seen once (t-41720, gate 2 of 2026-10-06): a test
+        // that read the set twice lost TodoWrite from its first read — denied here, then restored.
         let _env = crate::test_env_lock();
         let registry = tools::GlobalToolRegistry::builtin();
 

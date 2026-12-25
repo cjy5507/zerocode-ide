@@ -69,7 +69,7 @@ pub fn mtime_is_settled(mtime: SystemTime, observed: SystemTime) -> bool {
 ///
 /// It lives in memory only: a resumed conversation starts with an empty list
 /// and reads a file again before it writes over it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct FileReadRegistry {
     entries: HashMap<PathBuf, FileSnapshot>,
 }

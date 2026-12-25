@@ -6,12 +6,20 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::process::Command;
+use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use tokio::process::Command;
+
 use crate::mcp_limits::MAX_MCP_MESSAGE_BYTES;
 use crate::mcp_stdio::InboundEvent;
+
+/// How long a remote server may take to be ready for its first request: its
+/// headers command to end, and an SSE server to accept the event stream and
+/// name its message endpoint. Nothing else ends those waits, and they are held
+/// under the lock every MCP call of the session goes through.
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// A deduplicating, drainable buffer of inbound MCP events captured off a remote
 /// transport's read path.
@@ -51,6 +59,11 @@ impl InboundBuffer {
 ///
 /// Building the client up-front means every request automatically carries the
 /// configured headers without callers having to remember to add them.
+///
+/// The client itself limits only the connecting. A limit on the whole response
+/// would also end the SSE transport's event stream, which is open for the life
+/// of the connection, and cut a call its server's own limit still allows: the
+/// manager limits each request.
 pub(crate) fn build_http_client(headers: &BTreeMap<String, String>) -> io::Result<reqwest::Client> {
     let mut default_headers = reqwest::header::HeaderMap::new();
     for (key, value) in headers {
@@ -64,7 +77,6 @@ pub(crate) fn build_http_client(headers: &BTreeMap<String, String>) -> io::Resul
     reqwest::Client::builder()
         .default_headers(default_headers)
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
         .build()
         .map_err(io::Error::other)
 }
@@ -86,20 +98,66 @@ pub(crate) fn apply_headers(
 
 /// Apply per-request headers **and** inject a Bearer token for OAuth-configured servers.
 ///
-/// If the server has a cached, non-expired OAuth token, this adds an
-/// `Authorization: Bearer <token>` header automatically.
+/// If the server has a cached, non-expired OAuth token, given at the
+/// `server_url` of its settings, this adds an `Authorization: Bearer <token>`
+/// header automatically.
 pub fn apply_headers_with_auth(
     builder: reqwest::RequestBuilder,
     headers: &BTreeMap<String, String>,
     server_name: Option<&str>,
+    server_url: &str,
 ) -> reqwest::RequestBuilder {
     let builder = apply_headers(builder, headers);
     if let Some(name) = server_name {
-        if let Some(token) = crate::mcp_oauth::get_mcp_bearer_token(name) {
+        if let Some(token) = crate::mcp_oauth::get_mcp_bearer_token(name, server_url) {
             return builder.header("Authorization", format!("Bearer {token}"));
         }
     }
     builder
+}
+
+/// Send a request to the server `server_name` at `server_url` with the token of
+/// its sign-in, when there is one. A token that the server refuses is refreshed
+/// and the request sent again, once: a 401 says that it was not carried out.
+pub(crate) async fn send_signed_in(
+    request: impl Fn() -> reqwest::RequestBuilder,
+    server_name: Option<&str>,
+    server_url: &str,
+) -> reqwest::Result<reqwest::Response> {
+    let Some(name) = server_name else {
+        return request().send().await;
+    };
+    let Some(token) = crate::mcp_oauth::mcp_token_for_request(name, server_url).await else {
+        return request().send().await;
+    };
+    let response = request().bearer_auth(&token).send().await?;
+    if response.status() != reqwest::StatusCode::UNAUTHORIZED {
+        return Ok(response);
+    }
+    match crate::mcp_oauth::refreshed_mcp_token(name, server_url, &token).await {
+        Ok(token) => request().bearer_auth(token).send().await,
+        Err(_) => Ok(response),
+    }
+}
+
+/// The name whose sign-in a connection with `headers` uses: none when they hold
+/// an `Authorization` of their own, because a token would be a second one.
+pub(crate) fn sign_in_name(
+    server_name: Option<String>,
+    headers: &BTreeMap<String, String>,
+) -> Option<String> {
+    server_name.filter(|_| !headers.keys().any(|key| key.eq_ignore_ascii_case("authorization")))
+}
+
+/// What ends the error of a request that `server_name` answered with `status`:
+/// after a 401 the way to sign in, else nothing.
+pub(crate) fn sign_in_hint(status: reqwest::StatusCode, server_name: Option<&str>) -> String {
+    match server_name {
+        Some(name) if status == reqwest::StatusCode::UNAUTHORIZED => {
+            format!("; sign in with `zo mcp login {name}`")
+        }
+        _ => String::new(),
+    }
 }
 
 /// Run the optional `headers_helper` script and parse its `KEY=VALUE` output
@@ -121,9 +179,9 @@ pub fn apply_headers_with_auth(
 /// user-level (global) helpers are executed.
 ///
 /// Errors from the helper process (non-zero exit, spawn failure, non-UTF-8
-/// output) are surfaced as `io::Error` so the caller can decide whether to
+/// output, no end within [`CONNECT_TIMEOUT`]) are surfaced as `io::Error` so the caller can decide whether to
 /// propagate or treat them as best-effort.
-pub(crate) fn resolve_headers_helper(
+pub(crate) async fn resolve_headers_helper(
     headers_helper: Option<&str>,
     project_scoped: bool,
 ) -> io::Result<BTreeMap<String, String>> {
@@ -142,12 +200,21 @@ pub(crate) fn resolve_headers_helper(
         return Ok(BTreeMap::new());
     }
 
-    let output = Command::new(script).output().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("headers_helper `{script}` failed to spawn: {e}"),
-        )
-    })?;
+    let running = Command::new(script).stdin(Stdio::null()).kill_on_drop(true).output();
+    let output = tokio::time::timeout(CONNECT_TIMEOUT, running)
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("headers_helper `{script}` did not end within {} s", CONNECT_TIMEOUT.as_secs()),
+            )
+        })?
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("headers_helper `{script}` failed to spawn: {e}"),
+            )
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -230,6 +297,15 @@ pub(crate) fn select_jsonrpc_response_frame<'a>(
     None
 }
 
+/// A request that could not be sent, or a response that broke off while it was
+/// read. It is a lost connection, not a bad answer: for `tools/call` that is
+/// the difference between telling the model that the tool may have run and not
+/// telling it. The model reads this error, and the address can hold a key, so
+/// the error does not say it; the manager names the server.
+pub(crate) fn broken_stream(error: reqwest::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, error.without_url())
+}
+
 /// Read a response body to a `String`, rejecting one that would exceed the
 /// shared MCP message cap. Both the Streamable HTTP and the SSE transport read
 /// their POST replies through it. `reqwest::Response::text` is unbounded, so a
@@ -252,7 +328,7 @@ pub(crate) async fn read_bounded_body_capped(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        .map_err(broken_stream)?
     {
         crate::mcp_limits::guard_mcp_read_growth_capped(
             body.len(),
@@ -307,31 +383,31 @@ mod tests {
         let _builder = apply_headers(builder, &headers);
     }
 
-    #[test]
-    fn resolve_headers_helper_returns_empty_for_none() {
-        let result = resolve_headers_helper(None, false).unwrap();
+    #[tokio::test]
+    async fn resolve_headers_helper_returns_empty_for_none() {
+        let result = resolve_headers_helper(None, false).await.unwrap();
         assert!(result.is_empty());
     }
 
-    #[test]
-    fn resolve_headers_helper_returns_empty_for_empty_string() {
-        let result = resolve_headers_helper(Some(""), false).unwrap();
+    #[tokio::test]
+    async fn resolve_headers_helper_returns_empty_for_empty_string() {
+        let result = resolve_headers_helper(Some(""), false).await.unwrap();
         assert!(result.is_empty());
     }
 
-    #[test]
-    fn resolve_headers_helper_errors_on_missing_script() {
-        let result = resolve_headers_helper(Some("/nonexistent/helper-script-xyz"), false);
+    #[tokio::test]
+    async fn resolve_headers_helper_errors_on_missing_script() {
+        let result = resolve_headers_helper(Some("/nonexistent/helper-script-xyz"), false).await;
         assert!(result.is_err());
         let err = result.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
-    #[test]
-    fn resolve_headers_helper_rejects_project_scoped() {
+    #[tokio::test]
+    async fn resolve_headers_helper_rejects_project_scoped() {
         // Project-scoped helpers must be refused to prevent command injection
         // via malicious repository configs.
-        let result = resolve_headers_helper(Some("/usr/bin/env"), true).unwrap();
+        let result = resolve_headers_helper(Some("/usr/bin/env"), true).await.unwrap();
         assert!(result.is_empty());
     }
 

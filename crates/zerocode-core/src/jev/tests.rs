@@ -1925,13 +1925,12 @@ fn a_pressing_seat_acts_from_its_press_floor_with_nothing_between() {
 }
 
 /// A seat's act line moves what its stage acts on and nothing else
-/// (t-9468). With no line every seat acts exactly as it did: a band is its
-/// bands', a press is its press floor's, and a seat with no press floor acts
-/// on whatever it answered. With a line, an answer acts from the line — a
-/// band's act line moves and its abstain line never rises over it, a plain
-/// press asks the line and a destructive one still asks nine in ten, and a
-/// seat with no press floor still presses nothing. Only a seat that promotes
-/// and names bands has a stage that reads a line.
+/// (t-9468). With no line every seat acts exactly as it did: a press is its
+/// press floor's, and a seat with no press floor acts on whatever it
+/// answered. With a line, an answer acts from the line — a plain press asks
+/// the line and a destructive one still asks nine in ten, and a seat with no
+/// press floor still presses nothing. Only a seat that promotes and names
+/// bands has a stage that reads a line.
 #[test]
 fn an_act_line_moves_what_a_stage_acts_on_and_nothing_else() {
     use crate::guarded::ControlKind::{Destructive, Plain};
@@ -1940,12 +1939,6 @@ fn an_act_line_moves_what_a_stage_acts_on_and_nothing_else() {
     ];
     for row in &JEV_USES {
         for confidence in confidences {
-            assert_eq!(
-                row.band_at(confidence, None),
-                row.band_of(confidence),
-                "{}",
-                row.id
-            );
             assert_eq!(
                 row.acts_on(confidence, None),
                 row.press_floor_permille.is_none() || row.permits_press(confidence, Plain),
@@ -1980,21 +1973,6 @@ fn an_act_line_moves_what_a_stage_acts_on_and_nothing_else() {
                 "{}: a press that cannot be taken back asks nine in ten",
                 row.id
             );
-            if let Some(bands) = row.confidence_bands {
-                let band = row.band_at(confidence, Some(line));
-                assert_eq!(
-                    band == Some(Band::Act),
-                    reaches(confidence, line),
-                    "{}",
-                    row.id
-                );
-                assert_eq!(
-                    band == Some(Band::Abstain),
-                    !reaches(confidence, line.min(bands.abstain_below_permille)),
-                    "{} at {confidence}",
-                    row.id
-                );
-            }
         }
         if row.reads_act_line {
             assert!(

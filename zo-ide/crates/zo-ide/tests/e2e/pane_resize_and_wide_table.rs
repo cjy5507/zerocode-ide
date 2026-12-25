@@ -5,24 +5,14 @@
 //! ended normally. The ASCII table golden passes, so the shape under test is
 //! the same table with wide cells and prose after it.
 
-// The shared pty harness (`e2e/harness.rs`) speaks `nix`; this target is
-// unix-only, like `e2e_hermetic` — the Windows cross-check (`just win-check`)
-// compiles every test target and had nothing to compile it against.
-#![cfg(unix)]
-
-// The shared harness is larger than this suite uses (measurement helpers,
-// the pipe runner, the contract checker); each test binary takes its part.
-#![allow(dead_code)]
-
-mod e2e;
-
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use e2e::harness::{find_bytes, footer_last_row, history_rows_raw, PtyRun, Screen, READY, SYNC_END};
-use e2e::scripted::ScriptedAnthropicService;
 use tempfile::TempDir;
+
+use crate::e2e::harness::{find_bytes, footer_last_row, history_rows_raw, PtyRun, Screen, READY, SYNC_END};
+use crate::e2e::scripted::ScriptedAnthropicService;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a state the TUI reaches on its own clock (the idle size poll, a
@@ -67,11 +57,7 @@ impl Layout {
         for path in [&cwd, &home, &sessions, &state] {
             fs::create_dir_all(path).expect("e2e directory");
         }
-        fs::write(
-            home.join("settings.json"),
-            br#"{"smart":{"autoClassifier":"off"}}"#,
-        )
-        .expect("disable routing probe in e2e home");
+        fs::write(home.join("settings.json"), "{}").expect("write the e2e home's settings");
         Self {
             _root: root,
             cwd,

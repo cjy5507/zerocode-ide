@@ -13,9 +13,6 @@ pub use memory::cited_targets;
 pub use spec_literal::{
     apply_case_fixes, detect_case_mismatched_literals, has_candidate_spec_literals, CaseMismatch,
 };
-// The live turn loops' stop policy: which guards may end a turn outright and
-// which must first spend an advisory round. Shared so the runtime cannot drift
-// into a second copy of the cost-breaker-vs-heuristic rule.
-pub use turn_continuity::{
-    decide_turn_continuity, signal_is_heuristic, TurnContinuity, TurnStopSignal,
-};
+// The live turn loops' stop policy: whether a behavior guard ends a turn or
+// first spends an advisory round.
+pub use turn_continuity::{decide_turn_continuity, TurnContinuity};

@@ -785,7 +785,7 @@ fn route_is_non_negotiable(risk: RouteTaskRisk, role: RouteRole) -> bool {
 /// pins/family selectors take their own path; checking the automatic pool
 /// also constrains ranked quota fallbacks, exploration and lane spreading.
 fn automatic_implementation_candidate_allowed(model: &ModelDescriptor, request: &RouteRequest, inventory: &ModelInventory) -> bool {
-    let implementation_lane = matches!(request.target, RoutingTarget::Subagent(_) | RoutingTarget::WorkflowPhase { .. })
+    let implementation_lane = matches!(request.target, RoutingTarget::Subagent(_))
         && request.context.tool_need != RouteToolNeed::ReadOnly
         && (matches!(request.effective_role(), RouteRole::Coding | RouteRole::Debugging)
             || request.context.tool_need == RouteToolNeed::Write);

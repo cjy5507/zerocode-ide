@@ -18,7 +18,7 @@ zo [<prompt>…] [--prompt-file <file|->] [--model <alias>] [--permission-mode <
        [--no-spawn] [--allowed-tools <names>] [--show-thinking] [--verbose-stderr]
        [--teammate <dir> [--resume-transcript <path>]] [--launch-contract <version>]
        [--classifier-fallback off|ask|auto]
-       [--events-bind <addr>] [-p|--plain] [--json] [--last-message <file>]
+       [--events-bind <addr>] [-p|--plain] [--json] [--stdin-lines] [--last-message <file>]
        [--loop-every <duration>|--loop-until <command>] [--loop-max <runs>] [--allow-writes]
        [--output-schema <file> --last-message <file>] [--max-turns <iterations>] [--max-output-tokens <tokens>]
        [--add-dir <dir>]… [--worktree <path>]
@@ -88,11 +88,16 @@ zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [-
                      with --teammate: continue this transcript instead of
                      starting fresh — a teammate re-cut after its pane closed
   --plain, -p        skip the interactive front-end and print the append-only
-                     transcript even on a terminal (same bytes as a pipe)
+                     transcript even on a terminal (what a pipe gets, in colour)
   --json             emit one JSON object per line instead of prose — the
                      contract another program drives a long run with. Implies
                      --plain; nothing is folded, summarized or coloured. The
                      first line names the session, for --resume
+  --stdin-lines      run a pipe line by line, each line a prompt, a slash command
+                     or a steer of the running turn, while the pipe stays open.
+                     Without it a pipe with no prompt beside it is read to its
+                     end as one prompt (one line that starts with / is still a
+                     command). --events-bind reads line by line too
   --last-message     write the final assistant message to this file (also with
                      --json), so a caller reads one answer without parsing
   --prompt-file      read one UTF-8 prompt from a file, or - for all stdin;
@@ -111,8 +116,9 @@ zo scoreboard [--since <n>m|<n>h|<n>d] [--baseline <file>] [--write-baseline] [-
   --add-dir          additional existing workspace root for this invocation;
                      paths are canonicalized; deny rules and the mode still apply
   --worktree         create or select a git worktree at this path before startup
-  --loop-every       repeat the first piped prompt at this interval
-  --loop-until       repeat it until this read-only command succeeds
+  --loop-every       repeat the prompt at this interval
+  --loop-until       repeat it until this read-only command succeeds;
+                     the command runs before each turn
   --loop-max         bound the run count (defaults to autonomy.maxLoopRuns)
   --allow-writes     let the loop's turns use the session's permission mode;
                      without it they run read-only unless it has full access
@@ -169,7 +175,7 @@ pub struct RenderFlags {
     /// `run_loop::install_stderr_redirect` 참고.
     pub verbose_stderr: bool,
     /// 참이면 터미널에서도 대화형 프런트(`tui`) 대신 append-only 경로를 쓴다.
-    /// 파이프 골든과 같은 바이트를 사람이 눈으로 볼 때의 문이다.
+    /// 파이프 골든과 같은 글을 사람이 눈으로 볼 때의 문이다(터미널이라 색이 붙는다).
     pub plain: bool,
     /// 산문 대신 이벤트마다 JSON 한 줄. 사람이 아니라 프로그램이 읽는 출력이라
     /// 대화형 프런트를 켤 수 없다 — 파서가 `--plain` 을 함께 세운다.
@@ -216,12 +222,13 @@ pub struct Launch {
     /// `--last-message` 의 목적지. 완성된 마지막 어시스턴트 답변 하나가
     /// 여기 앉는다 — 호출자가 출력 전체를 파싱하지 않고 답만 읽는 문이다.
     pub last_message: Option<PathBuf>,
+    /// `--stdin-lines`: a pipe is a session of many lines, not one prompt.
+    pub stdin_lines: bool,
     /// `--teammate <dir>`: the directory holding this child's `brief.json`,
     /// and where its `result.json` goes. `Some` means one turn and out.
     pub teammate: Option<PathBuf>,
-    /// Bounded recurring execution for the first prompt read by the headless
-    /// frontend. It deliberately carries only scheduling; the prompt itself
-    /// still comes through the ordinary stdin pump.
+    /// Bounded recurring execution of the headless frontend's first prompt.
+    /// It deliberately carries only scheduling.
     pub headless_loop: Option<HeadlessLoop>,
     /// `--launch-contract <version>`, raw: the door of
     /// [`crate::launch_contract`].
@@ -276,6 +283,7 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
     let mut render = RenderFlags::default();
     let mut events_bind: Option<String> = None;
     let mut last_message: Option<PathBuf> = None;
+    let mut stdin_lines = false;
     let mut teammate: Option<PathBuf> = None;
     let mut loop_trigger: Option<HeadlessLoopTrigger> = None;
     let mut loop_max: Option<u32> = None;
@@ -473,6 +481,10 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
                 render.plain = true;
                 index += 1;
             }
+            "--stdin-lines" => {
+                stdin_lines = true;
+                index += 1;
+            }
             "--last-message" => {
                 let Some(path) = args.get(index + 1).filter(|path| !path.starts_with('-') || path.as_str() == "-") else {
                     return Err(format!("--last-message needs a file path\n\n{USAGE}"));
@@ -640,6 +652,7 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
         permission_mode_explicit,
         events_bind,
         last_message,
+        stdin_lines,
         teammate,
         headless_loop,
         launch_contract,
@@ -654,7 +667,7 @@ pub fn parse(args: &[String]) -> Result<Launch, String> {
 }
 
 /// The tools that left zo, as the lists saved before spell them.
-const REMOVED_TOOLS: [&str; 33] = [
+const REMOVED_TOOLS: [&str; 34] = [
     "Audit",
     "Council",
     "CronRunDue",
@@ -668,6 +681,7 @@ const REMOVED_TOOLS: [&str; 33] = [
     "LSP",
     "Monitor",
     "RunTaskPacket",
+    "skill_load",
     "SyntheticOutput",
     "TaskCreate",
     "TaskGet",

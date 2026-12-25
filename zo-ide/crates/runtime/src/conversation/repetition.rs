@@ -17,7 +17,7 @@ use crate::session::ContentBlock;
 use super::Attendance;
 use super::{
     is_concurrency_safe, is_edit_or_write_tool, ApiClient, ConversationRuntime, ToolExecutor,
-    ResolvedToolCall, TurnContinuity, TurnStopSignal,
+    ResolvedToolCall, TurnContinuity,
 };
 
 const MAX_SURFACE_FINGERPRINTS: usize = 512;
@@ -917,8 +917,7 @@ where
             if terminates
                 && !is_error
                 && !is_mutation
-                && self.resolve_heuristic_stop(TurnStopSignal::RepetitionPerTurn)
-                    == TurnContinuity::Nudge
+                && self.resolve_heuristic_stop() == TurnContinuity::Nudge
             {
                 return ToolRepetition::HardStop {
                     notice: per_turn_tool_repetition_nonterminating_notice(tool_name, count),
@@ -938,8 +937,7 @@ where
         {
             if !is_error
                 && !is_mutation
-                && self.resolve_heuristic_stop(TurnStopSignal::RepetitionCrossTurn)
-                    == TurnContinuity::Nudge
+                && self.resolve_heuristic_stop() == TurnContinuity::Nudge
             {
                 return ToolRepetition::HardStop {
                     notice: cross_turn_tool_repetition_nonterminating_notice(tool_name, cross),
@@ -1209,8 +1207,7 @@ where
             // life is at stake here.
             if terminates
                 && !is_mutation
-                && self.resolve_heuristic_stop(TurnStopSignal::RepetitionPerTurn)
-                    == TurnContinuity::Nudge
+                && self.resolve_heuristic_stop() == TurnContinuity::Nudge
             {
                 terminates = false;
             }
@@ -1235,8 +1232,7 @@ where
                 // already mutation-free): a turn that has produced fresh
                 // progress keeps running for one more round.
                 let terminates = self.attendance == Attendance::Unattended
-                    && self.resolve_heuristic_stop(TurnStopSignal::RepetitionCrossTurn)
-                        != TurnContinuity::Nudge;
+                    && self.resolve_heuristic_stop() != TurnContinuity::Nudge;
                 let notice = if terminates {
                     cross_turn_tool_repetition_hard_stop_notice(tool_name, next_cross)
                 } else {

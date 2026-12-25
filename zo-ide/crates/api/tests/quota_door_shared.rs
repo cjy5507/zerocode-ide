@@ -31,7 +31,6 @@ fn request() -> MessageRequest {
         thinking: None,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 

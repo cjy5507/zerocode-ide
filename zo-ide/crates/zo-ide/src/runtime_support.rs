@@ -91,10 +91,6 @@ fn dispatch_concurrent_tool_result(
         );
     }
     check_disallowed_tools(disallowed_tools, tool_name)?;
-    if tool_name == crate::autonomy::wakeup::TOOL_NAME {
-        let value = parse_tool_input_json(tool_name, input)?;
-        return crate::autonomy::wakeup::execute(value).map(runtime::ToolExecutionResult::from);
-    }
     if let Some(allowed) = allowed_tools {
         if !allowed.contains(tool_name) {
             return Err(runtime::ToolError::new(format!(
@@ -103,11 +99,6 @@ fn dispatch_concurrent_tool_result(
         }
     }
     crate::cli_tool_executor::check_turn_allowed_tools(turn_allowed_tools, tool_name)?;
-    let input = if tool_name == "TaskList" && input.trim().is_empty() {
-        "{}"
-    } else {
-        input
-    };
     let value = parse_tool_input_json(tool_name, input)?;
     if tool_registry.has_runtime_tool(tool_name) {
         // A pane child's parent answers first (t-2513 §2.1): its MCP tools
@@ -120,13 +111,15 @@ fn dispatch_concurrent_tool_result(
                 "runtime tool `{tool_name}` unavailable without MCP servers"
             )));
         };
+        // Opened before the wait for the servers: a stop in that wait counts.
+        let cancel = tool_registry.context().tool_cancel_signal().map(|signal| signal.watch());
         let mut state = mcp_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Same meta-tool handling as the serial CliToolExecutor path, so
         // `ListMcpResourcesTool` & friends don't hit `call_tool` and fail as
         // "unknown MCP tool" when dispatched concurrently.
-        state.dispatch_runtime_tool(tool_name, value).map(runtime::ToolExecutionResult::from)
+        state.dispatch_runtime_tool(tool_name, value, cancel).map(runtime::ToolExecutionResult::from)
     } else {
         tool_registry
             .execute_result(tool_name, &value)
@@ -482,7 +475,7 @@ fn install_subagent_mcp_passthrough(
             passthrough_mcp
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .dispatch_runtime_tool(tool_name, input.clone())
+                .dispatch_runtime_tool(tool_name, input.clone(), None)
                 .map_err(|error| error.to_string())
         },
     ));
@@ -2704,14 +2697,10 @@ mod oauth_refresh_tests {
             Some(config_home.to_str().expect("utf8 config home")),
         );
         let _zo_home = crate::support::EnvVarGuard::set("ZO_HOME", None);
-        let mut catalog = runtime::model_catalog::ModelCatalog::load().unwrap();
-        catalog
-            .add(
-                runtime::model_catalog::CatalogProvider::Google,
-                "future-flash-2027",
-                "Future Flash",
-            )
-            .unwrap();
+        let google_row = r#"{"provider":"google","id":"future-flash-2027","displayName":"Future Flash"}"#;
+        let openai_row = r#"{"provider":"openai","id":"future-flash-2027","displayName":"OpenAI Future Flash"}"#;
+        let file = config_home.join(runtime::model_catalog::CATALOG_FILE);
+        std::fs::write(&file, format!(r#"{{"models":[{google_row}]}}"#)).unwrap();
 
         assert_eq!(
             catalog_provider_for_model("future-flash-2027"),
@@ -2721,25 +2710,12 @@ mod oauth_refresh_tests {
             provider_kind_for_model("future-flash-2027"),
             api::ProviderKind::Google
         );
-        catalog
-            .add(
-                runtime::model_catalog::CatalogProvider::Openai,
-                "future-flash-2027",
-                "OpenAI Future Flash",
-            )
-            .unwrap();
-        let google = catalog.selection_token(
-            runtime::model_catalog::CatalogProvider::Google,
-            "future-flash-2027",
-        );
-        let openai = catalog.selection_token(
-            runtime::model_catalog::CatalogProvider::Openai,
-            "future-flash-2027",
-        );
-        assert_eq!(provider_kind_for_model(&google), api::ProviderKind::Google);
-        assert_eq!(provider_kind_for_model(&openai), api::ProviderKind::OpenAi);
-        assert_eq!(api::wire_model_id(&google), "future-flash-2027");
-        assert_eq!(api::wire_model_id(&openai), "future-flash-2027");
+        std::fs::write(&file, format!(r#"{{"models":[{google_row},{openai_row}]}}"#)).unwrap();
+        let (google, openai) = ("google/future-flash-2027", "openai/future-flash-2027");
+        assert_eq!(provider_kind_for_model(google), api::ProviderKind::Google);
+        assert_eq!(provider_kind_for_model(openai), api::ProviderKind::OpenAi);
+        assert_eq!(api::wire_model_id(google), "future-flash-2027");
+        assert_eq!(api::wire_model_id(openai), "future-flash-2027");
         std::fs::remove_dir_all(config_home).ok();
     }
 
@@ -2802,7 +2778,7 @@ mod oauth_refresh_tests {
     /// account the session is not on.
     #[test]
     fn the_session_client_is_built_where_the_models_home_says() {
-        use runtime::model_catalog::{CatalogProvider, ModelCatalog};
+        use runtime::model_catalog::CATALOG_FILE;
         use runtime::model_home::ModelHome;
 
         const OWN_ENDPOINT: &str = "https://own.invalid/v1";
@@ -2828,15 +2804,15 @@ mod oauth_refresh_tests {
         // Rows the person wrote by hand, one per built-in provider and none
         // spelled as that provider's models are; the last is also listed by
         // the person's own provider below.
-        let mut catalog = ModelCatalog::load_from_home(&config_home).expect("an empty home loads");
-        for (provider, id) in [
-            (CatalogProvider::Google, "zq-row-on-google"),
-            (CatalogProvider::Anthropic, "zq-row-on-anthropic"),
-            (CatalogProvider::Openai, "zq-row-on-openai"),
-            (CatalogProvider::Google, "zq-both-list"),
-        ] {
-            catalog.add(provider, id, id).expect("the row is added");
-        }
+        let models = [
+            ("google", "zq-row-on-google"),
+            ("anthropic", "zq-row-on-anthropic"),
+            ("openai", "zq-row-on-openai"),
+            ("google", "zq-both-list"),
+        ]
+        .map(|(provider, id)| serde_json::json!({ "provider": provider, "id": id, "displayName": id }));
+        std::fs::write(config_home.join(CATALOG_FILE), serde_json::json!({ "models": models }).to_string())
+            .expect("the rows are written");
         let shipped = api::provider_catalog()
             .iter()
             .find(|entry| entry.provider == ProviderKind::Anthropic)
@@ -2930,7 +2906,7 @@ mod oauth_refresh_tests {
     /// there — while its own requests went on where they had gone.
     #[test]
     fn a_session_is_held_to_where_its_client_was_built_until_it_is_built_again() {
-        use runtime::model_catalog::{CATALOG_FILE, CatalogProvider, ModelCatalog};
+        use runtime::model_catalog::{CATALOG_FILE, CatalogProvider};
         use runtime::model_home::{ModelHome, forget_session, held};
 
         const UNLISTED: &str = "zq-held-unlisted";
@@ -2954,13 +2930,14 @@ mod oauth_refresh_tests {
         let _ollama = crate::support::EnvVarGuard::set("OLLAMA_BASE_URL", None);
         // The catalog holding exactly `rows`, as an edit from elsewhere leaves it.
         let catalog_says = |rows: &[(CatalogProvider, &str)]| {
-            std::fs::remove_file(config_home.join(CATALOG_FILE)).ok();
-            let mut catalog = ModelCatalog::load_from_home(&config_home).expect("the home loads");
-            for (provider, id) in rows {
-                catalog
-                    .add_with_auth_route(*provider, id, id, AuthRoute::ApiKey)
-                    .expect("the row is added");
-            }
+            let models: Vec<_> = rows
+                .iter()
+                .map(|(provider, id)| serde_json::json!({
+                    "provider": provider, "id": id, "displayName": id, "authRoute": "api-key",
+                }))
+                .collect();
+            std::fs::write(config_home.join(CATALOG_FILE), serde_json::json!({ "models": models }).to_string())
+                .expect("the rows are written");
         };
         // The session's own client, built as a session builds it: the model
         // is given with the spaces a setting may carry.
@@ -3165,7 +3142,6 @@ mod oauth_refresh_tests {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         };
         let mut first = vec![AssistantEvent::Usage(TokenUsage {
             input_tokens: 100,

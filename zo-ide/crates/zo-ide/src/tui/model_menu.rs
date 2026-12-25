@@ -8,7 +8,7 @@ use super::ansi::{Line, Span, Style};
 use super::models::IndexedChoice;
 use super::view::{Picker, PickerNoteEffort, PickerRow};
 use crate::effort::Effort;
-use crate::session::model_setup::{ModelSetup, SelectionScope};
+use crate::session::model_setup::{LeadChoice, ModelSetup, SelectionScope};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -231,7 +231,11 @@ impl ModelMenu {
                     .role_model()
                     .is_some_and(|id| self.models[*i].choice.id.eq_ignore_ascii_case(id)),
             })
-            .unwrap_or(0);
+            // The role's model has no row: its provider's list has not come,
+            // or no longer names it. Until the person types or moves, the
+            // cursor stands on no row, so an effort step or Enter keeps that
+            // model instead of taking the first row's.
+            .unwrap_or(if query.is_empty() { self.visible.len() } else { 0 });
         self.refresh();
     }
 
@@ -258,16 +262,20 @@ impl ModelMenu {
         self.visible.get(self.view.selected).copied()
     }
 
+    /// The model an effort step is for: the row's under the cursor, or with
+    /// the cursor on none the one the role has.
     fn selected_effective_id(&self) -> Option<&str> {
-        let Row::Model(i) = self.selected()? else {
-            return None;
-        };
-        Some(self.models[i].choice.id.as_str())
+        match self.selected() {
+            Some(Row::Model(i)) => Some(self.models[i].choice.id.as_str()),
+            Some(Row::Off | Row::Automatic) => None,
+            None => self.role_model(),
+        }
     }
 
     fn take_row(&mut self) -> Result<(), String> {
         match self.selected() {
-            None => return Err("No matching models".into()),
+            None if self.visible.is_empty() => return Err("No matching models".into()),
+            None => {}
             Some(Row::Off) => self.draft.advisor = None,
             Some(Row::Automatic) if self.role == Role::Advisor => {
                 choose(&mut self.draft.advisor, core_types::tool_names::ADVISOR_AUTO);
@@ -357,8 +365,13 @@ impl ModelMenu {
                 .push(Line::from_text("↑↓ model  ←→ effort  Ctrl+S save scope"));
         }
         let Some(row) = self.selected() else {
-            self.view.note = format!("/ {}   ·   No matches", self.query);
-            self.view.note_effort = None;
+            if self.visible.is_empty() {
+                self.view.note = format!("/ {}   ·   No matches", self.query);
+                self.view.note_effort = None;
+            } else if let Some(model) = self.role_model() {
+                let words = format!("{model} has no row in today's lists. ←→ changes its effort, ↑↓ picks another model.");
+                self.view.preview.push(Line::from_text(words));
+            }
             return;
         };
         if row == Row::Off {
@@ -367,7 +380,7 @@ impl ModelMenu {
         }
         if row == Row::Automatic && self.role == Role::Advisor {
             self.view.preview.push(Line::from_text(
-                "When advice is asked: the top model connected at the asking model's own provider (auto effort scales low–high by difficulty).",
+                "When advice is asked: the top model connected at the asking model's own provider (auto effort is high).",
             ));
             return;
         }
@@ -503,8 +516,8 @@ impl ModelMenu {
             KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => {
                 match key.code {
                     KeyCode::Up => self.view.up(),
-                    KeyCode::Down => self.view.down(),
-                    KeyCode::Home => self.view.selected = 0,
+                    KeyCode::Down if self.selected().is_some() => self.view.down(),
+                    KeyCode::Down | KeyCode::Home => self.view.selected = 0,
                     _ => self.view.selected = self.visible.len().saturating_sub(1),
                 }
                 self.browsed = true;
@@ -534,12 +547,18 @@ impl ModelMenu {
             Ok(()) => {
                 let promoting = self.initial.scope == SelectionScope::Session
                     && self.draft.scope == SelectionScope::NewSessions;
-                self.draft.chose_lead = self.draft.model != self.initial.model
-                    || self.draft.effort != self.initial.effort
+                self.draft.chose_lead = if self.draft.model != self.initial.model
                     // A lead kept for this chat only stays so when another
                     // role is promoted (e2e marks_new_chat_reads_saved_roles_independently).
                     || (promoting && self.role == Role::Lead)
-                    || (!self.query.is_empty() && self.role == Role::Lead);
+                    || (!self.query.is_empty() && self.role == Role::Lead)
+                {
+                    LeadChoice::Model
+                } else if self.draft.effort != self.initial.effort {
+                    LeadChoice::Effort
+                } else {
+                    LeadChoice::Kept
+                };
                 self.draft.chose_helper = self.draft.helper != self.initial.helper
                     || (promoting && self.draft.helper.is_some())
                     || (!self.query.is_empty() && self.role == Role::Helper);
@@ -618,7 +637,7 @@ fn adjacent(i: usize, len: usize, forward: bool) -> usize {
 mod tests {
     use super::{Action, ModelMenu};
     use crate::effort::Effort;
-    use crate::session::model_setup::{ModelSetup, SelectionScope};
+    use crate::session::model_setup::{LeadChoice, ModelSetup, SelectionScope};
     use crate::tui::models::{IndexedChoice, ModelChoice};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -634,7 +653,7 @@ mod tests {
 
     fn menu(helpers: bool) -> ModelMenu {
         let initial = ModelSetup {
-            chose_lead: false,
+            chose_lead: LeadChoice::Kept,
             chose_helper: false,
             model: "sample-a".into(),
             effort: Effort::High,
@@ -706,7 +725,7 @@ mod tests {
             panic!("expected pair")
         };
         assert_eq!(setup.model, "sample-a");
-        assert!(!setup.chose_lead);
+        assert_eq!(setup.chose_lead, LeadChoice::Kept);
         assert_eq!(setup.scope, SelectionScope::Session);
         let helper = setup.helper.expect("explicit helper");
         assert_eq!(helper.model, "sample-42");
@@ -754,8 +773,56 @@ mod tests {
         let _ = press(&mut m, KeyCode::Tab);
         let _ = press(&mut m, KeyCode::Tab);
         let Action::Apply(setup) = press(&mut m, KeyCode::Enter) else { panic!("expected helper") };
-        assert!(!setup.chose_lead);
+        assert_eq!(setup.chose_lead, LeadChoice::Kept);
         assert!(setup.chose_helper);
+    }
+
+    /// Moving the effort picks no model: a lead from elsewhere (`--model`,
+    /// an automatic one) is not pinned or saved with it.
+    #[test]
+    fn an_effort_moved_alone_picks_no_model() {
+        let mut m = menu(true);
+        let _ = press(&mut m, KeyCode::Right);
+        let Action::Apply(setup) = press(&mut m, KeyCode::Enter) else { panic!("expected the effort") };
+        assert_eq!((setup.model.as_str(), setup.effort, setup.chose_lead), ("sample-a", Effort::Xhigh, LeadChoice::Effort));
+        assert_eq!(setup.summary(), "Effort xhigh · this chat and new chats");
+    }
+
+    /// No row names the role's model (its provider's list has not come, or
+    /// no longer holds it): the cursor stood on the first row, and an effort
+    /// step or Enter took that row's model.
+    #[test]
+    fn a_model_without_a_row_is_kept_until_another_is_picked() {
+        let saved = || tools::HelperModel { model: "sample-gone".into(), effort: Some("low".into()) };
+        let open = || {
+            let initial = ModelSetup { model: "sample-away".into(), helper: Some(saved()), ..menu(true).initial };
+            let rows = (0..30).map(|n| entry(&format!("row-{n:02}"), "first")).collect();
+            ModelMenu::new(rows, initial, &[], true, 80)
+        };
+        let marked = |m: &ModelMenu| -> Vec<String> {
+            m.view.lines(100, 13).iter().map(super::Line::plain).filter(|line| line.starts_with('›')).collect()
+        };
+
+        let mut m = open();
+        assert!(marked(&m).is_empty(), "{:?}", marked(&m));
+        assert!(m.view.lines(100, 13).iter().any(|line| line.plain().contains("row-00")), "the list shows its top");
+        assert!(m.view.preview.iter().any(|line| line.plain().starts_with("sample-away has no row")));
+        let _ = press(&mut m, KeyCode::Right);
+        let Action::Apply(setup) = press(&mut m, KeyCode::Enter) else { panic!("expected the effort") };
+        assert_eq!((setup.model.as_str(), setup.effort, setup.chose_lead), ("sample-away", Effort::Xhigh, LeadChoice::Effort));
+
+        let mut m = open();
+        let _ = press(&mut m, KeyCode::Tab);
+        let _ = press(&mut m, KeyCode::Right);
+        let Action::Apply(setup) = press(&mut m, KeyCode::Enter) else { panic!("expected the helper") };
+        let helper = tools::HelperModel { effort: Some("medium".into()), ..saved() };
+        assert_eq!((setup.helper, setup.chose_lead), (Some(helper), LeadChoice::Kept));
+
+        let mut m = open();
+        let _ = press(&mut m, KeyCode::Down);
+        assert_eq!(marked(&m).len(), 1);
+        let Action::Apply(setup) = press(&mut m, KeyCode::Enter) else { panic!("expected a model") };
+        assert_eq!((setup.model.as_str(), setup.chose_lead), ("row-00", LeadChoice::Model));
     }
 
     /// The third role (v2 PR 5): off first and by default, then automatic,
@@ -776,7 +843,7 @@ mod tests {
         let _ = press(&mut m, KeyCode::Down);
         let Action::Apply(setup) = press(&mut m, KeyCode::Enter) else { panic!("expected advisor") };
         assert_eq!(setup.advisor.as_ref().map(|advisor| advisor.model.as_str()), Some("auto"));
-        assert!(setup.chose_advisor && !setup.chose_lead && !setup.chose_helper);
+        assert!(setup.chose_advisor && setup.chose_lead == LeadChoice::Kept && !setup.chose_helper);
         assert!(setup.summary().starts_with("Advisor auto auto"), "{}", setup.summary());
 
         let mut m = menu(true);
@@ -793,7 +860,7 @@ mod tests {
     fn effort_stepping_respects_accepted_efforts_for_the_selected_model() {
         let _lock = crate::support::test_env_lock();
         let initial = ModelSetup {
-            chose_lead: false,
+            chose_lead: LeadChoice::Kept,
             chose_helper: false,
             model: "claude-opus-5".into(),
             effort: Effort::High,
@@ -856,7 +923,7 @@ mod tests {
         m.paste("4\n2");
         assert_eq!(m.query, "42");
         assert_eq!(m.view.rows.len(), 1);
-        assert!(!m.draft.chose_lead);
+        assert_eq!(m.draft.chose_lead, LeadChoice::Kept);
         m.paste(&"한".repeat(100));
         assert_eq!(m.query.len(), 254);
         assert!(m.view.rows.is_empty());
@@ -886,7 +953,7 @@ mod tests {
         assert_eq!(m.draft.helper, None);
 
         let initial = ModelSetup {
-            chose_lead: false,
+            chose_lead: LeadChoice::Kept,
             chose_helper: false,
             model: "sample-a".into(),
             effort: Effort::High,
@@ -907,7 +974,7 @@ mod tests {
             panic!("expected apply")
         };
         assert_eq!(applied.scope, SelectionScope::NewSessions);
-        assert!(applied.chose_lead && applied.chose_helper && applied.chose_advisor);
+        assert!(applied.chose_lead == LeadChoice::Model && applied.chose_helper && applied.chose_advisor);
     }
 
     /// Browsing no longer writes the draft, so leaving a role must: a lead
@@ -921,7 +988,7 @@ mod tests {
             panic!("expected apply")
         };
         assert_eq!(applied.model, "sample-42");
-        assert!(applied.chose_lead);
+        assert_eq!(applied.chose_lead, LeadChoice::Model);
     }
 
     #[test]

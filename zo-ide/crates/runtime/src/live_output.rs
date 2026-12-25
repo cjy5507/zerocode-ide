@@ -10,7 +10,6 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 use anstyle_parse::state::{state_change, State};
 
@@ -20,16 +19,11 @@ const RETAINED_TAIL_BYTES: usize = 64 * 1024;
 pub struct LiveTailSnapshot {
     pub stdout_tail: String,
     pub stderr_tail: String,
-    pub last_output_age: Option<Duration>,
-    pub elapsed: Duration,
 }
 
 #[derive(Debug)]
 struct Entry {
     key: String,
-    sequence: u64,
-    started_at: Instant,
-    last_output_at: Mutex<Option<Instant>>,
     stdout: Mutex<VecDeque<u8>>,
     stderr: Mutex<VecDeque<u8>>,
 }
@@ -57,11 +51,6 @@ pub struct LiveOutputHandle {
 }
 
 impl LiveOutputHandle {
-    #[must_use]
-    pub fn key(&self) -> &str {
-        &self.entry.key
-    }
-
     #[must_use]
     pub fn writer(&self) -> LiveOutputWriter {
         LiveOutputWriter {
@@ -100,44 +89,33 @@ pub struct LiveOutputWriter {
 
 impl LiveOutputWriter {
     pub fn append_stdout(&self, chunk: &[u8]) {
-        self.append(&self.entry.stdout, chunk);
+        append(&self.entry.stdout, chunk);
     }
 
     pub fn append_stderr(&self, chunk: &[u8]) {
-        self.append(&self.entry.stderr, chunk);
-    }
-
-    fn append(&self, stream: &Mutex<VecDeque<u8>>, chunk: &[u8]) {
-        if chunk.is_empty() {
-            return;
-        }
-        let mut buffer = stream
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        retain_tail(&mut buffer, chunk, RETAINED_TAIL_BYTES);
-        drop(buffer);
-        *self
-            .entry
-            .last_output_at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        append(&self.entry.stderr, chunk);
     }
 }
 
-/// Register a foreground run. `None` or an empty key gets a generated id and
-/// remains discoverable through [`current`], which is the v1 fallback for
-/// dispatch paths that do not carry a tool-call id.
+fn append(stream: &Mutex<VecDeque<u8>>, chunk: &[u8]) {
+    if chunk.is_empty() {
+        return;
+    }
+    let mut buffer = stream
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    retain_tail(&mut buffer, chunk, RETAINED_TAIL_BYTES);
+}
+
+/// Register a foreground run under its tool-call id. `None` or an empty key gets
+/// a generated name: its output is kept for [`LiveOutputHandle::tail`] only.
 #[must_use]
 pub fn register(key: Option<&str>) -> LiveOutputHandle {
-    let sequence = next_sequence();
     let key = key
         .filter(|key| !key.is_empty())
-        .map_or_else(|| format!("live-run-{sequence}"), ToOwned::to_owned);
+        .map_or_else(|| format!("live-run-{}", next_sequence()), ToOwned::to_owned);
     let entry = Arc::new(Entry {
         key: key.clone(),
-        sequence,
-        started_at: Instant::now(),
-        last_output_at: Mutex::new(None),
         stdout: Mutex::new(VecDeque::new()),
         stderr: Mutex::new(VecDeque::new()),
     });
@@ -162,34 +140,10 @@ pub fn snapshot(key: &str, max_bytes: usize) -> Option<LiveTailSnapshot> {
     Some(snapshot_entry(&entry, max_bytes))
 }
 
-/// Snapshot the most recently registered still-running entry. Normal TUI Bash
-/// dispatch is keyed by tool-call id; this accessor is the documented fallback
-/// for direct/headless paths and is not parallel-safe attribution by itself.
-#[must_use]
-pub fn current(max_bytes: usize) -> Option<LiveTailSnapshot> {
-    let entry = registry()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entries
-        .values()
-        .max_by_key(|entry| entry.sequence)
-        .cloned()?;
-    Some(snapshot_entry(&entry, max_bytes))
-}
-
 fn snapshot_entry(entry: &Entry, max_bytes: usize) -> LiveTailSnapshot {
-    let stdout_tail = tail_string(&entry.stdout, max_bytes);
-    let stderr_tail = tail_string(&entry.stderr, max_bytes);
-    let last_output_age = entry
-        .last_output_at
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .map(|at| Instant::now().saturating_duration_since(at));
     LiveTailSnapshot {
-        stdout_tail,
-        stderr_tail,
-        last_output_age,
-        elapsed: entry.started_at.elapsed(),
+        stdout_tail: tail_string(&entry.stdout, max_bytes),
+        stderr_tail: tail_string(&entry.stderr, max_bytes),
     }
 }
 

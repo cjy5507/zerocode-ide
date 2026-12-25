@@ -132,6 +132,46 @@ fn non_fullaccess_foreground_still_denies_outside_access() {
     let _ = std::fs::remove_dir_all(&sib);
 }
 
+/// A deny rule names a folder the session was given beside its workspace in
+/// full; the call names the notebook in it from the workspace. Not on Windows:
+/// a resolved path opens on `\\?\` there, which a rule reads as an escape.
+#[cfg(unix)]
+#[test]
+fn a_deny_rule_on_an_added_folder_holds_for_a_notebook_named_from_the_workspace() {
+    let ws = td("deny-ws");
+    let extra = td("deny-extra");
+    std::fs::create_dir_all(ws.join(".zo")).expect("ws");
+    std::fs::create_dir_all(&extra).expect("extra");
+    let extra = extra.canonicalize().expect("extra resolves");
+    let settings = json!({ "permissions": { "deny": [format!("NotebookEdit({}/**)", extra.display())] } });
+    std::fs::write(ws.join(".zo").join("settings.json"), settings.to_string()).expect("settings");
+    let notebook = r#"{"cells":[{"cell_type":"code","id":"a","source":[]}]}"#;
+    std::fs::write(extra.join("n.ipynb"), notebook).expect("seed notebook");
+    let named = format!("../{}/n.ipynb", extra.file_name().expect("a name").to_string_lossy());
+
+    let (read, edit) = {
+        let _env = crate::tests::EnvGuard::set("ZO_CONFIG_HOME", &ws.join("home").to_string_lossy());
+        let ctx = crate::ToolContext::new().with_workspace_root(ws.clone());
+        ctx.set_permission_mode(PermissionMode::WorkspaceWrite);
+        let reg = GlobalToolRegistry::builtin().with_context(ctx);
+        runtime::file_ops::set_additional_workspace_roots(vec![extra.clone()]);
+        let read = reg.execute("read_file", &json!({ "path": named }));
+        let edit = reg.execute(
+            "NotebookEdit",
+            &json!({ "notebook_path": named, "cell_id": "a", "new_source": "x" }),
+        );
+        runtime::file_ops::set_additional_workspace_roots(Vec::new());
+        (read, edit)
+    };
+    let after = std::fs::read_to_string(extra.join("n.ipynb"));
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&extra);
+
+    assert!(read.is_ok(), "the rule is on the edit: {read:?}");
+    assert!(matches!(edit, Err(crate::ToolError::PermissionDenied { .. })), "{edit:?}");
+    assert_eq!(after.expect("the notebook stands"), notebook);
+}
+
 #[test]
 fn no_session_mode_falls_back_to_boundary_when_below_full_access() {
     // When neither a registry enforcer nor a session mode is present (pure

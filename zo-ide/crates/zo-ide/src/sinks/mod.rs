@@ -72,15 +72,6 @@ pub(crate) mod serializable {
             /// The road word: `window` or `terminal` (a skip is never sent).
             road: String,
         },
-        /// Inline image attachment.
-        Image {
-            /// Stable block id.
-            id: u64,
-            /// MIME type, e.g. `"image/png"`.
-            media_type: String,
-            /// Byte length of the raw image data.
-            byte_len: usize,
-        },
         /// Permission prompt marker.
         ///
         /// Carries enough to drive a **live** modal in a window: `prompt_id`
@@ -249,22 +240,13 @@ pub(crate) mod serializable {
                     signature: signature.clone(),
                     done: *done,
                 },
-                RenderBlock::Image {
-                    id,
-                    data,
-                    media_type,
-                } => Self::Image {
-                    id: id.0,
-                    media_type: media_type.clone(),
-                    byte_len: data.len(),
-                },
                 RenderBlock::UserMessage { id, text } => Self::System {
                     id: id.0,
                     level: "user".to_string(),
                     text: text.clone(),
                 },
-                // A `send_to_user` push has no live payload, so — like `Card`
-                // and folded user messages — it projects to a `System` notice on
+                // A `send_to_user` push has no live payload, so — like a
+                // folded user message — it projects to a `System` notice on
                 // the wire; a window sees the verbatim text.
                 RenderBlock::UserNotice { id, message } => Self::System {
                     id: id.0,
@@ -321,11 +303,6 @@ pub(crate) mod serializable {
                     // sugar; the durable record is the question + choices.
                     options: prompt.options.iter().map(|opt| opt.label.clone()).collect(),
                     multi_select: prompt.multi_select,
-                },
-                RenderBlock::Card { id, card } => Self::System {
-                    id: id.0,
-                    level: "info".to_string(),
-                    text: card.plain_text(),
                 },
                 // Live-spinner-only heartbeat: the wire has no spinner, so
                 // surface it as a plain info row (id 0 = ledger block, same
@@ -405,10 +382,9 @@ mod notice_wire_tests {
         }
     }
 
-    /// A `send_to_user` push has no live payload, so — like a `Card` — it folds
-    /// to a `System` notice on the wire rather than a first-class frame. Mirrors
-    /// the `Card`/user-message fold precedent; the window still sees the
-    /// verbatim text.
+    /// A `send_to_user` push has no live payload, so — like a folded user
+    /// message — it becomes a `System` notice on the wire rather than a
+    /// first-class frame; the window still sees the verbatim text.
     #[test]
     fn user_notice_folds_to_a_system_frame_over_the_wire() {
         let block = RenderBlock::UserNotice {

@@ -484,14 +484,15 @@ where
         self.hold_turn_notice(prefix, notice, false);
     }
 
-    /// Set (or, with `None`, clear) a post-compaction notice backed by
-    /// [`Self::set_turn_notice`]'s `told` tracking. If the transcript's newest
+    /// Set (or, with `None`, clear) a notice that outlives its turn and is told
+    /// once — what a compaction leaves standing, a lifecycle hook's words —
+    /// backed by [`Self::set_turn_notice`]'s `told` tracking. If the transcript's newest
     /// persisted `System` block declaring `prefix` already holds the exact
     /// wrapped text, its position is marked `told` so repeated compaction keeps
     /// the kept tail copy instead of re-persisting an identical block; when the
     /// rendered list changed or compaction evicted the old copy, `told` stays
     /// `None` so the next request delivers it once.
-    pub(super) fn set_persisted_compaction_notice(&mut self, prefix: &str, body: Option<&str>) {
+    pub fn set_persisted_compaction_notice(&mut self, prefix: &str, body: Option<&str>) {
         self.set_turn_notice(prefix, body);
         let Some(body) = body.filter(|body| !prefix.is_empty() && !body.is_empty()) else {
             return;

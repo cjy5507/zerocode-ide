@@ -46,7 +46,7 @@ fn windows_special_case(script: &str) -> Option<String> {
 }
 
 /// The path of a file holding `text`, named by its contents so the same text
-/// is the same command every time (a test compares the commands it reported).
+/// is the same command every time.
 #[cfg(windows)]
 fn payload_file(text: &str) -> String {
     use std::hash::{Hash as _, Hasher as _};

@@ -19,6 +19,7 @@ mod overflow_recovery;
 mod reminders;
 mod repetition;
 mod guarded_tool;
+mod side_question;
 mod step_effort;
 mod streaming;
 mod streaming_turn;
@@ -52,6 +53,7 @@ pub use config::{
     ClassifierFallback, DEFAULT_TURN_DEADLINE_SECS,
     DEFAULT_TURN_INPUT_TOKEN_BUDGET, DEFAULT_TURN_OUTPUT_TOKEN_BUDGET,
 };
+pub use side_question::{NoSideQuestion, SentRequest, SideAnswer, SideQuestion};
 pub use turn_loop::bash_result_exited_zero;
 // `parse_auto_compaction_threshold` is only touched from `#[cfg(test)]`,
 // re-exported here so the test mod's `super::` paths keep working.
@@ -66,6 +68,10 @@ pub use step_effort::{
     StepLabel, StepMove, StepReason, StepRow, StepSignals, LABEL_ROW_KIND, NO_IN_TURN_ROAD,
     ROUTINE_STEPS_FOR_LIGHTER, STEP_JUDGMENT_EVERY, STEP_ROW_KIND, STEP_RUBRIC_VERSION,
     STRONG_STEPS_FOR_HEAVIER,
+};
+pub use streaming_turn::{
+    network_reaches, network_wait_is_off, NETWORK_WAIT_CEILING, NETWORK_WAIT_INITIAL_BACKOFF,
+    NETWORK_WAIT_MAX_BACKOFF,
 };
 pub use tool::{
     is_fan_out_tool, ConcurrentDispatchFn, ConcurrentResultDispatchFn, ResolvedToolCall,
@@ -87,10 +93,9 @@ use tool::{
     unblock_tool_execute, ToldCall,
 };
 use repetition::{SurfaceRepetitionState, ToolBatchRepetitionHardStops};
-// Turn-stop policy (cost breaker vs behavior heuristic). Shared with the
-// benchmark harness through `decision-core`, so the live loops cannot drift into
-// a second copy of the rule. Child modules reach these through `super::`.
-use decision_core::{decide_turn_continuity, TurnContinuity, TurnStopSignal};
+// Turn-stop policy for the behavior heuristics, one rule for both live loops.
+// Child modules reach `TurnContinuity` through `super::`.
+use decision_core::{decide_turn_continuity, TurnContinuity};
 // Verification-treadmill guard: the loop-boundary predicate the sync + streaming
 // turn loops call to classify a tool batch. `note_verify_treadmill` (the counter
 // + advisory) is an inherent-impl method, reachable without an import.
@@ -132,7 +137,7 @@ use repetition::{
 
 use crate::compact::{estimate_session_tokens, CompactionConfig, CompactionResult};
 use crate::config::RuntimeFeatureConfig;
-use crate::hooks::{HookAbortSignal, HookEvent, HookProgressReporter, HookRunResult, HookRunner};
+use crate::hooks::{HookAbortSignal, HookEvent, HookRunResult, HookRunner};
 use crate::memory::render_recalled_memory_section;
 use crate::message_stream::anthropic::tools::format_tool_result_from_raw;
 use crate::message_stream::types::{
@@ -764,14 +769,8 @@ pub struct ConversationRuntime<C, T> {
     /// of this session they are asked without recall, so the refusal costs one
     /// request, not one per turn. First-party models never land here.
     recall_withheld_gateways: HashSet<String>,
-    /// Session-lifetime record of the check-shaped bash commands this session
-    /// observed exiting 0 and the files edited after each of them (see
-    /// `conversation::verified_state`).
-    ///
-    /// Owned by the runtime rather than the tool context because both
-    /// recording seams (`record_turn_completed`) already sit here. Bound to a session sidecar
-    /// by [`Self::reset_verified_state_session`]; unbound, it lives only as
-    /// long as this runtime.
+    /// The check-shaped bash commands the open turn saw exit 0 after its last
+    /// edit (see `conversation::verified_state`).
     verified_state: crate::verified_state::VerifiedStateLedger,
     /// The attempt this runtime is currently spending requests on — the key
     /// four ledgers join on (`crate::model_router::attempt`). Minted at every
@@ -890,14 +889,11 @@ pub struct ConversationRuntime<C, T> {
     /// `hook_abort_signal`, which ends the whole turn — see
     /// [`crate::tool_cancel`].
     tool_cancel_signal: crate::tool_cancel::ToolCancelSignal,
-    // `+ Send` so the whole `ConversationRuntime` is `Send`: `zo serve`
-    // builds sessions on a `spawn_blocking` worker and shares them across the
-    // multi-thread runtime's tasks. The test recorder is already `Send`; the
-    // bound is on the box type, not the trait, so `&mut dyn
-    // HookProgressReporter` call sites are unaffected.
-    hook_progress_reporter: Option<Box<dyn HookProgressReporter + Send>>,
     session_tracer: Option<SessionTracer>,
     async_api_client: Option<Arc<dyn AsyncApiClient>>,
+    /// The last request sent, where a screen that may ask a side question
+    /// keeps it ([`Self::share_sent_request`]). Dangling when none does.
+    last_sent: std::sync::Weak<Mutex<side_question::Sent>>,
     /// Optional dispatch function for parallel tool execution.
     /// When set, concurrency-safe tools (Read, Glob, Grep, etc.) are
     /// executed in parallel via `spawn_blocking` instead of sequentially.
@@ -928,6 +924,10 @@ pub struct ConversationRuntime<C, T> {
     /// (`false`) in `finish_compaction_swap` when a real compaction shrinks the
     /// transcript back below the ceiling, so the next approach warns again.
     precompaction_warned: bool,
+    /// The last warning of a failed hook, by the tool it ran after and whether
+    /// that tool failed (see `failed_hook_warning`), and by its own words that
+    /// of an input a patch did not take (see `unapplied_input_warning`).
+    failed_hooks_told: HashMap<(String, bool), String>,
     /// Mid-turn steering messages typed by the user while a streaming turn is
     /// in flight. Drained at each tool-result boundary and folded into the
     /// last (tool-result) message as extra text blocks, so the user/assistant
@@ -1116,8 +1116,7 @@ pub struct ConversationRuntime<C, T> {
     /// Stable logical workspace directory for this session, used to root the
     /// durable external traces (`.zo/turns/`). `None` falls
     /// back to the live process cwd. This must be set when the process cwd can
-    /// diverge from the workspace — e.g. `EnterWorktree` calls `set_current_dir`,
-    /// and `zo serve` keeps multiple sessions alive across cwd changes — so
+    /// diverge from the workspace — `EnterWorktree` calls `set_current_dir` — so
     /// the trace *producers* write to the same `.zo/` their *readers* later
     /// read. See [`Self::set_workspace_cwd`].
     workspace_cwd: Option<std::path::PathBuf>,
@@ -1548,12 +1547,11 @@ impl<C, T> ConversationRuntime<C, T> {
     /// an orchestrator that delegates every edit looks exactly like a treadmill.
     /// So a heuristic that fires on a turn which has produced fresh objective
     /// progress spends the turn's single nudge and keeps going; everything else
-    /// stops. Resource breakers never route through here (`decision_core` rejects
-    /// them outright), so the wall clock and the token budgets stay absolute.
-    pub(super) fn resolve_heuristic_stop(&mut self, signal: TurnStopSignal) -> TurnContinuity {
+    /// stops. Resource breakers end the turn without asking here, so the wall
+    /// clock and the token budgets stay absolute.
+    pub(super) fn resolve_heuristic_stop(&mut self) -> TurnContinuity {
         let progressed = self.turn_progress_results > self.progress_marker_at_last_signal;
         let continuity = decide_turn_continuity(
-            signal,
             progressed,
             self.heuristic_stop_nudges,
             HEURISTIC_STOP_MAX_NUDGES,
@@ -1566,26 +1564,6 @@ impl<C, T> ConversationRuntime<C, T> {
             self.heuristic_stop_nudges = self.heuristic_stop_nudges.saturating_add(1);
         }
         continuity
-    }
-
-    /// Bind the verified-state ledger to a session sidecar
-    /// (`<session>.verified-state.json`) and restore whatever it recorded.
-    ///
-    /// A multi-stage bench run is a chain of PROCESSES resuming one session,
-    /// and headless rebuilds the runtime on every turn. An unbound ledger is
-    /// therefore empty precisely at the stage boundary the observation exists
-    /// to cross. `None` unbinds (in-memory only — sub-agent runtimes), which is
-    /// also the default, so a host that never binds it degrades to byte-neutral
-    /// rather than to a wrong observation.
-    ///
-    /// Rebinding is also how a conversation RESET drops the history: `/clear`
-    /// swaps in a fresh session and rebinds here, so the new conversation reads
-    /// its own (empty) sidecar. There is deliberately no "wipe" entry point —
-    /// at `/clear` time the ledger is still bound to the PREVIOUS session's
-    /// sidecar, so a write-through wipe would destroy the history of the
-    /// session `/clear` exists to keep resumable.
-    pub fn reset_verified_state_session(&mut self, sidecar: Option<std::path::PathBuf>) {
-        self.verified_state.rebind_sidecar(sidecar);
     }
 }
 
@@ -1767,6 +1745,7 @@ where
         let mut hook_runner = HookRunner::from_feature_config(feature_config);
         hook_runner.bind_session(&session);
         hook_runner.set_permission_mode(permission_policy.active_mode().as_str());
+        hook_runner.set_file_root(tool_executor.workspace_root());
         Self {
             session,
             api_client,
@@ -1817,9 +1796,9 @@ where
             context_window,
             hook_abort_signal: HookAbortSignal::default(),
             tool_cancel_signal: crate::tool_cancel::ToolCancelSignal::default(),
-            hook_progress_reporter: None,
             session_tracer: None,
             async_api_client: None,
+            last_sent: std::sync::Weak::new(),
             concurrent_dispatch: None,
             concurrent_result_dispatch: None,
             surface_repetition_state: SurfaceRepetitionState::default(),
@@ -1830,6 +1809,7 @@ where
             overflow_recovery: overflow_recovery::OverflowRecovery::default(),
             summary_ahead: None,
             precompaction_warned: false,
+            failed_hooks_told: HashMap::new(),
             steering: Arc::new(Mutex::new(Vec::new())),
             window_notices: WindowNotices::default(),
             steering_observer: None,
@@ -2112,18 +2092,6 @@ where
                 user_prompt_submit_denial_message(reason.as_deref()),
             )),
         }
-    }
-
-    /// The cumulative usage this runtime was rehydrated with from its
-    /// session's stored history — zero for a fresh session. A per-run report
-    /// (headless `--output-format json`) subtracts this from
-    /// [`TurnSummary::usage`] (which is session-cumulative) so a resumed
-    /// stage bills only its own consumption; without the subtraction every
-    /// stage re-reports the whole session and a consumer that sums runs
-    /// double-counts.
-    #[must_use]
-    pub fn usage_baseline(&self) -> TokenUsage {
-        self.usage_tracker.rehydrated_usage()
     }
 
     /// Run a user turn, honoring the `TurnEnd` (Stop) hook's `followupMessage`:
@@ -3180,10 +3148,10 @@ where
                                 false,
                             )
                         };
-                        if post_hook_result.is_denied()
-                            || post_hook_result.is_failed()
-                            || post_hook_result.is_cancelled()
-                        {
+                        // A hook that failed judged nothing: the result stays.
+                        let post_hook_is_error =
+                            post_hook_result.is_denied() || post_hook_result.is_cancelled();
+                        if post_hook_is_error {
                             is_error = true;
                         } else if let Some(updated) = post_hook_result.updated_output() {
                             text_asked = self.text_guard_ask(&p.tool_use_id, &told_name, updated, is_error);
@@ -3192,9 +3160,7 @@ where
                         output = merge_hook_feedback(
                             post_hook_result.messages(),
                             output,
-                            post_hook_result.is_denied()
-                                || post_hook_result.is_failed()
-                                || post_hook_result.is_cancelled(),
+                            post_hook_is_error,
                         );
                         // Prompt material rides the model-facing result only —
                         // the streaming twin explains why it is a separate seam.
@@ -3409,6 +3375,8 @@ mod tests;
 mod queue_tests;
 #[cfg(test)]
 mod refusal_repeat_tests;
+#[cfg(test)]
+mod rules_in_a_turn_tests;
 
 #[cfg(test)]
 mod surface_repetition_tests;

@@ -1,7 +1,7 @@
 //! `zo --doctor` — a small, secret-safe environment diagnosis.
 //!
 //! Doctor is deliberately a read-only command. It reports credential presence
-//! and expiry metadata, model alias resolution, MCP configuration loading, and
+//! and expiry metadata, model alias resolution, settings and MCP loading, and
 //! the hook reporter environment without opening a session, refreshing OAuth,
 //! spawning an MCP process, or printing a token.
 
@@ -80,20 +80,21 @@ pub fn diagnose(cwd: &Path) -> DoctorReport {
     let model_finding = inspect_model(config.as_ref());
     let mcp_finding = inspect_mcp(config.as_ref(), config_finding.is_some());
     let second_brain_finding = config.as_ref().and_then(inspect_second_brain);
+    let ledger = api::summarize_cache_ledger();
     DoctorReport {
         findings: vec![
             inspect_claude_auth(),
             inspect_codex_auth(),
             model_finding,
             config_finding.unwrap_or_else(|| Finding {
-                label: "MCP config".to_string(),
+                label: "Settings".to_string(),
                 status: Status::Pass,
                 value: "no settings files found".to_string(),
             }),
             mcp_finding,
             inspect_hook_env(),
-            inspect_prompt_cache(),
-            inspect_cache_anchor(),
+            inspect_prompt_cache(&ledger),
+            inspect_cache_anchor(&ledger),
         ]
         .into_iter()
         .chain(second_brain_finding)
@@ -137,8 +138,7 @@ fn inspect_second_brain(config: &runtime::RuntimeConfig) -> Option<Finding> {
 /// anyone can print, and it is deliberately a WARN rather than a FAIL: a
 /// machine's ledger accretes across every project and provider it ever ran,
 /// so one low session should not make `--doctor` claim the install is broken.
-fn inspect_prompt_cache() -> Finding {
-    let summary = api::summarize_cache_ledger();
+fn inspect_prompt_cache(summary: &api::CacheLedgerSummary) -> Finding {
     let Some(basis_points) = summary.cache_read_basis_points() else {
         return Finding {
             label: "Prompt cache".to_string(),
@@ -180,8 +180,7 @@ fn inspect_prompt_cache() -> Finding {
 /// way to observe it from outside a debugger — the 1,190-row defect that cost
 /// 149.9M tokens was found by inference and would have had to be re-found the
 /// same way to confirm the fix.
-fn inspect_cache_anchor() -> Finding {
-    let summary = api::summarize_cache_ledger();
+fn inspect_cache_anchor(summary: &api::CacheLedgerSummary) -> Finding {
     let Some(basis_points) = summary.anchor_reuse_basis_points() else {
         // "No verdict yet" is two different states and the reader has to be
         // able to tell them apart: a ledger where nothing has been RECORDED is
@@ -266,7 +265,7 @@ fn inspect_config(cwd: &Path) -> (Option<runtime::RuntimeConfig>, Option<Finding
             (
                 Some(config),
                 Some(Finding {
-                    label: "MCP config".to_string(),
+                    label: "Settings".to_string(),
                     status: Status::Pass,
                     value: format!("{loaded_count}/{discovered} settings file(s) parsed"),
                 }),
@@ -275,7 +274,7 @@ fn inspect_config(cwd: &Path) -> (Option<runtime::RuntimeConfig>, Option<Finding
         Err(_) => (
             None,
             Some(Finding {
-                label: "MCP config".to_string(),
+                label: "Settings".to_string(),
                 status: Status::Fail,
                 value: "settings file could not be parsed".to_string(),
             }),
@@ -551,7 +550,7 @@ fn short_duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        credential_finding, expiry_finding, inspect_second_brain, short_duration, Status,
+        credential_finding, expiry_finding, inspect_config, inspect_second_brain, short_duration, Status,
     };
 
     /// Redirect every home the config loader consults at once. `ZO_CONFIG_HOME`
@@ -599,6 +598,16 @@ mod tests {
         runtime::ConfigLoader::default_for(root.join("workspace"))
             .load()
             .expect("settings should load")
+    }
+
+    #[test]
+    fn a_broken_settings_file_is_reported_as_the_settings() {
+        with_temp_home("broken-settings", |root| {
+            std::fs::write(root.join("zo-global/settings.json"), "{unfinished").expect("settings");
+            let (_, finding) = inspect_config(&root.join("workspace"));
+            let finding = finding.expect("a settings row");
+            assert_eq!((finding.label.as_str(), finding.status), ("Settings", Status::Fail));
+        });
     }
 
     #[test]

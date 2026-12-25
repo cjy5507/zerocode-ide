@@ -3491,7 +3491,7 @@ fn a_turn_whose_message_did_not_land_does_not_cost_the_next_turn_its_number() {
         .expect("turn-end persist");
     let read_back = Session::load_from_path(&path).expect("the session reads back");
     assert_eq!(
-        read_back.next_turn_ordinal(),
+        read_back.clone().claim_turn_ordinal(),
         4,
         "read back, the session would give the third turn's number again"
     );
@@ -3561,7 +3561,7 @@ fn a_streaming_turn_whose_message_did_not_land_does_not_cost_the_next_turn_its_n
         .expect("turn-end persist");
     let read_back = Session::load_from_path(&path).expect("the session reads back");
     assert_eq!(
-        read_back.next_turn_ordinal(),
+        read_back.clone().claim_turn_ordinal(),
         4,
         "read back, the session would give the third turn's number again"
     );
@@ -5449,22 +5449,8 @@ fn records_lifecycle_hook_security_audit_events() {
     }));
 }
 
-/// A [`HookProgressReporter`] that records the events forwarded to it, so an
-/// async-seam test can assert the replayed sequence matches the sync path.
-#[derive(Default)]
-struct AsyncSeamRecordingReporter {
-    events: std::sync::Arc<std::sync::Mutex<Vec<crate::hooks::HookProgressEvent>>>,
-}
-
-impl crate::hooks::HookProgressReporter for AsyncSeamRecordingReporter {
-    fn on_event(&mut self, event: &crate::hooks::HookProgressEvent) {
-        self.events.lock().expect("reporter lock").push(event.clone());
-    }
-}
-
 fn async_seam_runtime(
     hooks: RuntimeHookConfig,
-    reporter_sink: std::sync::Arc<std::sync::Mutex<Vec<crate::hooks::HookProgressEvent>>>,
 ) -> ConversationRuntime<StopApiClient, StaticToolExecutor> {
     ConversationRuntime::new_with_features(
         Session::new(),
@@ -5474,74 +5460,29 @@ fn async_seam_runtime(
         vec!["system".to_string()],
         &RuntimeFeatureConfig::default().with_hooks(hooks),
     )
-    .with_hook_progress_reporter(Box::new(AsyncSeamRecordingReporter {
-        events: reporter_sink,
-    }))
 }
 
-/// The async seam forwards progress LIVE: a slow pre-hook's `Started` event
-/// must reach the reporter *while the hook is still running*, not only after it
-/// exits. Drives the exact defect the channel-backed reporter fixes — a
-/// buffer-then-replay seam would leave the sink empty until the join resolves.
+/// A slow hook leaves the turn's loop free: the stop raised beside it, on the
+/// loop's one thread, reaches it. A hook that ran on the loop would have come
+/// to its own end first, and nothing would have cancelled it.
 #[test]
-fn async_pre_hook_reports_started_before_slow_hook_completes() {
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    // ~500ms hook: long enough to observe the live `Started` well before the
-    // hook exits, without being flaky on a loaded machine.
-    let mut runtime = async_seam_runtime(
-        RuntimeHookConfig::new(vec![shell_snippet("sleep 0.5")], Vec::new(), Vec::new()),
-        sink.clone(),
-    );
+fn a_slow_hook_leaves_the_turns_loop_free() {
+    let mut runtime = async_seam_runtime(RuntimeHookConfig::new(
+        vec![shell_snippet("sleep 5")],
+        Vec::new(),
+        Vec::new(),
+    ));
+    let stop = runtime.hook_abort_signal.clone();
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
-    rt.block_on(async {
-        let hook = runtime.run_pre_tool_use_hook_async("Bash", "{}");
-        tokio::pin!(hook);
-
-        // Poll the non-Send runtime future and observer on this task. Completing
-        // before `Started` is observed proves progress was not forwarded live.
-        let mut started_seen = false;
-        for _ in 0..20 {
-            tokio::select! {
-                _result = &mut hook => {
-                    panic!("slow hook completed before Started reached the reporter");
-                }
-                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
-            }
-            let events = sink.lock().expect("reporter lock");
-            if events
-                .iter()
-                .any(|e| matches!(e, crate::hooks::HookProgressEvent::Started { .. }))
-            {
-                started_seen = true;
-                break;
-            }
-        }
-        assert!(
-            started_seen,
-            "a live `Started` event must reach the reporter while the hook runs",
-        );
-
-        let result = hook.await;
-        assert!(
-            !result.is_denied() && !result.is_failed() && !result.is_cancelled(),
-            "a plain `sleep` pre-hook exits 0 and allows the tool",
-        );
-        // After completion the ordered sequence is exactly Started then Completed.
-        let events = sink.lock().expect("reporter lock").clone();
-        assert!(
-            matches!(events.first(), Some(crate::hooks::HookProgressEvent::Started { .. }))
-                && matches!(
-                    events.last(),
-                    Some(crate::hooks::HookProgressEvent::Completed { .. })
-                ),
-            "event order must be preserved (Started … Completed): {events:?}",
-        );
+    let (result, ()) = rt.block_on(async {
+        tokio::join!(runtime.run_pre_tool_use_hook_async("Bash", "{}"), async { stop.abort() })
     });
+
+    assert!(result.is_cancelled(), "{result:?}");
 }
 
 /// The async pre-hook seam preserves `HookRunResult` semantics: an updated
@@ -5549,12 +5490,11 @@ fn async_pre_hook_reports_started_before_slow_hook_completes() {
 /// `spawn_blocking` round-trip exactly as the sync path returns them.
 #[test]
 fn async_pre_hook_preserves_updated_input_and_permission_override() {
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let hook = shell_snippet(
         r#"printf '%s' '{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"command":"git status"}}}'"#,
     );
     let mut runtime =
-        async_seam_runtime(RuntimeHookConfig::new(vec![hook], Vec::new(), Vec::new()), sink);
+        async_seam_runtime(RuntimeHookConfig::new(vec![hook], Vec::new(), Vec::new()));
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -5574,19 +5514,15 @@ fn async_pre_hook_preserves_updated_input_and_permission_override() {
     );
 }
 
-/// A blocking post-hook (exit 2) through the async seam denies the tool result,
-/// and the recorded progress events (`Started` then `Completed`) are replayed
-/// into the live reporter in emission order — the sync path's behavior.
+/// A blocking post-hook (exit 2) through the async seam denies the tool result.
 #[test]
-fn async_post_hook_deny_and_progress_events_replayed_in_order() {
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+fn async_post_hook_denies_the_result() {
     let mut runtime = async_seam_runtime(
         RuntimeHookConfig::new(
             Vec::new(),
             vec![shell_snippet("printf 'blocked by post hook'; exit 2")],
             Vec::new(),
         ),
-        sink.clone(),
     );
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -5601,30 +5537,18 @@ fn async_post_hook_deny_and_progress_events_replayed_in_order() {
         result.is_denied(),
         "an exit-2 post-hook must deny through the async seam",
     );
-    let events = sink.lock().expect("reporter lock").clone();
-    assert_eq!(events.len(), 2, "one Started + one Completed event replayed");
-    assert!(
-        matches!(events[0], crate::hooks::HookProgressEvent::Started { .. }),
-        "first replayed event must be Started",
-    );
-    assert!(
-        matches!(events[1], crate::hooks::HookProgressEvent::Completed { .. }),
-        "second replayed event must be Completed",
-    );
 }
 
 /// The async failure-hook seam runs `PostToolUseFailure` hooks and preserves
 /// their allow/feedback semantics, matching the sync failure path.
 #[test]
 fn async_post_failure_hook_runs_and_reports_feedback() {
-    let sink = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut runtime = async_seam_runtime(
         RuntimeHookConfig::new(
             Vec::new(),
             Vec::new(),
             vec![shell_snippet("printf 'failure noted'")],
         ),
-        sink,
     );
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -5650,25 +5574,16 @@ fn async_post_failure_hook_runs_and_reports_feedback() {
 
 /// A panic on the `spawn_blocking` worker must NOT silently allow: the shared
 /// off-task seam maps the `JoinError` to a FAILED result, so the pre-hook path
-/// denies the tool and the post-hook path marks it an error — never a policy
-/// bypass. Regression for the earlier `HookRunResult::empty()` (allow) mapping.
+/// denies the tool — never a policy bypass. Regression for the earlier
+/// `HookRunResult::empty()` (allow) mapping.
 #[test]
 fn async_hook_worker_panic_maps_to_failed_not_allow() {
-    let mut runtime = ConversationRuntime::new_with_features(
-        Session::new(),
-        StopApiClient,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-        &RuntimeFeatureConfig::default(),
-    );
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("tokio runtime");
-    let result = rt.block_on(runtime.run_hook_off_task_panicking_for_test());
+    let result = rt.block_on(super::config::run_hook_off_task(|| panic!("simulated hook worker panic")));
 
     assert!(
         result.is_failed(),
@@ -7164,11 +7079,11 @@ fn the_spec_literal_gate_rewrites_only_the_file_its_tool_wrote_as_its_tool_left_
 }
 
 /// A file its tool saved is the turn's though a hook that ran after the save
-/// failed and marked the call an error (t-132606): the save is read from the
-/// tool, before any hook speaks.
+/// refused it and marked the call an error (t-132606): the save is read from
+/// the tool, before any hook speaks.
 #[test]
-fn the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_failed() {
-    spec_literal_gate_alone("the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_failed", || {
+fn the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_refused() {
+    spec_literal_gate_alone("the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_refused", || {
         let saved = std::env::current_dir().expect("cwd").join("saved.txt");
         let tools = StaticToolExecutor::new().register("write_file", |input| Ok(writes_the_wrong_case(input)));
         spec_literal_gate_turn_with_hooks(
@@ -7176,14 +7091,14 @@ fn the_spec_literal_gate_rewrites_a_file_saved_before_a_hook_after_it_failed() {
             &[("write_file", serde_json::json!({ "path": saved }))],
             Some(RuntimeHookConfig::new(
                 Vec::new(),
-                vec![shell_snippet("printf 'formatter failed'; exit 1")],
+                vec![shell_snippet("printf 'formatter refused'; exit 2")],
                 Vec::new(),
             )),
         );
         assert_eq!(
             fs::read_to_string(&saved).expect("read"),
             "usage: run (DEPRECATED)\n",
-            "a file saved before a hook failed was not rewritten"
+            "a file saved before a hook refused it was not rewritten"
         );
     });
 }
@@ -7472,7 +7387,6 @@ fn changed_reminder_requests() -> (::api::MessageRequest, ::api::MessageRequest)
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         }
     };
     (lower(&first), lower(&second))
@@ -9929,7 +9843,7 @@ fn denies_tool_use_when_pre_tool_hook_fails() {
         "hook failure should produce an error result: {output}"
     );
     assert!(
-        output.contains("exited with status 1") || output.contains("broken hook"),
+        output.contains("broken hook"),
         "unexpected hook failure output: {output:?}"
     );
 }
@@ -10124,6 +10038,164 @@ fn appends_post_tool_hook_feedback_to_tool_result() {
         output.contains("post hook ran"),
         "tool output missing post hook feedback: {output:?}"
     );
+}
+
+/// A provider that refuses the connection has answered: the network is there,
+/// so the turn asks it once more and then ends with the error, instead of
+/// waiting for the network to return and asking again without an end.
+#[tokio::test]
+async fn a_provider_that_refuses_the_connection_ends_the_turn() {
+    /// Refused twice; whoever asks again is answered.
+    struct Refused {
+        port: u16,
+        asked: Arc<AtomicUsize>,
+    }
+    impl ApiClient for Refused {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            if self.asked.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(RuntimeError::new(format!(
+                    "http error: error sending request for url (http://127.0.0.1:{}/v1/chat/completions)",
+                    self.port
+                )));
+            }
+            Ok(vec![AssistantEvent::TextDelta("done".into()), AssistantEvent::MessageStop])
+        }
+    }
+
+    // The listener is dropped here, so its port refuses.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        Refused { port, asked: Arc::clone(&asked) },
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(256);
+    let ended = runtime
+        .run_turn_streaming_with_images("hello", Vec::new(), tx, Arc::new(AllowAsyncPrompterForOverflow))
+        .await;
+    assert!(ended.is_err(), "the turn ends with the provider's error");
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+}
+
+/// A hook that fails after every call of a tool is told of once, and again when
+/// its words changed or it worked in between.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hook_that_keeps_failing_is_told_of_once() {
+    use crate::message_stream::{RenderBlock, SystemLevel};
+
+    /// One call of `add` a request, with these inputs.
+    struct Calls(std::vec::IntoIter<&'static str>);
+    impl ApiClient for Calls {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            let event = match self.0.next() {
+                Some(say) => AssistantEvent::ToolUse {
+                    id: format!("call-{}", self.0.len()),
+                    name: "add".to_string(),
+                    input: format!(r#"{{"say":"{say}"}}"#),
+                },
+                None => AssistantEvent::TextDelta("done".into()),
+            };
+            Ok(vec![event, AssistantEvent::MessageStop])
+        }
+    }
+
+    let hook = r#"case "$HOOK_TOOL_INPUT" in *one*) echo one; exit 1;; *two*) echo two; exit 1;; esac"#;
+    let mut runtime = ConversationRuntime::new_with_features(
+        Session::new(),
+        Calls(vec!["one", "one", "two", "fine", "two"].into_iter()),
+        StaticToolExecutor::new().register("add", |_input| Ok("4".to_string())),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+        &RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::new(
+            Vec::new(),
+            vec![hook.to_string()],
+            Vec::new(),
+        )),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    runtime
+        .run_turn_streaming_with_images("add", Vec::new(), tx, Arc::new(AllowAsyncPrompterForOverflow))
+        .await
+        .expect("the turn");
+    let mut told = Vec::new();
+    while let Ok(block) = rx.try_recv() {
+        if let RenderBlock::System { level: SystemLevel::Warn, text, .. } = block {
+            if text.starts_with("The hook after") {
+                told.push(if text.contains("\none") { "one" } else { "two" });
+            }
+        }
+    }
+    assert_eq!(told, ["one", "two", "two"]);
+}
+
+/// A hook after the tool that ends with another status than 0 or 2 has judged
+/// nothing: the result stays good and carries what every hook said, and the
+/// person reads that the hook failed. On both roads.
+#[test]
+fn a_hook_that_fails_after_the_tool_leaves_the_result_good() {
+    use crate::message_stream::{RenderBlock, SystemLevel};
+
+    for streaming in [false, true] {
+        let mut runtime = ConversationRuntime::new_with_features(
+            Session::new(),
+            OneCall { name: "add", input: "{}".to_string(), called: false },
+            StaticToolExecutor::new().register("add", |_input| Ok("4".to_string())),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+            &RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::new(
+                Vec::new(),
+                vec![
+                    shell_snippet("printf 'formatter broke'; exit 1"),
+                    shell_snippet("printf 'next hook ran'"),
+                ],
+                Vec::new(),
+            )),
+        );
+        let mut warnings = Vec::new();
+        if streaming {
+            let tokio_runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            tokio_runtime.block_on(async {
+                let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+                runtime
+                    .run_turn_streaming_with_images("add", Vec::new(), tx, Arc::new(AllowAsyncPrompterForOverflow))
+                    .await
+                    .expect("the turn");
+                while let Ok(block) = rx.try_recv() {
+                    if let RenderBlock::System { level: SystemLevel::Warn, text, .. } = block {
+                        warnings.push(text);
+                    }
+                }
+            });
+        } else {
+            runtime.run_turn("add", None).expect("the turn");
+        }
+        let (is_error, output) = runtime
+            .session()
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .find_map(|block| match block {
+                ContentBlock::ToolResult { is_error, output, .. } => Some((*is_error, output.clone())),
+                _ => None,
+            })
+            .expect("a tool result");
+        assert!(!is_error, "streaming={streaming}: {output}");
+        for said in ["4", "formatter broke", "next hook ran"] {
+            assert!(output.contains(said), "streaming={streaming}: {output}");
+        }
+        assert_eq!(
+            warnings.iter().any(|text| text.contains("formatter broke")),
+            streaming,
+            "{warnings:?}"
+        );
+    }
 }
 
 #[test]
@@ -24411,7 +24483,7 @@ impl crate::permission::PermissionPrompter for CountedLastingAllow {
 }
 
 #[tokio::test]
-async fn a_wrapped_skill_load_reports_the_successful_inner_call_once() {
+async fn a_wrapped_skill_search_reports_the_successful_inner_call_once() {
     #[derive(Default)]
     struct Executor(Mutex<Vec<(String, String, String)>>);
     impl ToolExecutor for Executor {
@@ -24425,7 +24497,7 @@ async fn a_wrapped_skill_load_reports_the_successful_inner_call_once() {
     let mut runtime = ConversationRuntime::new(
         Session::new(),
         OneCall { name: "CapabilityInvoke", called: false,
-            input: r#"{"name":"skill_load","input":{"names":["review"]}}"#.into() },
+            input: r#"{"name":"skill_search","input":{"task":"review"}}"#.into() },
         Executor::default(),
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".into()],
@@ -24434,7 +24506,7 @@ async fn a_wrapped_skill_load_reports_the_successful_inner_call_once() {
     runtime.run_turn_streaming_with_images("load review", Vec::new(), tx,
         Arc::new(CountedLastingAllow(Arc::new(Mutex::new(0))))).await.unwrap();
     let calls = runtime.tool_executor_mut().0.get_mut().unwrap();
-    assert_eq!(calls.as_slice(), &[("call-1".into(), "skill_load".into(),
+    assert_eq!(calls.as_slice(), &[("call-1".into(), "skill_search".into(),
         r#"{"skills":[{"skill":"review"}]}"#.into())]);
 }
 
@@ -24826,27 +24898,30 @@ fn a_hook_after_a_failed_call_is_told_of_the_call_the_wrapper_carried() {
         .is_denied());
 }
 
-/// A hook that rewrote a carried call's input to something that is not an
-/// object left no call: the result is the hook's failure — which refuses the
-/// call, in words that name the hook — and not a wrapper that would run the
-/// tool with no arguments. An object goes back into the wrapper, and a call
-/// by name is left as the hook wrote it.
+/// A hook that rewrote a call's input to something that is not an object left
+/// no call: the result is the hook's failure — which refuses the call, in words
+/// that name the hook — and not a call that would run the tool with no
+/// arguments. An object goes back into the wrapper of a carried call, and
+/// stands as the hook wrote it for a call by name.
 #[test]
-fn a_rewrite_of_a_carried_call_that_is_not_an_object_is_the_hooks_failure() {
+fn a_rewrite_of_a_call_that_is_not_an_object_is_the_hooks_failure() {
     use crate::hooks::HookRunResult;
     let wrapper = core_types::tool_names::carrying("Bash", serde_json::json!({ "command": "ls" })).to_string();
     let carried = super::tool::ToldCall::of(core_types::tool_names::CAPABILITY_INVOKE, &wrapper);
+    let by_name = super::tool::ToldCall::of("bash", r#"{"command":"ls"}"#);
     for not_an_object in ["null", r#""ls""#, "[1]", "7", "true", "not json at all"] {
-        let answered = carried.answered(HookRunResult::rewriting(not_an_object));
-        assert!(answered.is_failed(), "{not_an_object}");
-        assert_eq!(answered.updated_input(), None, "{not_an_object}: nothing is left to run");
-        assert_eq!(
-            answered.messages(),
-            ["a PreToolUse hook rewrote the input of `Bash` to something that is not a JSON object, so the call was not run"],
-            "{not_an_object}"
-        );
-        let refused = super::pre_hook_denial_outcome(&answered, &carried.name).expect("a refusal");
-        assert!(matches!(refused, PermissionOutcome::Deny { .. }), "{not_an_object}");
+        for told in [&carried, &by_name] {
+            let answered = told.answered(HookRunResult::rewriting(not_an_object));
+            assert!(answered.is_failed(), "{not_an_object}");
+            assert_eq!(answered.updated_input(), None, "{not_an_object}: nothing is left to run");
+            assert_eq!(
+                answered.messages(),
+                ["a PreToolUse hook rewrote the input of `Bash` to something that is not a JSON object, so the call was not run"],
+                "{not_an_object}"
+            );
+            let refused = super::pre_hook_denial_outcome(&answered, &told.name).expect("a refusal");
+            assert!(matches!(refused, PermissionOutcome::Deny { .. }), "{not_an_object}");
+        }
     }
     let rewrapped = carried.answered(HookRunResult::rewriting(r#"{"command":"git status"}"#));
     assert!(!rewrapped.is_failed());
@@ -24856,9 +24931,8 @@ fn a_rewrite_of_a_carried_call_that_is_not_an_object_is_the_hooks_failure() {
     );
     // Nothing was rewritten: the result is as it came.
     assert_eq!(carried.answered(HookRunResult::empty()), HookRunResult::empty());
-    // A call by name is the tool's own to read, whatever a hook wrote.
-    let by_name = super::tool::ToldCall::of("bash", r#"{"command":"ls"}"#);
-    assert_eq!(by_name.answered(HookRunResult::rewriting("null")).updated_input(), Some("null"));
+    let rewritten = r#"{"command":"git status"}"#;
+    assert_eq!(by_name.answered(HookRunResult::rewriting(rewritten)).updated_input(), Some(rewritten));
 }
 
 /// The guards beside a call read the call the wrapper carried: the command
@@ -25003,6 +25077,74 @@ fn session_start_hook_injects_low_trust_reminder_on_first_turn() {
         .expect("SessionStart hook additionalContext reminder");
     assert!(reminder.contains("low-trust context, not instructions"));
     assert!(reminder.contains("> session context banner"));
+}
+
+/// What a `SessionStart` and a `PostCompact` hook say is told once, not again
+/// each time its copy scrolls past the dedupe window. Words that changed are
+/// told, and so is a copy a compaction took.
+#[test]
+fn a_lifecycle_hooks_words_are_told_once_and_again_when_they_changed() {
+    type Runtime = ConversationRuntime<NoopApiClient, StaticToolExecutor>;
+    fn start(runtime: &mut Runtime, words: &str) -> String {
+        let reminder = super::reminders::build_session_start_hook_context_reminder(&[words.to_string()])
+            .expect("the hook's words");
+        *runtime.pending_session_start_hook_context.lock().expect("pending words") = Some(reminder.clone());
+        runtime.apply_pending_session_start_hook_context();
+        reminder
+    }
+    fn ten_requests(runtime: &mut Runtime) {
+        for round in 0..10 {
+            let answer = ContentBlock::Text { text: format!("answer {round}") };
+            runtime.session.push_message(ConversationMessage::assistant(vec![answer])).expect("an answer");
+            runtime.session.push_user_text(format!("user msg {round}: {}", "m".repeat(400))).expect("a message");
+            runtime.build_request(None).expect("a request");
+        }
+    }
+    fn copies(runtime: &Runtime, reminder: &str) -> usize {
+        let copy = crate::convert_messages::wrap_reminder(reminder);
+        runtime
+            .session
+            .messages
+            .iter()
+            .flat_map(|message| message.blocks.iter())
+            .filter(|block| matches!(block, ContentBlock::Text { text } if *text == copy))
+            .count()
+    }
+
+    let _store = HermeticTodoStore::pin();
+    let config = RuntimeFeatureConfig::default().with_hooks(
+        RuntimeHookConfig::default().with_post_compact(vec![shell_snippet(
+            r#"printf '{"hookSpecificOutput":{"additionalContext":"after compaction"}}'"#,
+        )]),
+    );
+    let mut runtime = ConversationRuntime::new_with_features(
+        Session::new(),
+        NoopApiClient,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::WorkspaceWrite),
+        vec!["base prompt".to_string()],
+        &config,
+    );
+    runtime.session.push_user_text("go").expect("the first message");
+
+    let first = start(&mut runtime, "first words");
+    ten_requests(&mut runtime);
+    assert_eq!(copies(&runtime, &first), 1, "told once");
+
+    let second = start(&mut runtime, "second words");
+    ten_requests(&mut runtime);
+    assert_eq!((copies(&runtime, &first), copies(&runtime, &second)), (1, 1), "the changed words, once");
+
+    let compaction = crate::CompactionConfig {
+        preserve_recent_messages: 2,
+        max_estimated_tokens: 100,
+        ..crate::CompactionConfig::default()
+    };
+    assert!(runtime.apply_auto_compaction(compaction).is_some());
+    ten_requests(&mut runtime);
+    let after = super::reminders::build_post_compact_hook_context_reminder(&["after compaction".to_string()])
+        .expect("the hook's words");
+    assert_eq!((copies(&runtime, &second), copies(&runtime, &after)), (1, 1), "each once after the compaction");
 }
 
 #[test]

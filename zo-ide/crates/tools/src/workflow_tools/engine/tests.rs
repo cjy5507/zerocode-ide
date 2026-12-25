@@ -1718,6 +1718,55 @@ fn apply_sequential_merges_each_agent_change_set() {
 }
 
 #[test]
+fn a_run_stopped_while_its_agents_work_writes_nothing_into_the_tree_afterwards() {
+    // The stop arrives while the phase's agents are out. They finish anyway,
+    // and their changes stay out of the tree, the check command does not run,
+    // no synthesis agent starts, and the phase is not kept as done.
+    let wf = workflow(&json!({
+        "name": "demo",
+        "isolation": "worktree",
+        "apply": "sequential",
+        "phases": [{
+            "id": "edit", "fanout": ["a", "b"], "prompt": "edit {item}",
+            "repeat": { "max_rounds": 2, "until": { "command_green": { "command": "cargo test" } } }
+        }],
+        "synthesize": { "prompt": "merge {all}" }
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let trip = Arc::clone(&stop);
+    let mut backend = MockBackend::new(move |_, _| {
+        trip.store(true, Ordering::Relaxed);
+        Outcome::Completed("done".to_string())
+    });
+    let provider = TempWorktreeProvider::new();
+    let cache = MockCache::empty();
+    let checks = std::cell::Cell::new(0u32);
+    let check = |_: &str| -> i32 {
+        checks.set(checks.get() + 1);
+        0
+    };
+    let opts = RunOptions {
+        cancel: Some(&stop),
+        worktree: Some(&provider),
+        check: Some(&check),
+        ..opts_with_cache(&cache)
+    };
+    let report = run(&wf, &Value::Null, &mut backend, &opts);
+
+    assert_eq!(report.status, "cancelled");
+    let applied = provider.applied.lock().unwrap().clone();
+    assert!(applied.is_empty(), "written after the stop: {applied:?}");
+    assert!(
+        report.notes.iter().any(|note| note.contains("stopped before this change-set was merged")),
+        "notes: {:?}",
+        report.notes
+    );
+    assert_eq!(checks.get(), 0, "the check command ran after the stop");
+    assert_eq!(report.agents_spawned, 2, "an agent started after the stop");
+    assert!(cache.stored.borrow().is_empty(), "a resumed run would take the phase for done");
+}
+
+#[test]
 fn fix_until_verified_repair_agents_honor_worktree_isolation_and_apply() {
     let wf = workflow(&json!({
         "name": "repair-isolation",
@@ -1831,6 +1880,25 @@ fn apply_sequential_records_conflict_note_and_keeps_going() {
         "notes: {:?}",
         report.notes
     );
+}
+
+#[test]
+fn a_change_set_that_did_not_merge_is_named_by_its_folder_and_not_kept_as_done() {
+    let wf = workflow(&json!({
+        "name": "demo",
+        "isolation": "worktree",
+        "apply": "sequential",
+        "phases": [{ "id": "edit", "fanout": ["x", "y"], "prompt": "edit {item}" }]
+    }));
+    let mut backend = MockBackend::echo("r");
+    let provider = TempWorktreeProvider::with_conflict(Some("edit-0"));
+    let cache = MockCache::empty();
+    let opts = RunOptions { worktree: Some(&provider), ..opts_with_cache(&cache) };
+    let report = run(&wf, &Value::Null, &mut backend, &opts);
+
+    let folder = backend.spawns[0].cwd.as_ref().expect("a worktree").display().to_string();
+    assert!(report.notes.iter().any(|note| note.contains(&folder)), "notes: {:?}", report.notes);
+    assert!(cache.stored.borrow().is_empty(), "a resumed run would skip a phase whose changes are missing");
 }
 
 #[test]
@@ -2010,6 +2078,72 @@ fn fix_until_verified_runs_fixer_reverify_and_final_check() {
     assert_eq!(backend.spawns.len(), 3, "validator, fixer, focused reverify only");
     assert!(backend.spawns[1].prompt.contains("broken"));
     assert!(backend.spawns[2].prompt.contains("reverify"));
+}
+
+#[test]
+fn a_repair_loop_stopped_at_one_finding_starts_no_fixer_for_the_next() {
+    // The stop arrives at the reverify of the first of two findings.
+    let wf = workflow(&json!({
+        "name": "repair-stopped",
+        "phases": [{
+            "id": "verify",
+            "fanout": ["a", "b"],
+            "prompt": "validate {item}",
+            "schema": {"type":"object"},
+            "strategy": "fix_until_verified",
+            "fixer": {"prompt":"fix {finding_id}"},
+            "validator": {"prompt":"reverify {finding_id}", "schema":{"type":"object"}},
+            "final_check": {"command":"cargo test"},
+            "max_attempts": 2
+        }]
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let trip = Arc::clone(&stop);
+    let mut backend = MockBackend::new(move |index, _| match index {
+        0 | 1 => Outcome::Structured(json!({
+            "verdict":"fail", "title":format!("bug {index}"), "evidence":format!("broken {index}"),
+            "affected_paths":[format!("src/{index}.rs")]
+        })),
+        2 => Outcome::Completed("fixed".to_string()),
+        _ => {
+            trip.store(true, Ordering::Relaxed);
+            Outcome::Structured(json!({"verdict":"pass", "coverage":"reverified src/0.rs"}))
+        }
+    });
+    let cache = MockCache::empty();
+    let checks = std::cell::Cell::new(0u32);
+    let check = |_: &str| -> i32 {
+        checks.set(checks.get() + 1);
+        0
+    };
+    let opts = RunOptions { cancel: Some(&stop), check: Some(&check), ..opts_with_cache(&cache) };
+    let report = run(&wf, &Value::Null, &mut backend, &opts);
+
+    assert_eq!(report.status, "cancelled");
+    assert_eq!(backend.spawns.len(), 4, "two validators, one fixer, its reverify");
+    assert_eq!(checks.get(), 0, "the final check ran after the stop");
+    assert!(cache.stored.borrow().is_empty(), "a resumed run would skip the second finding");
+}
+
+#[test]
+fn a_stop_while_the_synthesis_works_starts_no_judge() {
+    let wf = workflow(&json!({
+        "name": "demo",
+        "phases": [{ "id": "gen", "fanout": ["a", "b"], "prompt": "do {item}" }],
+        "synthesize": { "prompt": "merge {all}" },
+        "judge": { "prompt": "pick:\n{candidates}" }
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let trip = Arc::clone(&stop);
+    let mut backend = MockBackend::new(move |index, _| {
+        trip.store(index == 2, Ordering::Relaxed);
+        Outcome::Completed("{\"winner_index\": 0}".to_string())
+    });
+    let opts = RunOptions { cancel: Some(&stop), ..fast_opts() };
+    let report = run(&wf, &Value::Null, &mut backend, &opts);
+
+    assert_eq!(report.status, "cancelled");
+    assert_eq!(report.agents_spawned, 3, "two candidates and the synthesis");
 }
 
 #[test]
@@ -2563,23 +2697,19 @@ fn selective_repeat_counts_only_prior_quality_failures_for_model_escalation() {
 }
 
 #[test]
-fn auto_lane_prompt_orchestrates_single_phase_into_fanout() {
+fn a_phase_without_fanout_is_one_agent_whatever_its_prompt_says() {
     let wf = workflow(&json!({
-        "name": "auto-lanes",
+        "name": "one-agent",
         "phases": [{
             "id": "implement",
-            "prompt": "Implement {item}. Split into parallel lanes: parser, executor, docs."
+            "prompt": "Split into parallel lanes: parser, executor, docs."
         }]
     }));
     let mut backend = MockBackend::echo("done-");
 
     let report = run(&wf, &Value::Null, &mut backend, &fast_opts());
 
-    assert_eq!(report.agents_spawned, 3);
-    let prompts: Vec<_> = backend.spawns.iter().map(|spawn| spawn.prompt.as_str()).collect();
-    assert!(prompts.iter().any(|prompt| prompt.contains("Implement parser")));
-    assert!(prompts.iter().any(|prompt| prompt.contains("Implement executor")));
-    assert!(prompts.iter().any(|prompt| prompt.contains("Implement docs")));
+    assert_eq!(report.agents_spawned, 1);
 }
 
 #[test]

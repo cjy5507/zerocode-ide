@@ -70,13 +70,14 @@ pub enum LoopCommand {
     Status { id: Option<String> },
     /// Start a fixed-count loop: `/loop 5 <prompt>`.
     StartFixedCount { count: u32, prompt: String },
-    /// Start immediately and let `loop_schedule` choose later wakeups.
+    /// Start immediately and let `ScheduleWakeup` choose later wakeups.
     StartDynamic { prompt: String },
     /// Start an interval loop: `/loop every 10m <prompt>`.
     StartInterval { every: DurationSpec, prompt: String },
     /// Start a polling file-watch loop: `/loop watch <glob> <prompt>`.
     StartWatch { glob: String, prompt: String },
-    /// Poll a shell condition and run a final iteration when it succeeds.
+    /// Run the prompt again and again, a shell check before each turn; the
+    /// turn whose check succeeds is the last.
     StartUntil { check: String, prompt: String },
     /// Run a loop once immediately.
     RunNow { id: Option<String> },
@@ -374,7 +375,7 @@ fn parse_loop_command(remainder: Option<&str>) -> Result<LoopCommand, SlashComma
     //
     // When the leading token is neither a recognized sub-command nor a count,
     // the entire remainder is a dynamic loop prompt. Its first turn is
-    // immediate; later wakeups come from the turn-scoped `loop_schedule` tool.
+    // immediate; later wakeups come from the `ScheduleWakeup` tool.
     let (first, rest) = split_first_word(raw);
     // Recipe presets expand a single alias (`/loop ci|pr|audit [modifiers…]`) to a
     // curated recurring interval loop before the generic sub-command table below.

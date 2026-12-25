@@ -259,6 +259,7 @@ pub(super) fn run(
                 // The persisted intent stays unresolved. Even a command error
                 // can mean it ran and its result was lost; never silently retry.
                 notes.push(error);
+                notes.append(&mut state.apply_failures);
                 checkpoint = intent;
                 break "blocked";
             }
@@ -332,9 +333,10 @@ fn execute(
             if let Some(sink) = opts.progress {
                 super::emit_phase_done(sink, id, &phase_report);
             }
+            // An agent that reported its own end is done, although its worker
+            // still records for a moment after the report.
             let uncertain = phase_report.items.iter().any(|item| {
                 matches!(item.status.as_str(), super::STATUS_STILL_RUNNING | super::STATUS_STOPPED)
-                    || backend.worker_is_live(&item.agent_id)
             });
             let success = !phase_report.items.is_empty()
                 && phase_report.items.iter().all(|item| item.status == super::STATUS_COMPLETED

@@ -50,17 +50,10 @@ const OTHER_OPTION_DESCRIPTION: &str = "Type your own answer.";
 /// 진행 줄의 꼬리(countdown 이 앉는 그 자리, `" · "` dim)에 붙인다.
 #[must_use]
 pub fn progress(chip: Option<&str>) -> String {
-    progress_at(0, 1, chip)
-}
-
-/// [`progress`] for question `index` (from 0) of `total`: `Question 2/3 (2
-/// unanswered) · Checks`.
-#[must_use]
-pub fn progress_at(index: usize, total: usize, chip: Option<&str>) -> String {
-    let base = format!("Question {}/{total} ({} unanswered)", index + 1, total - index);
+    let base = "Question 1/1 (1 unanswered)";
     match chip.map(str::trim).filter(|chip| !chip.is_empty()) {
         Some(chip) => format!("{base} · {chip}"),
-        None => base,
+        None => base.to_string(),
     }
 }
 
@@ -237,10 +230,7 @@ pub fn view(prompt: &UserQuestionPrompt) -> Question {
         .and_then(|first| label_of(first.as_str()))
         .unwrap_or(0);
     Question {
-        progress: step.map_or_else(
-            || progress(prompt.header.as_deref()),
-            |step| progress_at(step.index, step.total(), prompt.header.as_deref()),
-        ),
+        progress: progress(prompt.header.as_deref()),
         // Each line keeps its own row; a line break is not a control
         // character to flatten here, the head wraps each line on its own.
         question: prompt

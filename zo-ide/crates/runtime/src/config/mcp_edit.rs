@@ -447,13 +447,17 @@ fn stdio_to_json(stdio: &McpStdioServerConfig) -> BTreeMap<String, JsonValue> {
     if !stdio.env.is_empty() {
         object.insert(mcp_keys::ENV.to_string(), string_map(&stdio.env));
     }
-    if let Some(timeout) = stdio.tool_call_timeout_ms {
+    insert_tool_call_timeout(&mut object, stdio.tool_call_timeout_ms);
+    object
+}
+
+fn insert_tool_call_timeout(object: &mut BTreeMap<String, JsonValue>, timeout_ms: Option<u64>) {
+    if let Some(timeout) = timeout_ms {
         object.insert(
             mcp_keys::TOOL_CALL_TIMEOUT_MS.to_string(),
             JsonValue::Number(i64::try_from(timeout).unwrap_or(i64::MAX)),
         );
     }
-    object
 }
 
 fn remote_to_json(remote: &McpRemoteServerConfig) -> BTreeMap<String, JsonValue> {
@@ -466,6 +470,7 @@ fn remote_to_json(remote: &McpRemoteServerConfig) -> BTreeMap<String, JsonValue>
     if let Some(oauth) = &remote.oauth {
         object.insert(mcp_keys::OAUTH.to_string(), oauth_to_json(oauth));
     }
+    insert_tool_call_timeout(&mut object, remote.tool_call_timeout_ms);
     object
 }
 
@@ -473,6 +478,7 @@ fn websocket_to_json(ws: &McpWebSocketServerConfig) -> BTreeMap<String, JsonValu
     let mut object = BTreeMap::new();
     object.insert(mcp_keys::URL.to_string(), JsonValue::String(ws.url.clone()));
     insert_header_keys(&mut object, &ws.headers, ws.headers_helper.as_ref());
+    insert_tool_call_timeout(&mut object, ws.tool_call_timeout_ms);
     object
 }
 

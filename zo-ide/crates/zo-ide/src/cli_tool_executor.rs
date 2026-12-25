@@ -12,7 +12,7 @@ use runtime::{ResolvedToolCall, ToolExecutionResult};
 use tools::GlobalToolRegistry;
 
 use crate::cli_args::{AllowedToolSet, DisallowedToolSet};
-use crate::session::{PendingMcpImages, RuntimeMcpState, ToolSearchRequest};
+use crate::session::{PendingMcpImages, RuntimeMcpState};
 
 const TOOL_INPUT_PREVIEW_CHARS: usize = 240;
 
@@ -108,33 +108,6 @@ impl CliToolExecutor {
         self.mcp_pending_images.clone()
     }
 
-    fn mcp_search_metadata(&self) -> (Option<Vec<String>>, Option<runtime::McpDegradedReport>) {
-        let Some(state) = &self.mcp_state else {
-            return (None, None);
-        };
-        match state.try_lock() {
-            Ok(state) => (state.pending_servers(), state.degraded_report()),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                let state = poisoned.into_inner();
-                (state.pending_servers(), state.degraded_report())
-            }
-            Err(std::sync::TryLockError::WouldBlock) => (None, None),
-        }
-    }
-
-    fn execute_search_tool(&self, value: serde_json::Value) -> Result<String, ToolError> {
-        let input: ToolSearchRequest = serde_json::from_value(value)
-            .map_err(|error| ToolError::new(format!("invalid tool input JSON: {error}")))?;
-        let (pending_mcp_servers, mcp_degraded) = self.mcp_search_metadata();
-        serde_json::to_string_pretty(&self.tool_registry.search(
-            &input.query,
-            input.max_results.unwrap_or(5),
-            pending_mcp_servers,
-            mcp_degraded,
-        ))
-        .map_err(|error| ToolError::new(error.to_string()))
-    }
-
     fn execute_runtime_tool(
         &self,
         tool_name: &str,
@@ -149,13 +122,15 @@ impl CliToolExecutor {
                 "runtime tool `{tool_name}` is unavailable without configured MCP servers"
             )));
         };
+        // Opened before the wait for the servers: a stop in that wait counts.
+        let cancel = self.tool_registry.context().tool_cancel_signal().map(|signal| signal.watch());
         let mut mcp_state = mcp_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         // Shared with the concurrent-dispatch path (see `runtime_support`) so
         // meta-tools route identically regardless of serial vs spawn_blocking.
-        mcp_state.dispatch_runtime_tool(tool_name, value)
+        mcp_state.dispatch_runtime_tool(tool_name, value, cancel)
     }
 
     #[must_use]
@@ -173,20 +148,12 @@ pub(crate) fn parse_tool_input_json(
     tool_name: &str,
     input: &str,
 ) -> Result<serde_json::Value, ToolError> {
-    // A no-argument tool (e.g. `TaskList`, which takes none) legitimately arrives
-    // with an empty or whitespace-only argument payload — the model emits no JSON
-    // body. `serde_json::from_str("")` then fails with "EOF while parsing a value
-    // at line 1 column 0", rejecting a perfectly valid call. Coerce an empty
-    // payload to an empty object so no-arg tools dispatch cleanly, matching CC's
-    // tolerance.
-    if input.trim().is_empty() {
-        return Ok(serde_json::Value::Object(serde_json::Map::new()));
-    }
     // Slips that keep the call's meaning (a fence, a stringified object, a raw
-    // newline, a trailing comma) are mended; a cut-off call is not.
+    // newline, a trailing comma) are mended, and no text is a call without
+    // arguments; a cut-off call is refused.
     core_types::tool_input::parse_tool_arguments(input).map_err(|error| {
         ToolError::not_run(format!(
-            "tool input for `{tool_name}` was not valid JSON, so the tool was not executed. \
+            "tool input for `{tool_name}` could not be read, so the tool was not executed. \
              Reissue the tool call with complete valid JSON arguments. Parser error: {error}. \
              Input preview: {}",
             preview_tool_input(input)
@@ -321,10 +288,6 @@ impl ToolExecutor for CliToolExecutor {
             return self.execute_result(&call.name, &call.input);
         }
         check_disallowed_tools(self.disallowed_tools.as_ref(), tool_name)?;
-        if tool_name == crate::autonomy::wakeup::TOOL_NAME {
-            let value = parse_tool_input_json(tool_name, input)?;
-            return crate::autonomy::wakeup::execute(value).map(ToolExecutionResult::from);
-        }
         if self
             .allowed_tools
             .as_ref()
@@ -335,15 +298,8 @@ impl ToolExecutor for CliToolExecutor {
             )));
         }
         check_turn_allowed_tools(&self.turn_allowed_tools, tool_name)?;
-        let input = if tool_name == "TaskList" && input.trim().is_empty() {
-            "{}"
-        } else {
-            input
-        };
         let value = parse_tool_input_json(tool_name, input)?;
-        if tool_name == "ToolSearch" {
-            self.execute_search_tool(value).map(ToolExecutionResult::from)
-        } else if self.tool_registry.has_runtime_tool(tool_name) {
+        if self.tool_registry.has_runtime_tool(tool_name) {
             self.execute_runtime_tool(tool_name, value).map(ToolExecutionResult::from)
         } else {
             self.tool_registry
@@ -510,24 +466,24 @@ mod tests {
         .expect_err("truncated JSON must not parse");
         let message = error.to_string();
 
-        assert!(message.contains("tool input for `bash` was not valid JSON"));
+        assert!(message.contains("tool input for `bash` could not be read"));
         assert!(message.contains("tool was not executed"));
         assert!(message.contains("Reissue the tool call with complete valid JSON arguments"));
         assert!(message.contains("EOF while parsing a string"));
     }
 
+    /// No text is a call without arguments, for a tool that takes none; words
+    /// that are not JSON and JSON that is no object are refused.
     #[test]
-    fn empty_arguments_coerce_to_empty_object_for_no_arg_tools() {
-        // A no-arg tool like `TaskList` arrives with an empty payload; that must
-        // dispatch as `{}`, not fail with "EOF while parsing a value".
+    fn a_call_is_an_object_or_no_text_at_all() {
         for payload in ["", "   ", "\n", "\t "] {
-            let value = parse_tool_input_json("TaskList", payload).unwrap_or_else(|error| {
-                panic!("empty args must coerce, got {error} for {payload:?}")
-            });
-            assert_eq!(value, serde_json::json!({}));
+            let value = parse_tool_input_json("TaskList", payload).expect("a call without arguments");
+            assert_eq!(value, serde_json::json!({}), "{payload:?}");
         }
-        // A non-empty but malformed payload still reports the error.
-        assert!(parse_tool_input_json("bash", "{not json").is_err());
+        for payload in ["{not json", r#"["ls"]"#] {
+            let error = parse_tool_input_json("bash", payload).expect_err(payload).to_string();
+            assert!(error.contains("the tool was not executed"), "{error}");
+        }
     }
     #[test]
     fn take_pending_images_does_not_wait_for_main_mcp_state_lock() {
@@ -593,12 +549,6 @@ mod tests {
     #[test]
     fn tool_search_does_not_wait_for_main_mcp_state_lock() {
         let mcp_state = Arc::new(Mutex::new(RuntimeMcpState::empty()));
-        {
-            let mut state = mcp_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.pending_servers = vec!["slow-server".to_string()];
-        }
         let mut executor = CliToolExecutor::new(
             None,
             None,
@@ -621,21 +571,12 @@ mod tests {
         drop(main_lock);
         handle.join().expect("ToolSearch thread should finish");
         let output = outcome
-            .expect("ToolSearch metadata lookup must not wait for active MCP discovery")
-            .expect("ToolSearch should succeed while MCP metadata is temporarily unavailable");
+            .expect("ToolSearch must not wait for active MCP discovery")
+            .expect("ToolSearch should succeed while the MCP state is held");
         let value: Value = serde_json::from_str(&output).expect("ToolSearch output is JSON");
         assert!(
             value.get("matches").is_some(),
             "normal search results remain present"
-        );
-        assert_eq!(
-            value.get("pending_mcp_servers"),
-            Some(&Value::Null),
-            "pending MCP metadata is best-effort and omitted while the main lock is busy"
-        );
-        assert!(
-            value.get("mcp_degraded").is_none(),
-            "degraded MCP metadata is also skipped while the main lock is busy"
         );
     }
 

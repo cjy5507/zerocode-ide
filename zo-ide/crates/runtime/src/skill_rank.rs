@@ -624,40 +624,16 @@ pub fn normalise_skill_name(raw: &str) -> String {
         .collect()
 }
 
-/// What a name asked for resolved to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NameMatch {
-    /// The catalog's own spelling of the skill that name means.
-    Found(String),
-    /// No skill answers to it. The suggestions are the closest names, or
-    /// empty when nothing is close enough to be worth guessing at.
-    Unknown {
-        asked: String,
-        suggestions: Vec<String>,
-    },
-}
-
-/// Resolve every name a caller asked for against the catalog's own names,
-/// ignoring case and separators, and suggest the closest names for one that
-/// answers to nothing.
-#[must_use]
-pub fn resolve_skill_names(asked: &[String], names: &[String]) -> Vec<NameMatch> {
-    asked
+/// The catalog's own spelling of the skill `asked` means, case and separators
+/// ignored — or, when none answers to it, the closest names; none when nothing
+/// is close enough to be worth guessing at.
+pub fn resolve_skill_name(asked: &str, names: &[String]) -> Result<String, Vec<String>> {
+    let wanted = normalise_skill_name(asked);
+    names
         .iter()
-        .map(|raw| {
-            let wanted = normalise_skill_name(raw);
-            names
-                .iter()
-                .find(|name| normalise_skill_name(name) == wanted)
-                .map_or_else(
-                    || NameMatch::Unknown {
-                        asked: raw.clone(),
-                        suggestions: suggest_skill_names(&wanted, names),
-                    },
-                    |name| NameMatch::Found(name.clone()),
-                )
-        })
-        .collect()
+        .find(|name| normalise_skill_name(name) == wanted)
+        .cloned()
+        .ok_or_else(|| suggest_skill_names(&wanted, names))
 }
 
 /// The catalog names closest to a name nothing answered to: the ones that

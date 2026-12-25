@@ -1,8 +1,8 @@
 //! REPL 본체 — stdin 단일 소유자와 턴 드라이버를 잇는 `select!` 상태기계.
 //!
-//! 터미널 상태를 절대 건드리지 않는다: raw mode 도 alt screen 도 없고, 시작과
-//! 끝에 bracketed-paste 모드 스위치(`ESC[?2004h`/`l`)만 낸다 — IDE 의 프롬프트
-//! 배달·붙여넣기 계약이 그 모드를 본다. 화면은 전부 [`Renderer`] 가 그린다.
+//! 터미널 상태를 절대 건드리지 않는다: raw mode 도 alt screen 도 없고, 입출력이
+//! 다 터미널일 때 시작과 끝에 bracketed-paste 모드 스위치(`ESC[?2004h`/`l`)만
+//! 낸다 — IDE 의 프롬프트 배달·붙여넣기 계약이 그 모드를 본다. 화면은 전부 [`Renderer`] 가 그린다.
 //!
 //! 한 턴의 배선은 `crate::session::turn_scaffold::TurnScaffold` 가 든다 —
 //! 이 파일과 [`crate::tui::app`] 이 같은 한 벌을 쓴다. `ChannelPrompter` + 권한
@@ -567,7 +567,9 @@ fn render_options(flags: RenderFlags, session: &PlainSession) -> RenderOptions {
     }
 }
 
-/// `--last-message` 를 쓴다. 두 프런트엔드가 같은 함수를 부른다.
+/// 화면의 `--last-message`. 한 번에 갈아끼우므로 파일을 기다리는 호출자가 반만
+/// 쓰인 답을 읽지 않는다. 파이프는 `finalize_run` 이 같은 방식으로 쓰되,
+/// 실패하거나 멈춘 턴에는 쓰지 않는다 — 화면은 마지막으로 끝난 답을 남긴다.
 ///
 /// 훅과 드리머가 끝난 **뒤**에 부른다 — 호출자가 이 파일을 보고 다음 단계를
 /// 시작하므로, 파일이 나타났을 때 세션은 이미 정리돼 있어야 한다. 빈 답(도구만
@@ -580,7 +582,7 @@ pub fn write_last_message(path: Option<&std::path::Path>, answer: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Err(error) = std::fs::write(path, answer) {
+    if let Err(error) = crate::write_atomic(path, answer.as_bytes()) {
         eprintln!("zo: --last-message {}: {error}", path.display());
     }
 }
@@ -602,7 +604,7 @@ pub async fn run_with_last_message(
     )
 }
 
-/// Run the first stdin prompt through the shared bounded loop engine.
+/// Run the invocation's prompt through the shared bounded loop engine.
 pub async fn run_headless_loop(
     session: PlainSession,
     flags: RenderFlags,
@@ -620,9 +622,11 @@ async fn run_frontend(
     headless_loop: Option<HeadlessLoop>,
 ) -> Result<HeadlessRunOutcome, Box<dyn std::error::Error>> {
     install_stderr_redirect(flags);
-    // 괄호 붙여넣기 모드는 사람의 터미널에 거는 것이다. JSON 계약은 첫 줄부터
-    // 파싱돼야 하므로 제어 시퀀스를 한 바이트도 내지 않는다.
-    let mut paste_mode = PasteModeGuard::enter(!flags.json);
+    // 괄호 붙여넣기 모드는 사람의 터미널에 거는 것이다. 파일이나 파이프로 가는
+    // 출력과 JSON 계약에는 제어 시퀀스를 한 바이트도 내지 않는다.
+    let mut paste_mode = PasteModeGuard::enter(
+        !flags.json && tools::stdin_is_terminal() && std::io::IsTerminal::is_terminal(&std::io::stdout()),
+    );
 
     let options = render_options(flags, &session);
     let input_source = options.input;
@@ -674,13 +678,17 @@ async fn run_frontend(
         );
     }
 
-    let literal_prompt = session.invocation.prompt.is_some();
+    let literal_prompt = session.invocation.prompt.is_some() && !session.invocation.piped_command;
     let (input_tx, mut input_rx) = mpsc::channel::<InputEvent>(16);
     if let Some(prompt) = session.take_initial_prompt() {
-        // A named prompt is one headless invocation. Stdin keeps its existing
-        // line/paste behavior when no prompt was named.
+        // A named prompt, or a whole pipe, is one headless invocation. Stdin is
+        // read line by line on a terminal, under `--stdin-lines` and beside an
+        // events channel.
         input_tx.send(InputEvent::submit(prompt)).await?;
         input_tx.send(InputEvent::Eof).await?;
+        // A piped `/goal` or `/loop` reads the end during its own turns. The
+        // closed channel says it again to the wait after them.
+        drop(input_tx);
     } else {
         // Measured before the pump's first read can be pending: on Windows
         // the check waits behind that read, and a turn asks it again
@@ -790,7 +798,7 @@ async fn run_frontend(
                         allow_continue(continue_reading);
                         note(&mut renderer, "headless loop ignores stdin after its first prompt");
                         None
-                    } else if let Some(command) = trimmed.strip_prefix('/').filter(|_| !literal_prompt) {
+                    } else if let Some(command) = trimmed.strip_prefix('/').filter(|_| !literal_prompt && !is_path(trimmed)) {
                         match handle_slash(&mut session, command, &mut renderer, reporter.as_ref()) {
                             SlashOutcome::Continue => {
                                 allow_continue(continue_reading);
@@ -1105,7 +1113,7 @@ fn handle_slash<W: Write>(
         }
         Some(Slash::Help) => {
             // System 블록은 이제 첫 줄만 남는다(멀티라인 System 은 codex 에
-            // 없다). 일곱 줄짜리 keep-list 는 통지가 아니라 카드라 원문
+            // 없다). 여러 줄짜리 keep-list 는 통지가 아니라 카드라 원문
             // 블록으로 흘린다.
             notice(renderer, &KEEP_LIST_HELP);
             SlashOutcome::Continue
@@ -1230,6 +1238,7 @@ fn handle_slash<W: Write>(
             | Slash::Warnings
             | Slash::Rewind
             | Slash::Copy
+            | Slash::Btw
             | Slash::Clear,
         ) => unknown_command(renderer, name),
         None => unlisted_command(renderer, &session.cwd, session.permission_mode, session.named_permission_mode.is_some(), name, arg),
@@ -1310,6 +1319,13 @@ fn unlisted_command<W: Write>(
         }
         None => unknown_command(renderer, name),
     }
+}
+
+/// `/Users/dev/app.log 왜 이래` — 슬래시로 시작해도 명령이 아니라 모델에게 갈 글이다.
+fn is_path(line: &str) -> bool {
+    use crate::tui::slash::{classify, Line};
+
+    classify(line, |path| std::path::Path::new(path).exists()) == Line::Path
 }
 
 /// 이 화면이 들지 않는 슬래시 — zo 의 명령이면 어디서 되는지, 아니면 없다고 답한다.
@@ -1498,7 +1514,7 @@ fn handle_turn_submission_with_hooks<W: Write, H: TurnLoopHooks>(
     } else if Slash::Exit.is_bare_line(trimmed) {
         drop(continue_reading);
         true
-    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+    } else if trimmed.starts_with('/') && !trimmed.starts_with("//") && !is_path(trimmed) {
         allow_continue(continue_reading);
         note(renderer, "턴이 끝난 뒤 실행하세요 (지금 입력은 무시)");
         false
@@ -1551,7 +1567,7 @@ fn handle_turn_submission<W: Write>(
     )
 }
 
-fn is_early_pipe_deny(line: &str) -> bool {
+pub(crate) fn is_early_pipe_deny(line: &str) -> bool {
     line.trim().eq_ignore_ascii_case("n")
 }
 
@@ -3019,6 +3035,24 @@ mod tests {
         assert!(json_out.is_empty());
     }
 
+    /// A caller that has the file open keeps the whole old answer: the new one
+    /// takes the name, never the bytes underneath a reader.
+    #[cfg(unix)]
+    #[test]
+    fn the_last_message_replaces_the_file_whole() {
+        use std::io::Read as _;
+
+        let folder = tempfile::tempdir().expect("temp dir");
+        let path = folder.path().join("answer.txt");
+        std::fs::write(&path, "the old answer").expect("old answer");
+        let mut reader = std::fs::File::open(&path).expect("open the old answer");
+        super::write_last_message(Some(&path), "new");
+        let mut read = String::new();
+        reader.read_to_string(&mut read).expect("read");
+        assert_eq!(read, "the old answer");
+        assert_eq!(std::fs::read_to_string(&path).expect("new answer"), "new");
+    }
+
     #[test]
     fn handle_turn_submission_keeps_reading_for_pending_prompt_answers() {
         use runtime::message_stream::{
@@ -3135,18 +3169,20 @@ mod tests {
         }
 
         let mut steered = Vec::new();
-        assert!(!super::handle_turn_submission(
-            "//exit".to_string(),
-            None,
-            &mut pending,
-            &mut pending_id,
-            &mut renderer,
-            |text| {
-                steered.push(text);
-                true
-            },
-        ));
-        assert_eq!(steered, vec!["//exit".to_string()]);
+        for text in ["//exit", "/var/log/app.log why"] {
+            assert!(!super::handle_turn_submission(
+                text.to_string(),
+                None,
+                &mut pending,
+                &mut pending_id,
+                &mut renderer,
+                |text| {
+                    steered.push(text);
+                    true
+                },
+            ));
+        }
+        assert_eq!(steered, ["//exit", "/var/log/app.log why"]);
     }
 
     #[tokio::test]

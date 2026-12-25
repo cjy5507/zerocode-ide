@@ -1355,6 +1355,67 @@ fn glob_refusal(program: &str, word: &str) -> String {
     )
 }
 
+/// One thing a command line hands a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Handed<'a> {
+    /// An option by its letter or its long name, and the value it takes: the
+    /// last one when it takes two.
+    Option(&'a str, Option<&'a str>),
+    /// Any other word.
+    Word(&'a str),
+}
+
+/// `args` the way `program` reads them, as far as the list knows its options.
+/// `more` names further options with a value as getopt does: `e:` takes one,
+/// `i::` only one joined to it.
+#[must_use]
+pub fn handed<'a>(program: &str, args: &'a [String], more: &str) -> Vec<Handed<'a>> {
+    let (options, values) = QUERIES
+        .iter()
+        .find(|query| query.program == program)
+        .map_or((&[][..], ""), |query| (query.options, query.values));
+    let mut words = args.iter().map(String::as_str);
+    let mut handed = Vec::new();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            handed.extend(words.by_ref().map(Handed::Word));
+        } else if let Some(long) = word.strip_prefix("--") {
+            let (name, joined) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
+            // A name may be cut short.
+            let takes = options
+                .iter()
+                .find_map(|option| option.strip_prefix("--")?.strip_prefix(name))
+                .map_or(0, |rest| rest.matches('=').count());
+            let next = words
+                .by_ref()
+                .take(takes.saturating_sub(usize::from(joined.is_some())))
+                .last();
+            handed.push(Handed::Option(name, next.or(joined)));
+        } else if word.len() > 1 && word.starts_with('-') {
+            for (at, letter) in word.char_indices().skip(1) {
+                let (option, rest) = word[at..].split_at(letter.len_utf8());
+                let said = more.split_once(letter).map_or("", |(_, said)| said);
+                if !said.starts_with(':') && !values.contains(letter) {
+                    handed.push(Handed::Option(option, None));
+                    continue;
+                }
+                let value = match rest {
+                    "" if said.starts_with("::") => None,
+                    "" => words.next(),
+                    joined => Some(joined),
+                };
+                handed.push(Handed::Option(option, value));
+                break;
+            }
+        } else {
+            handed.push(Handed::Word(word));
+        }
+    }
+    handed
+}
+
 /// Whether one getopt word is listed, and how many of the words after it it
 /// takes as its values; `None` when it is not listed. A `--long` is read by
 /// its name (a listed name ending in `=` takes the next word unless written

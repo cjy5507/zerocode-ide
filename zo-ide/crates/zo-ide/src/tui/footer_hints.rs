@@ -14,18 +14,17 @@
 //! Keys are bold, their words dim; only the count itself wears the warning
 //! colour ([`palette::WARNING_NOTICE`]).
 //!
-//! While a turn runs the row says what Enter and Tab do to the draft — Enter
-//! adds it to the running turn, Tab queues it as the next turn — and a third,
-//! quiet row names the transcript keys (the approved zo conversation
-//! design's footer):
+//! While a turn runs the row names the keys that act on it; with a draft in
+//! the field it says what Enter and Tab do to the draft instead — Enter adds
+//! it to the running turn, Tab queues it as the next turn:
 //!
 //! ```text
+//!   esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts
 //!   enter to add to this turn · tab to queue next turn
-//!   ctrl + t transcript · [ / ] previous / next turn · native copy & scroll
 //! ```
 
 use super::ansi::{Line, Span, Style};
-use super::keymap::{KEY_AGENTS, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_QUEUE, KEY_QUIT_REMINDER, KEY_SHORTCUTS, KEY_TRANSCRIPT, KEY_VIEW, KEY_WARNINGS};
+use super::keymap::{KEY_AGENTS, KEY_BACKGROUND, KEY_ENTER, KEY_ESC, KEY_LEFT, KEY_QUEUE, KEY_QUIT_REMINDER, KEY_SHORTCUTS, KEY_TRANSCRIPT, KEY_VIEW, KEY_WARNINGS};
 use super::palette;
 use super::strings;
 
@@ -63,8 +62,9 @@ pub enum HintMode {
     Empty,
     /// `ComposerHasDraft` with no turn running: nothing on the left.
     Draft,
-    /// An empty prompt while a turn runs.
-    Running { live_details: bool },
+    /// An empty prompt while a turn runs. `to_background`: a shell command
+    /// has run a while that the key can send there.
+    Running { live_details: bool, to_background: bool },
     /// `ComposerHasDraft` while a turn runs: what Enter does to this draft,
     /// and that Tab queues it as the next turn.
     Queue(EnterKey),
@@ -160,14 +160,16 @@ fn left_line(mode: HintMode, short: bool) -> Line {
             words(FOR_SHORTCUTS),
         ],
         HintMode::Draft => Vec::new(),
-        HintMode::Running { live_details } => {
-            let mut spans = vec![
-                key(KEY_ESC),
-                words(strings::RUNNING_STOP),
+        HintMode::Running { live_details, to_background } => {
+            let mut spans = vec![key(KEY_ESC), words(strings::RUNNING_STOP)];
+            if to_background {
+                spans.extend([words(SEPARATOR), key(KEY_BACKGROUND), words(strings::RUNNING_BACKGROUND)]);
+            }
+            spans.extend([
                 words(SEPARATOR),
                 key(KEY_VIEW),
                 words(if live_details { strings::RUNNING_FOLD } else { strings::RUNNING_DETAILS }),
-            ];
+            ]);
             if !short {
                 spans.extend([
                     words(SEPARATOR),
@@ -388,13 +390,20 @@ mod tests {
     #[test]
     fn an_empty_running_prompt_names_the_live_toggle_at_both_widths() {
         for (live_details, word) in [(false, "details"), (true, "fold")] {
-            let mode = HintMode::Running { live_details };
+            let mode = HintMode::Running { live_details, to_background: false };
             assert_eq!(row(mode, 0, 80), format!("  esc stop · ctrl+o {word} · ctrl+t transcript · ? shortcuts"));
             assert_eq!(row(mode, 0, 32), format!("  esc stop · ctrl+o {word}"));
             let with_badge = row(mode, 2, 40);
             assert!(with_badge.starts_with(&format!("  esc stop · ctrl+o {word}")));
             assert!(with_badge.ends_with("⚠ 2 · f2"));
         }
+    }
+
+    #[test]
+    fn a_command_that_can_go_to_the_background_names_its_key_beside_stop() {
+        let mode = HintMode::Running { live_details: false, to_background: true };
+        assert_eq!(row(mode, 0, 100), "  esc stop · ctrl+b background · ctrl+o details · ctrl+t transcript · ? shortcuts");
+        assert_eq!(row(mode, 0, 80), "  esc stop · ctrl+b background · ctrl+o details");
     }
 
     #[test]

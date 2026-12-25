@@ -1,8 +1,8 @@
 //! `zo models` — the live model catalog, on one screen.
 //!
 //! Three layers are shown as one table: the rows this binary shipped with,
-//! the rows the person's overlay declares (`model-catalog.json`, or the legacy
-//! settings key), the rows the connected providers serve today (discovery),
+//! the rows the person's overlay declares (`model-catalog.json`, or the
+//! `modelCatalog` settings key), the rows the connected providers serve today (discovery),
 //! and where each family alias points after the update policy has been
 //! applied. This is the surface for checking that a release the provider
 //! shipped this morning is selectable this afternoon — and for seeing why it
@@ -397,16 +397,13 @@ impl Report<'_> {
         }
     }
 
-    /// Where the overlay came from, and — for the legacy key — where the first
-    /// edit will move it.
+    /// Where the overlay came from.
     fn overlay_line(&self) -> String {
         let label = self.user.source().label();
         let path = self.user.catalog_path().display();
         match self.user.source() {
             OverlaySource::File => format!("overlay · {label} · {path}"),
-            OverlaySource::Settings => {
-                format!("overlay · {label} · the first /model edit moves it to {path}")
-            }
+            OverlaySource::Settings => format!("overlay · {label} · key modelCatalog · {path} absent"),
             OverlaySource::Undeclared => format!("overlay · {label} · {path} absent"),
         }
     }
@@ -528,6 +525,27 @@ mod tests {
             report_line(&report(false, "skipped: no ChatGPT login", 0, ""), now),
             "openai     chatgpt-backend      skipped: no ChatGPT login · 2h old"
         );
+    }
+
+    /// An overlay in the settings is named where it stands. zo has no command
+    /// that edits or moves it, so the line promises none.
+    #[test]
+    fn an_overlay_in_the_settings_is_named_where_it_stands() {
+        let home = tempfile::tempdir().expect("an overlay home");
+        std::fs::write(home.path().join("settings.json"), r#"{"modelCatalog":{"models":[]}}"#).expect("the settings");
+        let user = runtime::model_catalog::ModelCatalog::load_from_home(home.path()).expect("the overlay");
+        let report = super::Report {
+            policy: runtime::model_discovery::UpdatePolicy::Auto,
+            catalog: &runtime::model_discovery::DiscoveredCatalog::default(),
+            user: &user,
+            rows: &[],
+            overlay: &runtime::model_discovery::Overlay::default(),
+            merged: None,
+            tiers: &[],
+            now: 0,
+        };
+        let line = format!("overlay · settings · key modelCatalog · {} absent", user.catalog_path().display());
+        assert_eq!(report.overlay_line(), line);
     }
 
     /// t-76984: `zo models --json` carries each failed source's kind and

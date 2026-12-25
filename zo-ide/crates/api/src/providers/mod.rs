@@ -3865,8 +3865,8 @@ pub(crate) fn push_assistant_text(collected: &mut String, block: &str) {
 ///
 /// Blocks are joined by `\n`; JSON blocks are serialized; image blocks degrade
 /// to a `[image <media-type>]` placeholder rather than being dropped silently.
-/// Shared by the OpenAI-compatible, ChatGPT/Responses, and Gemini Code Assist
-/// backends so the flattening stays byte-identical across them.
+/// Shared by the OpenAI-compatible and ChatGPT/Responses backends so the
+/// flattening stays byte-identical across them.
 pub(crate) fn flatten_tool_result_content(
     content: &[crate::types::ToolResultContentBlock],
 ) -> String {
@@ -3975,7 +3975,7 @@ pub(crate) fn should_restart(
 }
 
 /// Default total wall-clock ceiling over a pre-commit restart sequence,
-/// shared by the OpenAI-compatible and Gemini Code Assist streams (the
+/// shared by the Anthropic and OpenAI-compatible streams (the
 /// ChatGPT/Responses backend keeps its own equal `MAX_RESTART_WALLCLOCK`).
 /// Attempt counting alone lets a *silent* backend hold the turn for
 /// idle-timeout × restarts; this bounds the whole sequence by elapsed time.
@@ -4028,7 +4028,7 @@ pub(crate) fn crosses_restart_commit_boundary(event: &StreamEvent) -> bool {
 
 /// Shared sink for mid-stream restart notices, held by every streaming
 /// backend that performs transparent pre-commit restarts (ChatGPT, the
-/// OpenAI-compatible adapter, Gemini Code Assist).
+/// OpenAI-compatible adapter).
 ///
 /// A transparent restart never returns an error the establish-time retry
 /// layer could render, so without a notice the turn just freezes for the
@@ -4231,19 +4231,11 @@ fn is_legacy_anthropic_generation(canonical_lower: &str) -> bool {
 /// The thresholds are the exact inverse of the CLI `Effort` preset budgets
 /// (`Effort::budget()`): each preset round-trips to the level it came from
 /// (`Low` from 1024, `Medium` from 4096, `High` from 10000, `Xhigh` from 16000,
-/// `Max` from 24000). This function has no `Ultra` bucket — it predates the
-/// named Ultra tier and only derives a level from a raw budget number — so
-/// `Effort::Ultra`'s 26000 budget and `Effort::Smart`'s 28000 budget both land
-/// in the open-ended `Max` bucket rather than round-tripping to `Ultra`;
-/// callers that carry the named `Effort::Ultra` preset (or `Effort::Smart`'s
-/// dynamic band) must use `Effort::level()`/`Effort::band_ceiling()` directly
-/// to get `Ultra`, not this budget-only fallback. The CLI-side
-/// `Effort::level()` is the single source of truth for the non-Ultra
-/// pairings, and a round-trip test in `effort_picker` fails loudly if the two
-/// ever drift.
-/// (P9 note: `Ultracode` was renamed to `Smart`, and the `ultra` token — a
-/// mere alias of `Ultracode` before P9 — is now this separate static
-/// `Effort::Ultra` preset in its own right; see `effort_picker.rs`.)
+/// `Max` from 24000). It has no `Ultra` bucket: it derives a level from a raw
+/// budget number, so `Effort::Ultra`'s 26000 lands in the open-ended `Max`
+/// bucket and a caller that carries the named preset reads `Effort::level()`.
+/// That is the single source of truth for the pairings, and a round-trip test
+/// in `effort_picker` fails loudly if the two ever drift.
 ///
 /// A previous calibration was tuned for large legacy budgets (`Max` needed a
 /// budget above 48k), so every preset landed one to two tiers low on the wire:
@@ -4521,19 +4513,11 @@ pub fn max_supported_effort(model: &str) -> crate::types::EffortLevel {
 /// [`max_supported_effort`] collapses that `None` to a conservative `High`
 /// because its consumer — the router's Deep-tier promotion
 /// (`model_inventory::effort_ceiling_for_model`) — must not hand an
-/// unrecognized model a capability *grant* it never declared. But "we do not
-/// know this model's ceiling" and "this model tops out at high" are different
-/// facts, and clamping a dynamic effort BAND against the conservative stand-in
-/// is what silently pinned `/effort smart` to a single rung on custom
-/// providers: the band's floor and ceiling both clamped to rank 2, so every
-/// request resolved to `high` no matter how many difficulty signals fired.
-///
-/// So band clamping ([`resolve_effort_band`]) reads THIS function and leaves an
-/// unknown ceiling unclamped, matching [`effective_effort_for_model`]'s
-/// established pass-through rule for the same models (never silently downgrade
-/// a model whose ceiling we do not know). A real ceiling can still be declared
-/// per-model through [`MODEL_EFFORT_CEILINGS_ENV`], which is honored here first
-/// and therefore counts as *known*.
+/// unrecognized model a capability *grant* it never declared. "We do not know
+/// this model's ceiling" and "this model tops out at high" are different
+/// facts, and this function keeps them apart. A real ceiling can still be
+/// declared per-model through [`MODEL_EFFORT_CEILINGS_ENV`], which is honored
+/// here first and therefore counts as *known*.
 #[must_use]
 pub fn known_effort_ceiling(model: &str) -> Option<crate::types::EffortLevel> {
     let lower = resolve_catalog_alias(model).to_ascii_lowercase();
@@ -4542,147 +4526,6 @@ pub fn known_effort_ceiling(model: &str) -> Option<crate::types::EffortLevel> {
     }
     accepted_effort_levels(model, &lower, effort_scale_provider(&lower))
         .and_then(|levels| levels.into_iter().max_by_key(|level| effort_rank(*level)))
-}
-
-// ---------------------------------------------------------------------------
-// Dynamic effort-band resolver
-//
-// `Effort::Smart` (formerly `Ultracode`) no longer pins a single static
-// wire level: it carries a FLOOR (`MessageRequest::effort`, always `Xhigh`
-// in practice) plus a requested CEILING (`MessageRequest::effort_band_ceiling`,
-// `Max`). Each wire backend resolves the band to one concrete `EffortLevel`
-// per request via `resolve_effort_band`. This module owns the per-request
-// difficulty classification outright — the GPT backend's own auto-effort
-// ladder was folded into it, so no backend keeps a second copy.
-// ---------------------------------------------------------------------------
-
-/// Heavy-reasoning intent keywords (EN + KO), matched as substrings/stems of
-/// the last user message. Single source of truth for per-request difficulty
-/// classification — `band_difficulty_from` is its only consumer; do not
-/// duplicate it elsewhere.
-pub(crate) const HEAVY_INTENT: &[&str] = &[
-    "analy",
-    "debug",
-    "refactor",
-    "architect",
-    "design",
-    "review",
-    "audit",
-    "investigat",
-    "optimiz",
-    "compare",
-    "benchmark",
-    "분석",
-    "디버",
-    "리팩",
-    "설계",
-    "아키텍",
-    "리뷰",
-    "감사",
-    "조사",
-    "최적",
-    "비교",
-    "벤치",
-];
-
-/// Concatenate the plain-text blocks of one message (ignores tool calls,
-/// results, and binary parts) — the per-request difficulty signal shared by
-/// the GPT auto-effort ladder and the ultra-band resolver.
-pub(crate) fn message_plain_text(message: &crate::types::InputMessage) -> String {
-    use crate::types::InputContentBlock;
-    let mut text = String::new();
-    for block in &message.content {
-        if let InputContentBlock::Text { text: value, .. } = block {
-            if !text.is_empty() {
-                text.push(' ');
-            }
-            text.push_str(value);
-        }
-    }
-    text
-}
-
-/// Per-request difficulty signals for the dynamic ultra band: a heavy-intent
-/// keyword hit on the last user message, a large accumulated context
-/// (>`24_000` chars, ~6k tokens), and a long single ask (>600 chars). Mirrors
-/// (and is the sole source for) the GPT auto-effort ladder's existing triple.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct BandDifficulty {
-    pub heavy_intent: bool,
-    pub large_context: bool,
-    pub long_ask: bool,
-}
-
-impl BandDifficulty {
-    /// Number of difficulty signals that fired (0..=3) — the escalation rung
-    /// count [`resolve_effort_band`] steps by.
-    #[must_use]
-    pub fn signal_count(self) -> u8 {
-        u8::from(self.heavy_intent) + u8::from(self.large_context) + u8::from(self.long_ask)
-    }
-}
-
-/// The difficulty signals of one ask (`last_user`) read against the text volume
-/// of the whole slice — the body both classifiers below share.
-fn band_difficulty_from(last_user: &str, messages: &[crate::types::InputMessage]) -> BandDifficulty {
-    use crate::types::InputContentBlock;
-
-    let total_chars: usize = messages
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|block| match block {
-            InputContentBlock::Text { text, .. } => Some(text.len()),
-            _ => None,
-        })
-        .sum();
-    let lower = last_user.to_lowercase();
-    BandDifficulty {
-        heavy_intent: HEAVY_INTENT.iter().any(|kw| lower.contains(kw)),
-        large_context: total_chars > 24_000,
-        long_ask: last_user.chars().count() > 600,
-    }
-}
-
-/// Classify a conversation slice for dynamic Advisor effort scaling. The ask is
-/// the newest user message that carries text, so the tool results the advisor
-/// call sits behind do not hide the person's request.
-#[must_use]
-pub fn band_difficulty_for_messages(messages: &[crate::types::InputMessage]) -> BandDifficulty {
-    let last_user = messages
-        .iter()
-        .rev()
-        .filter(|message| message.role == "user")
-        .map(message_plain_text)
-        .find(|text| !text.trim().is_empty())
-        .unwrap_or_default();
-    band_difficulty_from(&last_user, messages)
-}
-
-/// Classify a request's difficulty signals from its message content — the
-/// single source [`resolve_effort_band`] and the GPT auto-effort ladder both
-/// read, so a heavy-intent Korean prompt escalates identically whether it
-/// rides the dynamic ultra band or the legacy Auto ladder. The ask is the
-/// newest user message as it stands: a request that ends in tool results reads
-/// no ask, so a tool loop's later requests stay at the band's floor.
-#[must_use]
-pub fn band_difficulty_for_request(request: &crate::types::MessageRequest) -> BandDifficulty {
-    let last_user = request
-        .messages
-        .iter()
-        .rev()
-        .find(|message| message.role == "user")
-        .map(message_plain_text)
-        .unwrap_or_default();
-    band_difficulty_from(&last_user, &request.messages)
-}
-
-/// Env var kill switch for the dynamic ultra band: `ZO_ULTRA_BAND=off`
-/// restores the pre-band static-top behavior — [`resolve_effort_band`] always
-/// returns the clamped ceiling regardless of per-request difficulty signals.
-pub const ULTRA_BAND_ENV: &str = "ZO_ULTRA_BAND";
-
-fn ultra_band_disabled() -> bool {
-    std::env::var(ULTRA_BAND_ENV).is_ok_and(|value| value.trim().eq_ignore_ascii_case("off"))
 }
 
 /// Rank an [`crate::types::EffortLevel`] on the shared low→ultra scale.
@@ -4711,65 +4554,6 @@ fn effort_level_from_rank(rank: u8) -> crate::types::EffortLevel {
         4 => EffortLevel::Max,
         _ => EffortLevel::Ultra,
     }
-}
-
-/// Resolve a dynamic effort BAND — `[floor ..= min(ceiling, known_effort_ceiling(model))]`
-/// — to the single concrete internal [`crate::types::EffortLevel`] this request
-/// selects. Called once per request, BEFORE the backend's per-model
-/// wire projection (`gpt_for_model`/`anthropic_for_model`/`gemini`) — the
-/// resolved level then flows through that projection exactly as if it had
-/// been the named `effort` all along.
-///
-/// Escalation rule: zero difficulty signals stay at `floor`; exactly one
-/// signal steps up one rung (clamped to the ceiling); two or more signals
-/// jump straight to the ceiling. In the one real caller (`Effort::Smart`,
-/// floor=Xhigh, ceiling=Max) this is 0→xhigh and 1+→ceiling (`max` on
-/// sol/terra/fable/luna, `high` on gemini). The one- and two-signal rungs
-/// coincide there because the band is two rungs wide by design — automatic
-/// escalation tops out at `max`, and `ultra` is reachable only through the
-/// explicit `Effort::Ultra` pin.
-///
-/// `ZO_ULTRA_BAND=off` disables the dynamic behavior entirely: every call
-/// returns the clamped ceiling, matching the pre-band static-top pin.
-///
-/// Properties (see the `resolve_effort_band_*` tests): the result never
-/// exceeds `min(ceiling, known_effort_ceiling(model))` (just `ceiling` when the
-/// model's ceiling is unknown), never falls below
-/// `floor` (a misconfigured `ceiling < floor` degenerates to always
-/// returning the clamped ceiling, never below it), and is a deterministic,
-/// pure function of its inputs (for a fixed `ZO_ULTRA_BAND`).
-#[must_use]
-pub fn resolve_effort_band(
-    floor: crate::types::EffortLevel,
-    ceiling: crate::types::EffortLevel,
-    model: &str,
-    difficulty: BandDifficulty,
-) -> crate::types::EffortLevel {
-    // Clamp only against a ceiling we actually know ([`known_effort_ceiling`]),
-    // NOT against `max_supported_effort`'s conservative `High` stand-in for
-    // unknown models: that stand-in exists to withhold a Deep-tier *grant*, and
-    // reusing it here collapsed the whole band onto one rung for every custom
-    // provider (floor and ceiling both clamped to `High`, so the difficulty
-    // signals below could never move the pick). An unknown ceiling stays
-    // unclamped — the same pass-through `effective_effort_for_model` applies to
-    // the resolved level right after this.
-    let ceiling_rank = match known_effort_ceiling(model) {
-        Some(model_ceiling) => effort_rank(ceiling).min(effort_rank(model_ceiling)),
-        None => effort_rank(ceiling),
-    };
-    let floor_rank = effort_rank(floor).min(ceiling_rank);
-
-    if ultra_band_disabled() {
-        return effort_level_from_rank(ceiling_rank);
-    }
-
-    let picked_rank = match difficulty.signal_count() {
-        0 => floor_rank,
-        1 => floor_rank.saturating_add(1),
-        _ => ceiling_rank,
-    };
-
-    effort_level_from_rank(picked_rank.clamp(floor_rank, ceiling_rank))
 }
 
 /// Total input context window (in tokens) for `model`.
@@ -4817,7 +4601,7 @@ fn context_window_for_canonical(
     //
     // Reordering is a no-op for the built-in catalog: every Anthropic row
     // declares exactly what the guess below would have returned (fable/opus/
-    // sonnet-5 → 1M, haiku → 258k), so this only changes the answer for a model
+    // sonnet-5 → 1M, haiku-4-5 → 200k), so this only changes the answer for a model
     // somebody actually declared. `context_window_declaration_beats_the_name_guess`
     // pins both halves of that.
     if let Some(window) = custom_provider_context_window(raw_model, canonical_lower)
@@ -4844,10 +4628,10 @@ fn context_window_guess(canonical_lower: &str) -> u64 {
     {
         return 1_000_000;
     }
-    // Older Sonnet and Haiku top out at 258k in the environments Zo targets.
+    // Older Sonnet tops out at 258k in the environments Zo targets.
     // Apply that cap before the conservative Claude fallback so HUD/compaction
     // never advertises more context than these models can actually accept.
-    if canonical_lower.contains("sonnet") || canonical_lower.contains("haiku") {
+    if canonical_lower.contains("sonnet") {
         return 258_000;
     }
 
@@ -5363,12 +5147,11 @@ mod tests {
         thinking_always_on,
     };
     use super::{
-        BandDifficulty, EXPERIMENTAL_PROVIDERS_ENV, MODEL_CONTEXT_WINDOWS_ENV,
+        EXPERIMENTAL_PROVIDERS_ENV, MODEL_CONTEXT_WINDOWS_ENV,
         MODEL_EFFORT_CEILINGS_ENV,
         ModelClass,
         PromptCacheStrategy, ProviderKind, STREAM_IDLE_TIMEOUT_ENV, STREAM_IDLE_TIMEOUT_MS,
-        ULTRA_BAND_ENV,
-        apply_non_anthropic_identity, band_difficulty_for_request, context_window_for_model,
+        apply_non_anthropic_identity, context_window_for_model,
         declared_model_class, detect_provider_kind,
         effective_effort_for_model, effort_budget_with_floor, effort_level_for_budget, effort_rank,
         ProviderCatalogEntry, catalog_entry_for_token, catalog_provider_for_canonical,
@@ -5380,7 +5163,7 @@ mod tests {
         latest_model_for_provider, levenshtein, maker_for_provider, max_supported_effort,
         max_tokens_for_model, model_capability_for_model, model_supports_xhigh,
         non_claude_adapters_enabled, openai_fast_tier_enabled,
-        openai_prompt_cache_retention, provider_catalog, resolve_effort_band, resolve_model_alias,
+        openai_prompt_cache_retention, provider_catalog, resolve_model_alias,
         resolve_registered_model_alias, shared_prefix_len, starvation_demotion_model,
         stream_idle_timeout, uses_adaptive_thinking, version_tokens,
     };
@@ -6582,7 +6365,7 @@ mod tests {
             ("claude-opus-5", 1_000_000),
             ("claude-opus-4-8", 1_000_000),
             ("claude-sonnet-5", 1_000_000),
-            ("claude-haiku-4-5-20251001", 258_000),
+            ("claude-haiku-4-5-20251001", 200_000),
         ] {
             assert_eq!(
                 context_window_for_model(model),
@@ -7193,7 +6976,7 @@ mod tests {
         assert_eq!(effort_level_for_budget(20_000), EffortLevel::Xhigh);
         assert_eq!(effort_level_for_budget(20_001), EffortLevel::Max);
         assert_eq!(effort_level_for_budget(24_000), EffortLevel::Max); // Max preset
-        assert_eq!(effort_level_for_budget(28_000), EffortLevel::Max); // Smart preset (formerly Ultracode)
+        assert_eq!(effort_level_for_budget(28_000), EffortLevel::Max);
         assert_eq!(effort_level_for_budget(32_000), EffortLevel::Max);
         assert_eq!(effort_level_for_budget(200_000), EffortLevel::Max);
     }
@@ -7351,204 +7134,14 @@ mod tests {
         assert_eq!(max_supported_effort("gpt-5.6-sol"), crate::types::EffortLevel::Ultra);
     }
 
-    fn request_with_text(model: &str, text: &str) -> crate::types::MessageRequest {
-        crate::types::MessageRequest {
-            model: model.to_string(),
-            max_tokens: 4_096,
-            messages: vec![crate::types::InputMessage::user_text(text)],
-            system: None,
-            tools: None,
-            tool_choice: None,
-            stream: false,
-            thinking: None,
-            output_config: None,
-            effort: None,
-            effort_band_ceiling: None,
-        }
-    }
-
+    /// An unrecognized model's ceiling is unknown, not `high`.
     #[test]
-    fn band_difficulty_for_request_fires_one_signal_per_trigger() {
-        // heavy-intent keyword (EN + KO), plain trivial, and a long ask each
-        // fire exactly the one signal they should — the shared classifier the
-        // effort-band resolver keys off.
-        let trivial = band_difficulty_for_request(&request_with_text("gpt-5.5", "hi"));
-        assert_eq!(trivial, BandDifficulty::default());
-        assert_eq!(trivial.signal_count(), 0);
-
-        let heavy_en = band_difficulty_for_request(&request_with_text(
-            "gpt-5.5",
-            "please refactor this module",
-        ));
-        assert!(heavy_en.heavy_intent);
-        assert!(!heavy_en.large_context);
-        assert!(!heavy_en.long_ask);
-        assert_eq!(heavy_en.signal_count(), 1);
-
-        let heavy_ko =
-            band_difficulty_for_request(&request_with_text("gpt-5.5", "이 코드베이스를 분석해줘"));
-        assert!(heavy_ko.heavy_intent);
-        assert_eq!(heavy_ko.signal_count(), 1);
-
-        let long_ask = "word ".repeat(150); // > 600 chars, no heavy keyword
-        let long_only = band_difficulty_for_request(&request_with_text("gpt-5.5", &long_ask));
-        assert!(!long_only.heavy_intent);
-        assert!(long_only.long_ask);
-        assert_eq!(long_only.signal_count(), 1);
-
-        // Heavy keyword AND a long ask stack to two signals.
-        let heavy_and_long = format!("please refactor this module. {long_ask}");
-        let two_signal =
-            band_difficulty_for_request(&request_with_text("gpt-5.5", &heavy_and_long));
-        assert!(two_signal.heavy_intent && two_signal.long_ask);
-        assert_eq!(two_signal.signal_count(), 2);
-    }
-
-    #[test]
-    fn a_request_ending_in_tool_results_reads_no_ask_while_the_advisor_slice_reads_the_person() {
-        // The main model's band reads the newest user message as it stands: in a
-        // tool loop that is the tool results, so the person's heavy ask lifts only
-        // the turn's first request. The advisor's slice skips text-less user
-        // messages and still reads the ask.
-        let mut request = request_with_text("gpt-5.5", "please refactor this module");
-        request.messages.push(crate::types::InputMessage {
-            role: "assistant".to_string(),
-            content: vec![crate::types::InputContentBlock::ToolUse {
-                id: "t1".to_string(),
-                name: "read_file".to_string(),
-                input: serde_json::json!({}),
-                cache_control: None,
-            }],
-            thought_signature: None,
-            reasoning_replay: None,
-        });
-        request
-            .messages
-            .push(crate::types::InputMessage::user_tool_result("t1", "fn main() {}", false));
-
-        assert_eq!(band_difficulty_for_request(&request), BandDifficulty::default());
-        assert!(super::band_difficulty_for_messages(&request.messages).heavy_intent);
-    }
-
-    #[test]
-    fn resolve_effort_band_examples_sol_fable_luna() {
-        use crate::types::EffortLevel::{Max, Ultra, Xhigh};
-        // The kill-switch test flips ULTRA_BAND_ENV under this lock.
+    fn known_effort_ceiling_is_none_for_a_model_nothing_describes() {
         let _lock = crate::test_env_lock();
-
-        let none = BandDifficulty::default();
-        let one = BandDifficulty {
-            heavy_intent: true,
-            ..BandDifficulty::default()
-        };
-        let two = BandDifficulty {
-            heavy_intent: true,
-            long_ask: true,
-            ..BandDifficulty::default()
-        };
-
-        // Sol: internal ceiling is Ultra — the full 3-rung selection band is
-        // reachable before the OpenAI wire projection.
-        assert_eq!(resolve_effort_band(Xhigh, Ultra, "gpt-5.6-sol", none), Xhigh);
-        assert_eq!(resolve_effort_band(Xhigh, Ultra, "gpt-5.6-sol", one), Max);
-        assert_eq!(resolve_effort_band(Xhigh, Ultra, "gpt-5.6-sol", two), Ultra);
-
-        // Fable: Anthropic's ceiling is Max (Ultra has no Anthropic wire value),
-        // so the one-signal and two-signal rungs both land on Max — there is no
-        // higher named level to escalate to.
-        assert_eq!(
-            resolve_effort_band(Xhigh, Ultra, "claude-fable-5", none),
-            Xhigh
-        );
-        assert_eq!(resolve_effort_band(Xhigh, Ultra, "claude-fable-5", one), Max);
-        assert_eq!(resolve_effort_band(Xhigh, Ultra, "claude-fable-5", two), Max);
-
-        // Luna's internal selection ceiling is Max — the same [xhigh..max]
-        // shape as Fable before provider-specific wire projection.
-        assert_eq!(
-            resolve_effort_band(Xhigh, Ultra, "gpt-5.6-luna", none),
-            Xhigh
-        );
-        assert_eq!(resolve_effort_band(Xhigh, Ultra, "gpt-5.6-luna", one), Max);
-        assert_eq!(resolve_effort_band(Xhigh, Ultra, "gpt-5.6-luna", two), Max);
-    }
-
-    #[test]
-    fn resolve_effort_band_gemini_collapses_to_its_own_ceiling() {
-        use crate::types::EffortLevel::{High, Ultra, Xhigh};
-        // The kill-switch test flips ULTRA_BAND_ENV under this lock.
-        let _lock = crate::test_env_lock();
-        // Gemini's declared ceiling is High regardless of signal count, so the
-        // band degenerates to a single rung — matching the pre-band static
-        // projection (`EffortLevel::gemini()` already collapses everything
-        // >= high).
-        let two = BandDifficulty {
-            heavy_intent: true,
-            long_ask: true,
-            ..BandDifficulty::default()
-        };
-        assert_eq!(
-            resolve_effort_band(Xhigh, Ultra, "gemini-3.5-flash", BandDifficulty::default()),
-            High
-        );
-        assert_eq!(
-            resolve_effort_band(Xhigh, Ultra, "gemini-3.5-flash", two),
-            High
-        );
-    }
-
-    #[test]
-    fn resolve_effort_band_keeps_the_band_for_an_unknown_model_ceiling() {
-        use crate::types::EffortLevel::{Max, Ultra, Xhigh};
-        let _lock = crate::test_env_lock();
-
-        // A custom-provider / unrecognized model has an UNKNOWN ceiling, not a
-        // `high` one. Clamping it against `max_supported_effort`'s conservative
-        // `High` stand-in used to squash floor and ceiling onto the same rung,
-        // so `/effort smart` resolved to `high` on every request no matter how
-        // many difficulty signals fired — the band was dead on arrival for
-        // every gateway-served model.
         for model in ["kimi-k3", "minimax-m2", "deepseek-chat", "default"] {
             assert_eq!(known_effort_ceiling(model), None, "model={model}");
-            assert_eq!(
-                resolve_effort_band(Xhigh, Ultra, model, BandDifficulty::default()),
-                Xhigh,
-                "no signals must sit at the floor: model={model}"
-            );
-            assert_eq!(
-                resolve_effort_band(
-                    Xhigh,
-                    Ultra,
-                    model,
-                    BandDifficulty {
-                        heavy_intent: true,
-                        ..BandDifficulty::default()
-                    }
-                ),
-                Max,
-                "one signal must step one rung: model={model}"
-            );
-            assert_eq!(
-                resolve_effort_band(
-                    Xhigh,
-                    Ultra,
-                    model,
-                    BandDifficulty {
-                        heavy_intent: true,
-                        large_context: true,
-                        long_ask: true,
-                    }
-                ),
-                Ultra,
-                "saturated signals must reach the ceiling: model={model}"
-            );
         }
-
-        // A model whose ceiling IS known still clamps exactly as before.
-        assert_eq!(
-            resolve_effort_band(Xhigh, Ultra, "gemini-3.5-flash", BandDifficulty::default()),
-            crate::types::EffortLevel::High
-        );
+        assert_eq!(known_effort_ceiling("gemini-3.5-flash"), Some(crate::types::EffortLevel::High));
     }
 
     #[test]
@@ -7565,122 +7158,6 @@ mod tests {
         assert_eq!(max_supported_effort("gpt-5.6-sol"), EffortLevel::Ultra);
         assert_eq!(max_supported_effort("claude-opus-4-8"), EffortLevel::Max);
         assert_eq!(max_supported_effort("gemini-3.5-flash"), EffortLevel::High);
-    }
-
-    #[test]
-    fn resolve_effort_band_kill_switch_returns_static_ceiling() {
-        use crate::types::EffortLevel::{Max, Ultra, Xhigh};
-        let _lock = crate::test_env_lock();
-
-        {
-            let _guard = EnvVarGuard::set(ULTRA_BAND_ENV, Some("off"));
-            // With the band disabled, every call collapses to the clamped
-            // ceiling regardless of difficulty — the legacy static-top pin.
-            assert_eq!(
-                resolve_effort_band(Xhigh, Ultra, "gpt-5.6-sol", BandDifficulty::default()),
-                Ultra
-            );
-            assert_eq!(
-                resolve_effort_band(
-                    Xhigh,
-                    Ultra,
-                    "claude-fable-5",
-                    BandDifficulty {
-                        heavy_intent: true,
-                        ..BandDifficulty::default()
-                    }
-                ),
-                Max
-            );
-        }
-        {
-            // Case-insensitive matching still gates on the exact "off" value.
-            let _guard = EnvVarGuard::set(ULTRA_BAND_ENV, Some("OFF"));
-            assert_eq!(
-                resolve_effort_band(Xhigh, Ultra, "gpt-5.6-sol", BandDifficulty::default()),
-                Ultra
-            );
-        }
-
-        // Guard dropped (env restored/unset) — the band is active again.
-        assert_eq!(
-            resolve_effort_band(Xhigh, Ultra, "gpt-5.6-sol", BandDifficulty::default()),
-            Xhigh
-        );
-    }
-
-    #[test]
-    fn resolve_effort_band_never_exceeds_ceiling_or_falls_below_floor() {
-        // Exhaustive sweep: every (floor, ceiling, model, signal-count) combo
-        // must land within [floor ..= min(ceiling, model_ceiling)] and must be
-        // deterministic (same inputs -> same output across repeated calls).
-        use crate::types::EffortLevel::{High, Low, Max, Medium, Ultra, Xhigh};
-
-        // resolve_effort_band reads ULTRA_BAND_ENV, so this read side must
-        // hold the crate env lock too — a sibling test's EnvVarGuard flipping
-        // the kill switch between the paired calls is exactly the observed
-        // workspace-parallel flake.
-        let _lock = crate::test_env_lock();
-
-        let levels = [Low, Medium, High, Xhigh, Max, Ultra];
-        let models = [
-            "gpt-5.6-sol",
-            "gpt-5.6-terra",
-            "gpt-5.6-luna",
-            "gpt-5.5",
-            "claude-fable-5",
-            "sonnet",
-            "gemini-3.5-flash",
-            "deepseek-chat",
-        ];
-        let difficulties = [
-            BandDifficulty::default(),
-            BandDifficulty {
-                heavy_intent: true,
-                ..BandDifficulty::default()
-            },
-            BandDifficulty {
-                large_context: true,
-                ..BandDifficulty::default()
-            },
-            BandDifficulty {
-                heavy_intent: true,
-                large_context: true,
-                long_ask: true,
-            },
-        ];
-
-        for &floor in &levels {
-            for &ceiling in &levels {
-                for &model in &models {
-                    // Only a KNOWN model ceiling clamps the band; an unknown one
-                    // (`deepseek-chat` here) leaves the requested ceiling as-is.
-                    let effective_ceiling_rank = match known_effort_ceiling(model) {
-                        Some(model_ceiling) => {
-                            effort_rank(ceiling).min(effort_rank(model_ceiling))
-                        }
-                        None => effort_rank(ceiling),
-                    };
-                    let floor_rank = effort_rank(floor).min(effective_ceiling_rank);
-                    for &difficulty in &difficulties {
-                        let first = resolve_effort_band(floor, ceiling, model, difficulty);
-                        let second = resolve_effort_band(floor, ceiling, model, difficulty);
-                        assert_eq!(
-                            first, second,
-                            "non-deterministic for floor={floor:?} ceiling={ceiling:?} model={model} difficulty={difficulty:?}"
-                        );
-                        assert!(
-                            effort_rank(first) <= effective_ceiling_rank,
-                            "exceeded ceiling: floor={floor:?} ceiling={ceiling:?} model={model} difficulty={difficulty:?} got={first:?}"
-                        );
-                        assert!(
-                            effort_rank(first) >= floor_rank,
-                            "fell below floor: floor={floor:?} ceiling={ceiling:?} model={model} difficulty={difficulty:?} got={first:?}"
-                        );
-                    }
-                }
-            }
-        }
     }
 
     /// The router's name-token tables are catalog data: the shipped section
@@ -7863,18 +7340,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_sonnet_and_haiku_are_capped_at_258k_even_with_1m_suffix() {
+    fn legacy_sonnet_and_haiku_keep_their_windows_even_with_1m_suffix() {
         assert_eq!(context_window_for_model("claude-sonnet-4-6"), 258_000);
         assert_eq!(context_window_for_model("claude-sonnet-4-6[1m]"), 258_000);
-        assert_eq!(context_window_for_model("haiku"), 258_000);
-        assert_eq!(
-            context_window_for_model("claude-haiku-4-5-20251001"),
-            258_000
-        );
-        assert_eq!(
-            context_window_for_model("claude-haiku-4-5-20251001[1m]"),
-            258_000
-        );
+        // The undated id has no row of its own, so it is the name that answers.
+        for haiku in [
+            "haiku",
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "claude-haiku-4-5-20251001[1m]",
+        ] {
+            assert_eq!(context_window_for_model(haiku), 200_000, "{haiku}");
+        }
     }
 
     #[test]
@@ -9081,7 +8558,6 @@ mod tests {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         }
     }
 

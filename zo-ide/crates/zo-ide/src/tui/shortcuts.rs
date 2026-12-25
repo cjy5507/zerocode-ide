@@ -11,7 +11,6 @@ use super::footer_hints::INDENT;
 use super::keymap::{self, BINDINGS, KEY_HISTORY, KEY_MENTION, KEY_SCROLL, KEY_SLASH, KEY_TRANSCRIPT_ENDS};
 use super::palette;
 use super::strings;
-use crate::slash::Slash;
 
 /// Codex `shortcut_help.rs::COLUMN_GAP`.
 const COLUMN_GAP: usize = 4;
@@ -69,7 +68,7 @@ impl Group {
 fn groups(running: bool) -> [Group; 3] {
     let entries = |group| {
         BINDINGS.iter()
-            .filter(move |binding| binding.group == group && binding.available(running))
+            .filter(move |binding| binding.group == group && binding.available(running) && binding.told())
             .map(|binding| (binding.key_label(), binding.description(running)))
     };
     [
@@ -89,9 +88,6 @@ fn groups(running: bool) -> [Group; 3] {
             title: strings::SHORTCUTS_TRANSCRIPT,
             entries: entries(keymap::Group::Transcript)
                 .chain([
-                    (Slash::Find.name(), strings::SHORTCUT_FIND),
-                    (Slash::Diff.name(), strings::SHORTCUT_DIFF),
-                    (Slash::Rewind.name(), strings::SHORTCUT_REWIND),
                     (KEY_SCROLL, strings::SHORTCUT_SCROLL),
                     (KEY_TRANSCRIPT_ENDS, strings::SHORTCUT_TRANSCRIPT_ENDS),
                 ])
@@ -101,9 +97,25 @@ fn groups(running: bool) -> [Group; 3] {
 }
 
 /// The card at `width` columns; `running` picks the words a turn changes
-/// (Tab queues, Ctrl+C interrupts). The `/help` cell prints the same rows.
+/// (Tab queues, Ctrl+C interrupts). A row longer than `width` is cut.
 #[must_use]
 pub fn card(width: usize, running: bool) -> Vec<Line> {
+    rows(width, running).into_iter().map(|row| row.truncated(width)).collect()
+}
+
+/// The `/help` cell: the rows of [`card`] with nothing cut — a longer one
+/// goes on under its own words.
+#[must_use]
+pub fn whole_card(width: usize, running: bool) -> Vec<Line> {
+    let words = INDENT.len() + super::view::COMMAND_COLUMN;
+    let under_words = Span::raw(" ".repeat(words.min(width / 2)));
+    rows(width, running)
+        .iter()
+        .flat_map(|row| super::wrap::wrap_line(row, width, &under_words))
+        .collect()
+}
+
+fn rows(width: usize, running: bool) -> Vec<Line> {
     let inner = width.saturating_sub(INDENT.len()).max(1);
     let mut lines = vec![Line::new(vec![Span::bold(strings::SHORTCUTS_TITLE)]), Line::empty()];
     lines.push(Line::from_text(strings::SHORTCUTS_GUIDE));
@@ -120,7 +132,7 @@ pub fn card(width: usize, running: bool) -> Vec<Line> {
             if line.width() == 0 {
                 line
             } else {
-                line.prefixed(Span::raw(INDENT)).truncated(width)
+                line.prefixed(Span::raw(INDENT))
             }
         })
         .collect()
@@ -189,7 +201,7 @@ pub fn fit(card: &[Line], rows: usize) -> Vec<Line> {
 
 #[cfg(test)]
 mod tests {
-    use super::{card, fit, CUT_NOTICE};
+    use super::{card, fit, whole_card, CUT_NOTICE};
     use crate::slash::Slash;
     use crate::tui::ansi::{Line, Style};
 
@@ -246,13 +258,29 @@ mod tests {
         assert!(!rows.iter().any(|row| row.contains("ctrl+c     Quit")));
     }
 
-    /// The keep-list stays on the card, so every command zo handles is one
-    /// `?` away.
+    /// `?` ends a row the pane cannot hold; `/help` says all of it, whatever
+    /// the pane's width.
     #[test]
-    fn the_card_keeps_every_slash_command() {
-        let rows = plain(&card(80, false)).join("\n");
-        for command in Slash::CATALOG {
-            assert!(rows.contains(command.name()), "{} missing: {rows}", command.name());
+    fn the_help_card_cuts_no_row() {
+        for width in [40, 80] {
+            let rows = whole_card(width, false);
+            assert!(rows.iter().all(|row| row.width() <= width), "{rows:#?}");
+            let said = plain(&rows).join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+            for command in Slash::CATALOG {
+                assert!(said.contains(command.description()), "{} at {width}: {said}", command.name());
+            }
+        }
+        assert!(plain(&card(40, false)).iter().any(|row| row.ends_with('…')), "the `?` card cuts");
+    }
+
+    /// The `?` card has one row a command, so its words are kept to what a
+    /// terminal of the usual width shows.
+    #[test]
+    fn no_row_of_the_card_is_cut_at_80_columns() {
+        for running in [false, true] {
+            let mut rows = super::rows(80, running);
+            rows.retain(|row| row.width() > 80);
+            assert!(rows.is_empty(), "{:#?}", plain(&rows));
         }
     }
 

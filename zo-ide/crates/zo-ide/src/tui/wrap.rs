@@ -30,11 +30,6 @@ fn commit(out: &mut Vec<Line>, mut spans: Vec<Span>, style: Style) {
     out.push(Line::new(spans).styled(style));
 }
 
-#[must_use]
-pub fn wrap_line(line: &Line, width: usize, indent: &Span) -> Vec<Line> {
-    wrap_spans(line, width, indent)
-}
-
 fn append_char(spans: &mut Vec<Span>, ch: char, style: Style, link: Option<&Hyperlink>) {
     match spans.last_mut() {
         Some(last) if last.style == style && last.link.as_ref() == link => last.text.push(ch),
@@ -86,8 +81,8 @@ fn flush_overflow_word(
     }
 }
 
-/// 스팬만 접는다 — 제어 바이트는 [`wrap_line`] 이 바깥에서 다시 단다.
-fn wrap_spans(line: &Line, width: usize, indent: &Span) -> Vec<Line> {
+#[must_use]
+pub fn wrap_line(line: &Line, width: usize, indent: &Span) -> Vec<Line> {
     if width == 0 {
         return vec![line.clone()];
     }

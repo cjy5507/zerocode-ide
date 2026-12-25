@@ -55,7 +55,7 @@ use zo_ide::tui::slash;
 use zo_ide::tui::tools::{Explored, Outcome, ToolCall, ToolGroup, ToolKind};
 use zo_ide::tui::question;
 use zo_ide::tui::view::{
-    self, Frame, Picker, PickerRow, Popup, PopupRow, Status, StatusDetailsCapitalization,
+    self, Frame, Picker, PickerRow, Popup, PopupRow, Status,
 };
 
 /// 캡처 하나를 읽는다 — 열 벌이던 같은 세 줄을 한 자리로 모았다.
@@ -502,7 +502,7 @@ fn status_detail_bytes_pin_multiple_rows() {
     status.set_details([
         "scout · reading src/lib.rs · 12s".to_string(),
         "reviewer · thinking · 9s".to_string(),
-    ], StatusDetailsCapitalization::Preserve);
+    ]);
     let mut rendered = String::new();
     for (index, line) in status.detail_lines(80).iter().enumerate() {
         if index > 0 {
@@ -543,7 +543,6 @@ fn a_live_workflow_pins_the_wave_and_two_helper_rows() {
                 None,
             ),
         ],
-        StatusDetailsCapitalization::Preserve,
     );
 
     let mut rendered = String::new();
@@ -568,7 +567,6 @@ fn status_detail_bytes_pin_the_hidden_count() {
     let mut status = Status::working(Duration::ZERO);
     status.set_details(
         (1..=5).map(|number| format!("agent-{number}")),
-        StatusDetailsCapitalization::Preserve,
     );
     let mut rendered = String::new();
     for (index, line) in status.detail_lines(80).iter().enumerate() {
@@ -1026,15 +1024,11 @@ fn the_r8_permissions_picker_matches_codex_preset_copy() {
 }
 
 #[test]
-fn r8_unsupported_fast_follows_codex_unrecognized_command_path() {
+fn r8_an_unrecognized_command_is_answered_in_codex_words() {
     assert!(slash::matches_for_model("/fast", false).is_empty());
-    assert_eq!(
-        fast::UNSUPPORTED_COMMAND_MESSAGE,
-        "Unrecognized command '/fast'. Type \"/\" for a list of supported commands."
-    );
     assert!(contains(
         &r8_unsupported_capture(),
-        fast::UNSUPPORTED_COMMAND_MESSAGE.as_bytes()
+        strings::unrecognized_command("fast").as_bytes()
     ));
 }
 
@@ -1365,7 +1359,7 @@ fn smart_carries_its_old_ultracode_name() {
     assert_eq!(Effort::from_token("smart"), Some(Effort::Smart));
     // 원문 꼬리(`+ parallel agent orchestration`)는 zo-ide 가 spawn 을 끄므로
     // 화면에서 뺐다 — 그 판정은 `app::effort_description` 에 산다.
-    assert!(Effort::Smart.description().contains("dynamic top band"));
+    assert!(Effort::Smart.description().contains("recommended level: xhigh"));
 }
 
 // ============================================================================

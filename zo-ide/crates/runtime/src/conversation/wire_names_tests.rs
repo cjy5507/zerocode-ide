@@ -54,6 +54,45 @@ fn a_call_in_any_spelling_is_stored_under_its_handler() {
     );
 }
 
+/// Arguments with a slip the executor mends are stored mended, and the model is
+/// shown the call it made and not a string of broken JSON. Text that needs
+/// nothing is kept as it was sent, and so is a call cut off, which never runs.
+#[test]
+fn a_call_with_a_slip_is_stored_as_the_call_that_runs() {
+    let cut_off = r#"{"command":"rm -rf build"#;
+    let as_sent = r#"{ "text": "x" }"#;
+    let AssistantTurn::Content { message, .. } = build_assistant_message(vec![
+        call("t1", "Bash", "{\"cmd\":\"echo a\necho b\"}"),
+        call("t2", "mcp__notes__add", "```json\n{\"text\":\"x\",}\n```"),
+        call("t3", "mcp__notes__list", ""),
+        call("t4", "mcp__notes__add", as_sent),
+        call("t5", "Bash", cut_off),
+        AssistantEvent::MessageStop,
+    ]) else {
+        panic!("expected an assistant message");
+    };
+    let stored: Vec<&str> = message
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { input, .. } => Some(input.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stored, [r#"{"command":"echo a\necho b"}"#, r#"{"text":"x"}"#, "{}", as_sent, cut_off]);
+
+    let wire = convert_messages(&[message]);
+    let shown: Vec<&serde_json::Value> = wire[0]
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            api::InputContentBlock::ToolUse { input, .. } => Some(input),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown[..3], [&json!({"command": "echo a\necho b"}), &json!({"text": "x"}), &json!({})]);
+}
+
 /// The model is shown its own earlier call the way it would make it today.
 #[test]
 fn a_stored_call_reaches_the_model_under_the_names_it_is_shown() {

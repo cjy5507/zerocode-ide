@@ -16,6 +16,8 @@ pub const KEY_NEW_LINE_IN_WINDOW: &str = "shift+enter";
 pub const KEY_PASTE_IMAGE: &str = "ctrl+v";
 pub const KEY_SHORTCUTS: &str = "?";
 pub const KEY_INTERRUPT: &str = "ctrl+c";
+pub const KEY_BACKGROUND: &str = "ctrl+b";
+pub const KEY_SEARCH: &str = "ctrl+r";
 pub(super) const KEY_QUIT_REMINDER: &str = "ctrl + c";
 pub const KEY_REDRAW: &str = "ctrl+l";
 pub const KEY_STASH: &str = "ctrl+s";
@@ -53,6 +55,8 @@ pub enum Action {
     PasteImage,
     ShowShortcuts,
     InterruptOrQuit,
+    MoveToBackground,
+    SearchPrompts,
     RedrawScreen,
     StashDraft,
     CopyLastAnswer,
@@ -100,6 +104,12 @@ impl BindingSpec {
         }
     }
 
+    /// Whether the card names this key.
+    #[must_use]
+    pub fn told(&self) -> bool {
+        self.action != Action::MoveToBackground || background_key_reaches_zo()
+    }
+
     #[must_use]
     pub const fn description(&self, running: bool) -> &'static str {
         match self.action {
@@ -108,6 +118,13 @@ impl BindingSpec {
             _ => self.description,
         }
     }
+}
+
+/// The window keeps Ctrl+B for its sidebar, except on macOS, where the
+/// sidebar has Cmd+B.
+#[must_use]
+pub fn background_key_reaches_zo() -> bool {
+    cfg!(target_os = "macos") || !palette::in_window()
 }
 
 struct Chord {
@@ -154,7 +171,7 @@ const ALT: KeyModifiers = KeyModifiers::ALT;
 const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
 const ANY: KeyModifiers = KeyModifiers::all();
 
-use Action::{CopyLastAnswer, CyclePermissions, CycleThinking, EditLastQueued, InsertNewLine, InterruptOrQuit, OpenAgents, OpenAgentsFromEmptyPrompt, OpenTranscript, OpenWarnings, PasteImage, QueueMessage, RedrawScreen, ShowShortcuts, StashDraft, StepEffortDown, StepEffortUp, ToggleView};
+use Action::{CopyLastAnswer, CyclePermissions, CycleThinking, EditLastQueued, InsertNewLine, InterruptOrQuit, MoveToBackground, OpenAgents, OpenAgentsFromEmptyPrompt, OpenTranscript, OpenWarnings, PasteImage, QueueMessage, RedrawScreen, SearchPrompts, ShowShortcuts, StashDraft, StepEffortDown, StepEffortUp, ToggleView};
 use Group::{Compose, Session, Transcript};
 use KeyCode::Char;
 
@@ -168,6 +185,7 @@ pub const BINDINGS: &[BindingSpec] = &[
     ]),
     BindingSpec::new(PasteImage, KEY_PASTE_IMAGE, strings::SHORTCUT_PASTE_IMAGE, Compose, &[Chord::new(Char('v'), CTRL).allow(ANY).ignore_ascii_case()]),
     BindingSpec::new(StashDraft, KEY_STASH, strings::SHORTCUT_STASH, Compose, &[Chord::new(Char('s'), CTRL).ignore_ascii_case()]),
+    BindingSpec::new(SearchPrompts, KEY_SEARCH, strings::SHORTCUT_SEARCH, Compose, &[Chord::new(Char('r'), CTRL).ignore_ascii_case()]),
     BindingSpec::new(CopyLastAnswer, KEY_COPY, strings::SHORTCUT_COPY, Compose, &[Chord::new(Char('y'), CTRL).ignore_ascii_case()]),
     BindingSpec::new(ShowShortcuts, KEY_SHORTCUTS, strings::SHORTCUT_SHOW, Compose, &[Chord::new(Char('?'), NONE).allow(SHIFT).empty_only()]),
     BindingSpec {
@@ -186,6 +204,10 @@ pub const BINDINGS: &[BindingSpec] = &[
     BindingSpec::new(EditLastQueued, KEY_EDIT_QUEUED, strings::SHORTCUT_EDIT_QUEUED, Session, &[Chord::new(KeyCode::Up, ALT).allow(ANY)]),
     BindingSpec::new(OpenWarnings, KEY_WARNINGS, strings::SHORTCUT_WARNINGS, Session, &[Chord::new(KeyCode::F(WARNINGS_FUNCTION_KEY), NONE).allow(ANY)]),
     BindingSpec::new(InterruptOrQuit, KEY_INTERRUPT, strings::SHORTCUT_QUIT, Session, &[Chord::new(Char('c'), CTRL).allow(ANY).ignore_ascii_case()]),
+    BindingSpec {
+        idle: false,
+        ..BindingSpec::new(MoveToBackground, KEY_BACKGROUND, strings::SHORTCUT_BACKGROUND, Session, &[Chord::new(Char('b'), CTRL).ignore_ascii_case()])
+    },
     BindingSpec::new(RedrawScreen, KEY_REDRAW, strings::SHORTCUT_REDRAW, Session, &[Chord::new(Char('l'), CTRL).ignore_ascii_case()]),
     BindingSpec::new(StepEffortDown, KEY_EFFORT_DOWN, strings::SHORTCUT_EFFORT_DOWN, Session, &[
         Chord::new(Char(','), ALT), Chord::new(Char(OPTION_COMMA), NONE).empty_only(),

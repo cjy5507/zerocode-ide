@@ -132,22 +132,6 @@ impl RuntimeError {
     pub fn provider_error_class(&self) -> Option<ProviderErrorClass> {
         self.provider_error_class
     }
-
-    #[must_use]
-    pub fn failure_signature(&self) -> &'static str {
-        match self.provider_error_class {
-            Some(ProviderErrorClass::RateLimit { .. }) => "provider_rate_limit",
-            Some(ProviderErrorClass::Transient) => "provider_transient",
-            Some(ProviderErrorClass::AuthExpired) => "provider_auth_expired",
-            Some(ProviderErrorClass::ContextOverflow) => "provider_context_overflow",
-            Some(ProviderErrorClass::InvalidToolProtocol) => "provider_invalid_tool_protocol",
-            Some(ProviderErrorClass::InvalidToolSchema) => "provider_invalid_tool_schema",
-            Some(ProviderErrorClass::SafetyBlocked) => "provider_safety_blocked",
-            Some(ProviderErrorClass::ContentRefused) => "provider_content_refused",
-            Some(ProviderErrorClass::NonRetryable) => "provider_non_retryable",
-            None => "runtime_error",
-        }
-    }
 }
 
 impl Display for RuntimeError {
@@ -217,18 +201,6 @@ mod tests {
             err.provider_error_class(),
             Some(ProviderErrorClass::account_rate_limit(Some(Duration::from_secs(3))))
         );
-    }
-
-    #[test]
-    fn runtime_error_failure_signature_is_structured_and_coarse() {
-        let transient = RuntimeError::with_provider_error_class(
-            "http error: error decoding response body at /private/path",
-            ProviderErrorClass::Transient,
-        );
-        assert_eq!(transient.failure_signature(), "provider_transient");
-
-        let local = RuntimeError::new("failed to parse /tmp/secret/session.json");
-        assert_eq!(local.failure_signature(), "runtime_error");
     }
 
     #[test]

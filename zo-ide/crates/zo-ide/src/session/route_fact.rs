@@ -90,8 +90,6 @@ mod tests {
             delta,
             effort_before: "xhigh",
             effort_after: "max",
-            ceiling_before: None,
-            ceiling_after: None,
             reason: "stuck_check_red",
             applied,
             held: None,

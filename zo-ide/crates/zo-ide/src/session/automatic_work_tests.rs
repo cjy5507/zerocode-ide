@@ -46,7 +46,6 @@ impl World {
         let state = directory("state");
         let store = directory("workflows");
         let sessions = directory("sessions");
-        fs::write(home.join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#).unwrap();
         let values: Vec<(&str, OsString)> = vec![
             ("HOME", home.clone().into_os_string()),
             ("USERPROFILE", home.clone().into_os_string()),
@@ -92,6 +91,13 @@ impl World {
     }
 
     fn open(&self, mode: PermissionMode) -> PlainSession {
+        self.open_with_rules(mode, None)
+    }
+
+    /// [`Self::open`] with the rules a helper's own file carries into its pane.
+    fn open_with_rules(
+        &self, mode: PermissionMode, permission_rules: Option<runtime::RuntimePermissionRuleConfig>,
+    ) -> PlainSession {
         PlainSession::open(OpenOptions {
             person_model_pin: Some("claude-sonnet-4-6".to_string()),
             cwd:self.cwd.clone(), model:"claude-sonnet-4-6".to_string(),
@@ -100,7 +106,7 @@ impl World {
             effort:Some(crate::effort::Effort::Off), headless:true, exact_selection:true,
             teammate_harness:Some(TeammateHarness {
                 system_prompt:vec!["A hermetic automatic-work test.".to_string()],
-                inspection_shell:false, permission_rules:None,
+                inspection_shell:false, permission_rules,
             }),
             parent_registry:None, remote_mcp:None,
         }).expect("open a real session without contacting a provider")
@@ -251,7 +257,7 @@ fn scheduled_graph_keeps_prompt_mode_ask_rules_without_calling_a_model() {
     let mut session = world.open(PermissionMode::Prompt);
     session.runtime.add_permission_rules(&runtime::RuntimePermissionRuleConfig::new(
         Vec::new(), Vec::new(), vec!["Workflow".to_string()],
-    ));
+    ), &[]);
     let entry = register_due(&session);
     let turn = session.dispatch_cron_turn().unwrap().unwrap();
     let summary = executor.block_on(execute_scheduled(&mut session, &turn.prompt)).unwrap();
@@ -293,6 +299,53 @@ fn a_permission_change_between_turns_reaches_the_tools() {
     assert_eq!(tools_read(&session), Some(PermissionMode::ReadOnly), "an unattended turn without --allow-writes");
     session.finish_autonomous_turn(saved);
     assert_eq!(tools_read(&session), Some(PermissionMode::WorkspaceWrite), "after it");
+}
+
+/// A helper in a pane reads the person's settings itself and is given the
+/// rules of its own file. It keeps both, and under the next model as well.
+#[test]
+fn a_pane_helper_keeps_the_settings_rules_beside_its_own() {
+    if isolated_process("a_pane_helper_keeps_the_settings_rules_beside_its_own") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    fs::write(crate::preferences::preferences_path(), json!({"permissions": {"deny": ["WebFetch"]}}).to_string()).unwrap();
+    let mut session = world.open_with_rules(
+        PermissionMode::DangerFullAccess,
+        Some(runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec!["WebSearch".to_string()], Vec::new())),
+    );
+    for model in ["claude-sonnet-4-6", "claude-opus-4-8"] {
+        if session.model != model {
+            session.set_model(model).expect("the next model");
+        }
+        let enforcer = session.runtime.host_permission_enforcer();
+        for (tool, runs) in [("WebFetch", false), ("WebSearch", false), ("glob_search", true)] {
+            assert_eq!(enforcer.is_allowed(tool, "{}"), runs, "{model}: {tool}");
+        }
+    }
+}
+
+/// A helper the person continues from the overview is handed what the session
+/// hands on now: the registry follows the settings `/model` reads again.
+#[test]
+fn the_registry_hands_on_what_the_session_does_after_a_model_change_too() {
+    if isolated_process("the_registry_hands_on_what_the_session_does_after_a_model_change_too") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let turn_off = |tool: &str| {
+        fs::create_dir_all(world.cwd.join(".zo")).unwrap();
+        fs::write(world.cwd.join(".zo/tool-toggles.json"), json!({"disabled_tools": [tool]}).to_string()).unwrap();
+    };
+    turn_off("WebSearch");
+    let mut session = world.open(PermissionMode::WorkspaceWrite);
+    assert_eq!(session.registry().handed_on().disabled_tools, BTreeSet::from(["WebSearch".to_string()]));
+
+    turn_off("WebFetch");
+    session.set_model("claude-opus-4-8").expect("another model");
+    assert_eq!(session.registry().handed_on().disabled_tools, BTreeSet::from(["WebFetch".to_string()]));
 }
 
 #[test]
@@ -342,6 +395,40 @@ fn a_loop_from_the_command_line_renews_the_unattended_budget() {
     let every = crate::autonomy::scheduler::Trigger::Every { seconds: 300 };
     session.start_headless_loop(every, "look again".to_string(), Some(2), false).unwrap();
     assert!(session.dispatch_loop_turn().unwrap().is_some(), "the loop ended before its first run");
+}
+
+/// The screen folds a quiet iteration away with its notice, so the one a loop
+/// ends or pauses with is not a quiet one.
+#[test]
+fn the_last_iteration_of_a_loop_is_not_a_quiet_one() {
+    if isolated_process("the_last_iteration_of_a_loop_is_not_a_quiet_one") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    for (max_runs, quiet) in [(2, true), (1, false)] {
+        let now = crate::autonomy::scheduler::Trigger::Immediate;
+        session.start_headless_loop(now, "look again".to_string(), Some(max_runs), false).unwrap();
+        let turn = session.dispatch_loop_turn().unwrap().expect("a first run");
+        let receipt = TurnReceipt {
+            workspace_before: String::new(),
+            workspace_after: String::new(),
+            gate: None,
+            output_tokens: 1,
+            active_millis: 1,
+            blocked: None,
+            todo_completed_delta: 0,
+            loop_schedule: Some(crate::autonomy::loops::LoopScheduleRequest {
+                delay_secs: 600,
+                noop: true,
+                stop: false,
+                reason: None,
+            }),
+        };
+        let (notice, was_quiet) = session.record_loop_turn(&turn, receipt).unwrap();
+        assert_eq!(was_quiet, quiet, "{notice}");
+    }
 }
 
 /// The person's next message renews the budget unattended turns run on; a line

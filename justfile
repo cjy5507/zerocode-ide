@@ -108,6 +108,7 @@ tools-test:
     t tools/tests/test_jev_answered.py; \
     t tools/tests/test_command_guard_replay_seed.py; \
     t tools/tests/test_ask_wait_replay_seed.py; \
+    t tools/tests/test_skill_pick_replay_seed.py; \
     t tools/tests/test_jev_review_study.py; \
     t tools/tests/test_claude_code_panel_rules.py; \
     t tools/tests/test_codegraph_bench.py; \

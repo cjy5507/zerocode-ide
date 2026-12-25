@@ -332,7 +332,7 @@ fn every_tool_taken_off_the_wire_is_still_reachable_by_name() {
         "MultiEdit",
     ] {
         assert!(!advertised.contains(name), "{name} is still advertised");
-        let found = registry.search(&format!("select:{name}"), 3, None, None);
+        let found = registry.search(&format!("select:{name}"), 3);
         assert!(
             found.schemas.iter().any(|schema| schema.name == name),
             "{name} left the wire and cannot be found again — that is a capability loss"
@@ -377,7 +377,7 @@ fn every_fixed_harness_tool_name_is_registered_or_deferred_reachable() {
             manifest.contains(name),
             "registry defers `{name}`, but the fixed-harness manifest never promises it"
         );
-        let found = registry.search(&format!("select:{name}"), 1, None, None);
+        let found = registry.search(&format!("select:{name}"), 1);
         assert!(
             found.schemas.iter().any(|schema| schema.name == *name),
             "fixed-harness deferred name `{name}` has no registry schema"

@@ -7,7 +7,6 @@ use std::sync::{Mutex, OnceLock};
 use runtime::Session;
 use zo_ide::doctor::{DoctorReport, Finding, Status};
 use zo_ide::effort::Effort;
-use zo_ide::preferences::{load_from_path, save_to_path};
 use zo_ide::resume::{list_recent_sessions_limited, render_recent_sessions, session_cwd_path};
 use zo_ide::status_format::{context_usage_percent, format_context_usage};
 
@@ -24,44 +23,14 @@ fn test_root(label: &str) -> PathBuf {
     path
 }
 
+/// `smart` sends what `xhigh` sends. Its budget counts too: a bigger one is
+/// read back as `max` and lifts the level it rides beside.
 #[test]
-fn global_preference_file_round_trips_selected_defaults() {
-    let root = test_root("preferences");
-    let path = root.join("settings.json");
-    save_to_path(&path, api::ANTHROPIC_OPUS_MODEL_ALIAS, Effort::Smart)
-        .expect("save preferences");
-    let loaded = load_from_path(&path);
-    let expected_model = api::resolve_catalog_alias(api::ANTHROPIC_OPUS_MODEL_ALIAS);
-    assert_eq!(loaded.model.as_deref(), Some(expected_model.as_str()));
-    assert_eq!(loaded.effort, Some(Effort::Smart));
-    let _ = fs::remove_dir_all(root);
-}
-
-#[test]
-fn smart_uses_the_runtime_dynamic_band_without_a_settings_loader() {
-    let floor = Effort::Smart.level().expect("smart floor");
-    let ceiling = Effort::Smart.band_ceiling().expect("smart ceiling");
-    let model = api::resolve_catalog_alias(api::OPENAI_LATEST_MODEL_ALIAS);
-    assert_eq!(floor, api::EffortLevel::Xhigh);
-    assert_eq!(ceiling, api::EffortLevel::Max);
-
-    let light = api::resolve_effort_band(
-        floor,
-        ceiling,
-        &model,
-        api::BandDifficulty::default(),
-    );
-    let heavy = api::resolve_effort_band(
-        floor,
-        ceiling,
-        &model,
-        api::BandDifficulty {
-            heavy_intent: true,
-            ..api::BandDifficulty::default()
-        },
-    );
-    assert_eq!(light, api::EffortLevel::Xhigh);
-    assert_eq!(heavy, api::EffortLevel::Max);
+fn smart_is_the_level_and_the_budget_of_xhigh() {
+    assert_eq!(Effort::Smart.level(), Some(api::EffortLevel::Xhigh));
+    assert_eq!(Effort::Smart.budget(), Effort::Xhigh.budget());
+    assert_eq!(api::effort_level_for_budget(Effort::Smart.budget()), api::EffortLevel::Xhigh);
+    assert_eq!(Effort::for_level(api::EffortLevel::Xhigh), Some(Effort::Xhigh));
 }
 
 #[test]

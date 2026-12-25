@@ -494,8 +494,6 @@ mod tests {
             delta: 0,
             effort_before: "xhigh",
             effort_after: "xhigh",
-            ceiling_before: None,
-            ceiling_after: None,
             reason: "working",
             applied: false,
             held: None,

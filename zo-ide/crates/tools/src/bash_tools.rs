@@ -196,8 +196,8 @@ pub(crate) fn dispatch_result(
                             inp.command = runtime::bash_validation::inspection::command(&inp.command)
                                 .map_err(|reason| ToolError::PermissionDenied { tool: name.to_string(), reason })?;
                         }
-                        // A shell command that IS a plain read goes through the
-                        // tool built for it — see `bash_redirect`.
+                        // A shell command that IS a plain read of a file goes
+                        // through the read tool — see `bash_redirect`.
                         if let Some(read) = crate::bash_redirect::dedicated_read_for(&inp.command) {
                             return run_bash_as_dedicated_read(&read, &inp.command, ctx, enforcer, cwd)
                                 .map(ToolExecutionResult::from);
@@ -288,9 +288,9 @@ fn mark_shell_checkpoint_if_write_intent(ctx: &ToolContext, command: &str) {
     }
 }
 
-/// A shell read, answered by the dedicated tool under that tool's own
-/// permission check, and shaped as a shell result so the cell that announced
-/// `bash` still renders — with a first line naming the door it went through.
+/// A shell read, answered by the read tool under that tool's own permission
+/// check, and shaped as a shell result so the cell that announced `bash` still
+/// renders — with a first line naming the door it went through.
 fn run_bash_as_dedicated_read(
     read: &crate::bash_redirect::DedicatedRead,
     command: &str,
@@ -298,37 +298,22 @@ fn run_bash_as_dedicated_read(
     enforcer: Option<&PermissionEnforcer>,
     cwd: Option<&Path>,
 ) -> Result<String, ToolError> {
+    let tool = crate::file_tools::READ_FILE_TOOL_NAME;
     let input = read.input();
-    maybe_enforce_permission_check(enforcer, read.tool_name(), &input)?;
-    if !runtime::file_ops::additional_workspace_roots().is_empty() { crate::file_tools::additional_root_deny_check(ctx, read.tool_name(), &input)?; }
-    let session_mode = ctx.session_permission_mode();
-    let workspace_root = ctx.workspace_root.as_deref();
-    let body = match read {
-        crate::bash_redirect::DedicatedRead::ReadFile { .. } => crate::file_tools::run_read_file(
-            &from_value(&input)?,
-            enforcer,
-            session_mode,
-            workspace_root,
-            cwd,
-            &ctx.file_reads,
-        )?,
-        crate::bash_redirect::DedicatedRead::Grep { .. } => crate::file_tools::run_grep_search(
-            &from_value(&input)?,
-            enforcer,
-            session_mode,
-            workspace_root,
-            cwd,
-        )?,
-        crate::bash_redirect::DedicatedRead::Glob { .. } => crate::file_tools::run_glob_search(
-            &from_value(&input)?,
-            enforcer,
-            session_mode,
-            workspace_root,
-            cwd,
-        )?,
-    };
+    maybe_enforce_permission_check(enforcer, tool, &input)?;
+    if !runtime::file_ops::additional_workspace_roots().is_empty() { crate::file_tools::additional_root_deny_check(ctx, tool, &input)?; }
+    let body = crate::file_tools::run_read_file(
+        &from_value(&input)?,
+        enforcer,
+        ctx.session_permission_mode(),
+        ctx.workspace_root.as_deref(),
+        cwd,
+        &ctx.file_reads,
+    )?;
+    let config = crate::dispatch::global_truncation_config();
+    let body = runtime::truncate_tool_output(&body, tool, config).content;
     let output = BashCommandOutput {
-        stdout: format!("{}\n{body}", crate::bash_redirect::redirect_note(read, command)),
+        stdout: format!("{}\n{body}", runtime::dedicated_read_note(command, tool)),
         ..BashCommandOutput::default()
     };
     Ok(serde_json::to_string_pretty(&output)?)
@@ -371,9 +356,11 @@ pub(crate) fn run_bash_output(
     // task notification either way.
     // In a turn a person attends, a poll whose sleeps add up to a wait is
     // one too — the loops that held a person's words for hours (t-11354).
+    // A helper inside zo hears of no completion, so its wait stays a wait.
     let auto_backgrounded = (crate::bash_redirect::is_agent_wait(&input.command)
         || (detach_polls && crate::bash_redirect::is_polling_wait(&input.command)))
-        && input.run_in_background != Some(true);
+        && input.run_in_background != Some(true)
+        && tasks.is_none_or(|tasks| tasks.reach() != runtime::task_registry::TaskReach::Files);
     if auto_backgrounded {
         input.run_in_background = Some(true);
     }
@@ -386,8 +373,8 @@ pub(crate) fn run_bash_output(
     if input.cwd.is_none() {
         input.cwd = cwd.map(Path::to_path_buf);
     }
-    // Shared-working-tree scope guard (track 4-1): when opt-in via
-    // `ZO_WORKSPACE_GUARD`, block broad mutating commands (`cargo fmt`,
+    // Shared-working-tree scope guard (track 4-1): when it is switched on
+    // (`workspace_guard_enabled`), block broad mutating commands (`cargo fmt`,
     // `git add -A`, `git reset --hard`, …) on the shared process tree so one
     // agent cannot tangle another's uncommitted work. The guard must run before
     // a server-injected `ctx.cwd` makes the command look artificially isolated.
@@ -786,13 +773,12 @@ fn register_background_command(
     session_id: Option<&str>,
     sandbox_status: SandboxStatus,
 ) -> std::io::Result<BashCommandOutput> {
-    let (task_id, pid) = registry.spawn_background_process(
+    let (task_id, started) = registry.spawn_background_process(
         process,
         command,
         "background PowerShell",
         session_id,
     )?;
-    let started = runtime::background_log::started_line(&task_id, pid, registry.reach());
     Ok(backgrounded_command_output(task_id, Some(started), sandbox_status))
 }
 
@@ -810,7 +796,7 @@ fn fail_closed_if_sandbox_unavailable(sandbox_status: &SandboxStatus) -> std::io
 
 /// Output shape for a command spawned via `run_in_background`. Registry-backed
 /// calls return a task id whose output is kept, and `started` says how the
-/// session reaches it (`runtime::background_log::started_line`); legacy callers
+/// session reaches it (`TaskRegistry::spawn_background_process`); legacy callers
 /// without a registry retain the detached PID-only behavior (`None`).
 fn backgrounded_command_output(
     task_id: String,

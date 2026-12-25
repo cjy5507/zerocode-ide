@@ -6,7 +6,7 @@
 //! (system prompt, tool allow-list, permission rules) is re-resolved from the
 //! manifest's `subagentType` exactly like a fresh spawn — deliberately, so a
 //! custom-agent definition edited between runs takes effect — and live-context
-//! values (MCP passthrough, hook config) come from the resuming
+//! values (MCP passthrough, [`crate::HandedOn`]) come from the resuming
 //! session. Verdict-channel bindings (`judged_agent`) are NOT carried: a
 //! follow-up Q&A turn must never re-credit a review verdict.
 
@@ -228,7 +228,7 @@ mod tests {
             api_concurrency: Some(2),
             route_fallback_models: vec!["fallback-model".to_string()],
             mcp_passthrough: None,
-            hook_config: runtime::RuntimeHookConfig::default(),
+            handed_on: crate::HandedOn::default(),
             cancel_signal: runtime::HookAbortSignal::new(),
             judged_agent: Some(manifest_at(&dir, "worker-1")),
             verify_loop: None,
@@ -391,7 +391,7 @@ mod tests {
             api_concurrency: None,
             route_fallback_models: Vec::new(),
             mcp_passthrough: None,
-            hook_config: runtime::RuntimeHookConfig::default(),
+            handed_on: crate::HandedOn::default(),
             cancel_signal: runtime::HookAbortSignal::new(),
             judged_agent: None,
             verify_loop: None,

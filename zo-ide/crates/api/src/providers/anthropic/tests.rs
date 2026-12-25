@@ -539,7 +539,6 @@ fn message_request_stream_helper_sets_stream_true() {
         thinking: None,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     };
 
     assert!(request.with_streaming().stream);
@@ -784,7 +783,6 @@ fn streaming_request() -> MessageRequest {
         thinking: None,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 
@@ -1372,7 +1370,6 @@ fn req(model: &str, thinking: Option<ThinkingConfig>) -> MessageRequest {
         thinking,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 
@@ -1693,36 +1690,6 @@ fn prepopulated_anthropic_output_config_never_serializes_ultra() {
         assert_eq!(body["output_config"]["effort"], expected, "{model}");
         assert_ne!(body["output_config"]["effort"], "ultra", "{model}");
     }
-}
-
-#[test]
-fn banded_request_escalates_fable_all_the_way_to_max() {
-    // Anthropic's `anthropic_for_model` permanently clamps the provider-neutral
-    // `Ultra` variant down to `Xhigh` — it never silently upgrades to `Max`.
-    // So a Smart-mode band's escalated pick MUST already be a named `Max`
-    // (never `Ultra`) by the time it reaches this clamp, or fable could never
-    // reach its true `max` ceiling on a heavy turn. Floor stays Xhigh
-    // (byte-identical to the pre-band default) when no signal fires.
-    let mut trivial = req("claude-fable-5", None);
-    trivial.effort = Some(crate::types::EffortLevel::Xhigh);
-    trivial.effort_band_ceiling = Some(crate::types::EffortLevel::Ultra);
-    let normalized = normalize_thinking_for_wire(&trivial);
-    assert_eq!(
-        normalized.output_config.as_ref().unwrap().effort.anthropic(),
-        "xhigh"
-    );
-
-    let mut heavy = req("claude-fable-5", None);
-    heavy.messages = vec![InputMessage::user_text("please refactor this module")];
-    heavy.effort = Some(crate::types::EffortLevel::Xhigh);
-    heavy.effort_band_ceiling = Some(crate::types::EffortLevel::Ultra);
-    let normalized = normalize_thinking_for_wire(&heavy);
-    let body = serde_json::to_value(&normalized).unwrap();
-    assert_eq!(
-        body["output_config"]["effort"], "max",
-        "a heavy-intent Smart-mode turn must reach fable's true ceiling, not clamp to xhigh"
-    );
-    assert_ne!(body["output_config"]["effort"], "ultra");
 }
 
 #[test]
@@ -2567,8 +2534,8 @@ fn a_claude_credential_is_configured_on_any_rung_and_never_refreshed_to_find_out
 /// Send `request` through a client whose prompt cache is a fresh session,
 /// to a one-shot server that answers with an empty turn, and return the body
 /// that went out and the request ledger rows it left. The env the effort
-/// resolves from is cleared (no Ultra band, no per-model ceiling override),
-/// so the level on the wire is the request's and the model's alone.
+/// resolves from is cleared (no per-model ceiling override), so the level on
+/// the wire is the request's and the model's alone.
 // Single-threaded callers; the env lock across `.await` only serialises env access.
 #[allow(clippy::await_holding_lock)]
 async fn send_and_read_request_ledger(
@@ -2585,7 +2552,6 @@ async fn send_and_read_request_ledger(
     let session = format!("{tag}-{}-{nonce}", std::process::id());
     let home = std::env::temp_dir().join(format!("zo-{session}"));
     let _home = EnvVarGuard::set("ZO_CONFIG_HOME", Some(home.to_str().expect("utf8 home")));
-    let _band = EnvVarGuard::set(super::super::ULTRA_BAND_ENV, None);
     let _ceilings = EnvVarGuard::set(super::super::MODEL_EFFORT_CEILINGS_ENV, None);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2647,9 +2613,8 @@ async fn send_and_read_request_ledger(
     (sent, rows)
 }
 
-/// A one-message request for `model` asking for `xhigh`, with a Smart band
-/// up to `band_ceiling` when one is given.
-fn xhigh_request(model: &str, band_ceiling: Option<crate::types::EffortLevel>) -> MessageRequest {
+/// A one-message request for `model` asking for `xhigh`.
+fn xhigh_request(model: &str) -> MessageRequest {
     MessageRequest {
         model: model.to_string(),
         max_tokens: 64,
@@ -2661,38 +2626,16 @@ fn xhigh_request(model: &str, band_ceiling: Option<crate::types::EffortLevel>) -
         thinking: None,
         output_config: None,
         effort: Some(crate::types::EffortLevel::Xhigh),
-        effort_band_ceiling: band_ceiling,
     }
-}
-
-/// Smart mode sends a band, not a level: the floor rides on `effort` and the
-/// client picks the level per request (`normalize_thinking_for_wire`). The
-/// request ledger must say which level went out, beside the level the
-/// request asked for — otherwise a band that moved reads as one that held,
-/// and the cache rewrite every move costs (Z11: 45 of 45 effort changes)
-/// cannot be counted from the ledger.
-#[tokio::test]
-async fn a_band_raised_request_is_recorded_at_the_effort_it_sent() {
-    // A heavy-intent ask on a Smart band: floor xhigh, ceiling max.
-    let request = xhigh_request("claude-opus-5-5", Some(crate::types::EffortLevel::Max));
-    let (sent, rows) = send_and_read_request_ledger("band-sent-effort", &request).await;
-
-    assert_eq!(
-        sent["output_config"]["effort"], "max",
-        "the band must have raised this request on the wire: {sent}"
-    );
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0]["effort"], "xhigh", "effort stays what the request asked for: {}", rows[0]);
-    assert_eq!(rows[0]["sent_effort"], "max", "the row must carry the effort that went out: {}", rows[0]);
 }
 
 /// The two columns agree when the client sends the level asked for, and
 /// part when it lowers a level the model does not take (Sonnet 4.6 has no
-/// `xhigh`): the ledger reads a clamp the way it reads a band move.
+/// `xhigh`): the ledger must say which level went out.
 #[tokio::test]
 async fn a_kept_or_lowered_effort_is_recorded_at_the_effort_it_sent() {
     for (model, wire) in [("claude-opus-5-5", "xhigh"), ("claude-sonnet-4-6", "high")] {
-        let request = xhigh_request(model, None);
+        let request = xhigh_request(model);
         let (sent, rows) = send_and_read_request_ledger("kept-or-lowered-effort", &request).await;
 
         assert_eq!(sent["output_config"]["effort"], wire, "{model}: {sent}");
@@ -2827,7 +2770,7 @@ fn sonnet_5_5_declares_per_message_effort_even_under_discovered_overlay() {
     );
 }
 
-fn sonnet_xhigh_band_request(messages: Vec<InputMessage>) -> MessageRequest {
+fn sonnet_request_at(effort: crate::types::EffortLevel, messages: Vec<InputMessage>) -> MessageRequest {
     MessageRequest {
         model: "claude-sonnet-5-5".to_string(),
         max_tokens: 64,
@@ -2838,8 +2781,7 @@ fn sonnet_xhigh_band_request(messages: Vec<InputMessage>) -> MessageRequest {
         stream: false,
         thinking: None,
         output_config: None,
-        effort: Some(crate::types::EffortLevel::Xhigh),
-        effort_band_ceiling: Some(crate::types::EffortLevel::Ultra),
+        effort: Some(effort),
     }
 }
 
@@ -2854,7 +2796,6 @@ async fn sonnet_5_5_escalates_effort_via_per_message_system_mark_even_with_disco
     let session = format!("sonnet-5-5-effort-marks-{}-{nonce}", std::process::id());
     let home = std::env::temp_dir().join(format!("zo-{session}"));
     let _home = EnvVarGuard::set("ZO_CONFIG_HOME", Some(home.to_str().expect("utf8 home")));
-    let _band = EnvVarGuard::set(super::super::ULTRA_BAND_ENV, None);
     let _ceilings = EnvVarGuard::set(super::super::MODEL_EFFORT_CEILINGS_ENV, None);
     let _overlay = EnvVarGuard::set(
         super::super::MODEL_CONTEXT_WINDOWS_ENV,
@@ -2867,11 +2808,11 @@ async fn sonnet_5_5_escalates_effort_via_per_message_system_mark_even_with_disco
         .with_base_url(format!("http://{addr}"))
         .with_prompt_cache(crate::PromptCache::new(session));
 
-    let req1 = sonnet_xhigh_band_request(vec![InputMessage::user_text("hi")]);
+    let req1 = sonnet_request_at(crate::types::EffortLevel::Xhigh, vec![InputMessage::user_text("hi")]);
     let mut stream1 = client.stream_message(&req1).await.expect("stream1 starts");
     while stream1.next_event().await.expect("event1 parses").is_some() {}
 
-    let req2 = sonnet_xhigh_band_request(vec![
+    let req2 = sonnet_request_at(crate::types::EffortLevel::Max, vec![
         InputMessage::user_text("hi"),
         InputMessage {
             role: "assistant".to_string(),
@@ -2936,6 +2877,108 @@ async fn sonnet_5_5_escalates_effort_via_per_message_system_mark_even_with_disco
         body1["thinking"]["block_binding"]["prefix_mismatch_behavior"], "drop_block",
         "direct Sonnet 5.5 request must attach block_binding: {body1}"
     );
+}
+
+/// A home of its own for the records a test's sessions leave. Its fields go in
+/// this order, so the lock is held to the end.
+struct RecordsHome {
+    _vars: [EnvVarGuard; 2],
+    _folder: tempfile::TempDir,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl RecordsHome {
+    fn new() -> Self {
+        let lock = env_lock();
+        let folder = tempfile::tempdir().expect("a home");
+        Self {
+            _vars: [
+                EnvVarGuard::set("ZO_CONFIG_HOME", folder.path().to_str()),
+                EnvVarGuard::set(super::super::MODEL_EFFORT_CEILINGS_ENV, None),
+            ],
+            _folder: folder,
+            _lock: lock,
+        }
+    }
+}
+
+/// `turns` user messages, the first of them `opening`, each but the last answered.
+fn conversation(opening: &str, turns: usize) -> Vec<InputMessage> {
+    let mut messages = vec![InputMessage::user_text(opening)];
+    for turn in 1..turns {
+        messages.push(InputMessage { role: "assistant".to_string(), ..InputMessage::user_text("done") });
+        messages.push(InputMessage::user_text(format!("turn {turn}")));
+    }
+    messages
+}
+
+/// The body `request` goes out with from a client that knows of `session` what
+/// its records say, as after a restart.
+async fn sent_after_a_restart(session: &str, request: &MessageRequest) -> serde_json::Value {
+    let (addr, server) = spawn_capture_server(1).await;
+    let client = AnthropicClient::new("test-key")
+        .with_base_url(format!("http://{addr}"))
+        .with_prompt_cache(crate::PromptCache::new(session));
+    let mut stream = client.stream_message(request).await.expect("the stream starts");
+    while stream.next_event().await.expect("the event parses").is_some() {}
+    server.await.expect("the request arrives").remove(0).1
+}
+
+/// The top-level effort of a body, and each change with the place it stands at.
+fn efforts_of(body: &serde_json::Value) -> (&str, Vec<(usize, &str)>) {
+    let messages = body["messages"].as_array().expect("messages");
+    let changes = messages.iter().enumerate().filter_map(|(at, message)| Some((at, super::sent_effort(message)?)));
+    (super::sent_effort(body).expect("a top-level effort"), changes.collect())
+}
+
+/// The cached messages are keyed on the top-level effort and on where each
+/// change stands, so neither may move when zo is started again.
+#[tokio::test]
+async fn a_conversation_opened_again_keeps_its_effort_and_the_place_of_each_change() {
+    let _home = RecordsHome::new();
+    let session = "opened-again";
+    let turn = |effort, turns| sonnet_request_at(effort, conversation("hi", turns));
+
+    let first = sent_after_a_restart(session, &turn(crate::types::EffortLevel::Xhigh, 1)).await;
+    let raised = sent_after_a_restart(session, &turn(crate::types::EffortLevel::Max, 2)).await;
+    let later = sent_after_a_restart(session, &turn(crate::types::EffortLevel::Max, 3)).await;
+
+    assert_eq!(efforts_of(&first), ("xhigh", vec![]));
+    assert_eq!(efforts_of(&raised), ("xhigh", vec![(3, "max")]));
+    assert_eq!(efforts_of(&later), efforts_of(&raised), "the change stays where it was placed");
+}
+
+/// Up to 1.1.243 a conversation's top-level effort was kept in its ledger rows
+/// alone. The first request after the update opens with it all the same.
+#[tokio::test]
+async fn the_first_request_after_an_update_keeps_the_effort_the_older_zo_sent() {
+    let _home = RecordsHome::new();
+    let session = "opened-by-an-older-zo";
+    let turn = |effort, turns| sonnet_request_at(effort, conversation("hi", turns));
+    sent_after_a_restart(session, &turn(crate::types::EffortLevel::Max, 1)).await;
+    let state = crate::PromptCachePaths::for_session(session).session_state_path;
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state).expect("the state")).expect("the state is JSON");
+    assert!(stored.as_object_mut().expect("an object").remove("efforts").is_some(), "{stored}");
+    std::fs::write(&state, stored.to_string()).expect("the older state");
+
+    let next = sent_after_a_restart(session, &turn(crate::types::EffortLevel::Xhigh, 2)).await;
+
+    assert_eq!(efforts_of(&next), ("max", vec![(3, "xhigh")]));
+}
+
+/// A compaction replaces the messages, and with them what their effort was
+/// kept for.
+#[tokio::test]
+async fn a_conversation_that_begins_with_another_message_starts_at_the_effort_asked_for() {
+    let _home = RecordsHome::new();
+    let session = "compacted-before-the-restart";
+    let turn = |effort, opening| sonnet_request_at(effort, conversation(opening, 2));
+    sent_after_a_restart(session, &turn(crate::types::EffortLevel::Max, "hi")).await;
+
+    let next = sent_after_a_restart(session, &turn(crate::types::EffortLevel::Xhigh, "a summary")).await;
+
+    assert_eq!(efforts_of(&next), ("xhigh", vec![]));
 }
 
 #[test]
@@ -3027,7 +3070,7 @@ fn a_refresh_failure_stops_every_refresh_only_when_the_request_itself_is_refused
 mod effort_marks {
     use super::super::{is_per_message_effort_unsupported, session_effort_marks, EffortMarks};
     use std::sync::Arc;
-    use crate::ApiError;
+    use crate::{ApiError, PromptCache};
     use serde_json::{json, Value};
 
     fn body(effort: &str, messages: &[Value]) -> Value {
@@ -3171,31 +3214,33 @@ mod effort_marks {
 
     #[test]
     fn a_client_built_again_for_a_session_finds_its_marks() {
-        let first = session_effort_marks("effort-marks-unit-rebuilt");
+        let _home = super::RecordsHome::new();
+        let first = session_effort_marks(&PromptCache::new("rebuilt"));
 
-        let rebuilt = session_effort_marks("effort-marks-unit-rebuilt");
+        let rebuilt = session_effort_marks(&PromptCache::new("rebuilt"));
 
         assert!(Arc::ptr_eq(&first, &rebuilt));
     }
 
     #[test]
     fn two_sessions_keep_their_own_marks() {
-        let one = session_effort_marks("effort-marks-unit-one");
+        let _home = super::RecordsHome::new();
+        let one = session_effort_marks(&PromptCache::new("one"));
 
-        let other = session_effort_marks("effort-marks-unit-other");
+        let other = session_effort_marks(&PromptCache::new("other"));
 
         assert!(!Arc::ptr_eq(&one, &other));
     }
 
     #[test]
-    fn a_session_whose_clients_are_all_gone_starts_without_marks() {
-        let session = "effort-marks-unit-ended";
-        session_effort_marks(session)
+    fn a_session_that_recorded_no_turn_starts_without_marks() {
+        let _home = super::RecordsHome::new();
+        session_effort_marks(&PromptCache::new("ended"))
             .lock()
             .expect("marks")
             .apply(&mut body("high", &[user("plan it")]));
 
-        let reopened = session_effort_marks(session);
+        let reopened = session_effort_marks(&PromptCache::new("ended"));
 
         assert!(reopened.lock().expect("marks").conversations.is_empty());
     }
@@ -3222,7 +3267,7 @@ mod effort_marks {
 /// it sends on each rung — built once, not on every retry.
 mod retry_ladder {
     use super::super::{AnthropicClient, WIRE_BODIES_BUILT};
-    use super::{env_lock, read_request, sonnet_xhigh_band_request, streaming_request, EnvVarGuard, ResetRegistryOnDrop};
+    use super::{env_lock, read_request, sonnet_request_at, streaming_request, EnvVarGuard, ResetRegistryOnDrop};
     use crate::types::{InputContentBlock, InputMessage};
     use crate::ApiError;
     use std::cell::Cell;
@@ -3408,7 +3453,6 @@ mod retry_ladder {
         let session = format!("retry-rebuilds-body-{}-{nonce}", std::process::id());
         let home = std::env::temp_dir().join(format!("zo-{session}"));
         let _home = EnvVarGuard::set("ZO_CONFIG_HOME", Some(home.to_str().expect("utf8 home")));
-        let _band = EnvVarGuard::set(super::super::super::ULTRA_BAND_ENV, None);
         let _ceilings = EnvVarGuard::set(super::super::super::MODEL_EFFORT_CEILINGS_ENV, None);
         let (addr, server) = spawn_scripted_server(vec![
             answered(),
@@ -3424,10 +3468,10 @@ mod retry_ladder {
         let client = AnthropicClient::new("test-key")
             .with_base_url(format!("http://{addr}"))
             .with_prompt_cache(crate::PromptCache::new(session));
-        let first = sonnet_xhigh_band_request(vec![InputMessage::user_text("hi")]);
+        let first = sonnet_request_at(crate::types::EffortLevel::Xhigh, vec![InputMessage::user_text("hi")]);
         let mut stream = client.stream_message(&first).await.expect("the first request is answered");
         while stream.next_event().await.expect("event parses").is_some() {}
-        let changed = sonnet_xhigh_band_request(vec![
+        let changed = sonnet_request_at(crate::types::EffortLevel::Max, vec![
             InputMessage::user_text("hi"),
             InputMessage {
                 role: "assistant".to_string(),
@@ -3608,10 +3652,26 @@ mod wire_bytes {
                 let wire = new.wire_body(&request).unwrap();
                 assert_eq!(&wire.payload[..], expected);
                 assert_eq!(wire.effort_marked, effort != EffortLevel::Low);
-                assert_eq!(wire.effort.as_deref(), Some("low"));
+                assert_eq!(wire.effort.as_deref(), Some(effort.key()), "the ledger's row names the change, not the conversation's first level");
                 request.messages.extend([assistant_with_thinking(), InputMessage::user_text("again")]);
             }
         }
+    }
+
+    /// Inside a tool loop a new level waits for the next message: the row
+    /// names the level the answer is still written at, not the one asked for.
+    #[test]
+    fn a_level_asked_for_inside_a_tool_loop_is_not_recorded_before_it_applies() {
+        let client = AnthropicClient::new("test");
+        let mut request = req("claude-opus-5-5", None);
+        request.effort = Some(EffortLevel::High);
+        client.wire_body(&request).unwrap();
+        request.messages.extend([assistant_with_thinking(), InputMessage::user_tool_result("tool", "ok", false)]);
+        request.effort = Some(EffortLevel::Max);
+
+        let wire = client.wire_body(&request).unwrap();
+
+        assert_eq!((wire.effort_marked, wire.effort.as_deref()), (false, Some("high")));
     }
 
     fn large_fields(messages: &[InputMessage]) -> [&str; 2] {

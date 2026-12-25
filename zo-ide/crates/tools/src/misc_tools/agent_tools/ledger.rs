@@ -28,12 +28,14 @@ pub(crate) struct Launch {
 }
 
 impl Launch {
-    /// The model a launch names: for zo the route's, and else the call's own.
-    /// Both stand only where the person named a model in this turn, and theirs
-    /// is the one that runs, as it is off the ledger.
+    /// The model a launch names: for zo the route's, else the call's own, else
+    /// the one the person's agent file names. The first two stand only where the
+    /// person named a model in this turn, and theirs is the one that runs, as it
+    /// is off the ledger.
     pub(crate) fn model(&self, input: &AgentInput) -> Option<String> {
         let zo_agent = self.agent.as_deref().unwrap_or("zo") == "zo";
         input.route_model.clone().filter(|_| zo_agent).or_else(|| input.model.clone())
+            .or_else(|| zo_agent.then(|| super::persons_agent_file_model(input.subagent_type.as_deref())).flatten())
     }
 
     pub(crate) fn effective_effort(&self, input: &AgentInput, model: Option<&str>) -> Option<String> {
@@ -267,12 +269,15 @@ fn start_args(launch: &Launch, model: Option<&str>, task: &str, prompt: &TextFil
 const PANE_CUT_REFUSAL: &str = "another pane is still being cut";
 
 /// How often and how far apart the launch asks again after that refusal: a cut
-/// takes a second or two, so eight asks a second and a half apart outlast it,
-/// and a window that never stops cutting still answers within about twelve
-/// seconds instead of hanging the spawn.
+/// takes a second or two, so twenty asks a second and a half apart outlast a
+/// queue of them, and a window that never stops cutting fails the start within
+/// about half a minute.
 const PANE_CUT_ASKS: u32 = 20;
 const PANE_CUT_PAUSE: Duration = Duration::from_millis(1500);
 
+/// The roles that only read, by the resolved name: they share the leader's
+/// checkout unless the call says otherwise, and are told not to edit or build
+/// there. A verifier builds, so it is not one.
 fn is_read_only_ledger_role(subagent_type: Option<&str>) -> bool {
     let normalized = subagent_type
         .map(str::trim)
@@ -285,11 +290,9 @@ fn is_read_only_ledger_role(subagent_type: Option<&str>) -> bool {
             | "plan"
             | "deep-research"
             | "research"
-            | "verifier"
             | "reviewer"
             | "auditor"
             | "claude-code-guide"
-            | "statusline-setup"
     )
 }
 
@@ -352,7 +355,7 @@ fn receipt_honours(receipt: &Value, agent: &str, model: Option<&str>, effort: Op
 pub(crate) fn execute(
     input: AgentInput,
     parent: Option<&str>,
-    hooks: Option<&runtime::RuntimeHookConfig>,
+    handed_on: Option<&crate::HandedOn>,
 ) -> Result<AgentOutput, ToolError> {
     if super::is_fork_type(input.subagent_type.as_deref()) {
         return Err(error("a ledger worker cannot inherit a native conversation fork; supply its task context in prompt"));
@@ -360,19 +363,19 @@ pub(crate) fn execute(
     if input.parent_permission_mode.is_some_and(|mode| mode != runtime::PermissionMode::DangerFullAccess) {
         return Err(error("ledger worker launch cannot enforce this session's restricted permission mode"));
     }
-    if super::limited_by_its_file(&input) {
-        return Err(error("ledger worker launch cannot enforce the tools or permissions this agent's file sets; start it without agent, effort and worktree"));
+    if super::limited_by_its_file(&input) || handed_on.is_some_and(|handed_on| handed_on.agent_rules) {
+        return Err(error("ledger worker launch cannot enforce the tools or permissions an agent's file sets; start it without agent, effort and worktree"));
     }
     let door = availability::current().map_err(|why| error(format!("ledger launch unavailable: {why}")))?;
     let client = Client { program: door.program, run: None };
-    execute_with_client(input, client, parent, hooks)
+    execute_with_client(input, client, parent, handed_on)
 }
 
 fn execute_with_client(
     mut input: AgentInput,
     client: Client,
     parent: Option<&str>,
-    hooks: Option<&runtime::RuntimeHookConfig>,
+    handed_on: Option<&crate::HandedOn>,
 ) -> Result<AgentOutput, ToolError> {
     input.launch.selected = true;
     let mut launch = input.launch.clone();
@@ -394,7 +397,7 @@ fn execute_with_client(
             spawn_with_worktree_policy(&client, &launch, model, job, worktree_explicit)
         },
         parent,
-        hooks,
+        handed_on,
     )
 }
 
@@ -487,6 +490,7 @@ fn start_and_watch(
     worktree_explicit: bool,
 ) {
     let _registration = super::spawn::pane_worker_registration(&job);
+    fire_hook(&job, runtime::HookEvent::SubagentStart, "running", None, None);
     let (launch, started) = match start_worker(client, launch, model.as_deref(), &task, &prompt, &job.manifest.agent_id) {
         Ok(receipt) => (launch.clone(), Ok(receipt)),
         Err(failure)
@@ -769,12 +773,22 @@ fn heed_stops_from_attempt(attempt: &Value, client: &Client, seat: &Seat, manife
 fn prepare_completion(job: &AgentJob, report: Report) -> Result<AgentCompletion, ToolError> {
     super::manifest::persist_agent_terminal_state(&job.manifest, report.status, report.result.as_deref(), report.failure.clone())?;
     let held = super::manifest::load_agent_manifest_from_scanned_path(std::path::Path::new(&job.manifest.manifest_file))?;
+    // The ledger counts neither the worker's tools nor its tokens; the time is on the record.
+    let run = super::spawn::run_from_manifest(&held, 0);
     Ok(AgentCompletion { agent_id: job.manifest.agent_id.clone(), name: job.manifest.name.clone(),
         status: held.status, result: report.result, structured: report.structured,
-        error: report.failure.or(held.error), run: core_types::helper_run::HelperRun::default() })
+        error: report.failure.or(held.error), run })
 }
 
+/// The person's hook for a helper that starts or ends, with the words every other road gives it.
+fn fire_hook(job: &AgentJob, event: runtime::HookEvent, status: &str, result: Option<&str>, failure: Option<&str>) {
+    let _ = runtime::HookRunner::new(job.handed_on.hooks.clone())
+        .run_lifecycle_event(event, &super::agent_runtime::subagent_hook_context(job, status, result, failure));
+}
+
+/// Every way a started worker's helper ends comes through here once.
 fn notify(job: &AgentJob, completion: AgentCompletion) {
+    fire_hook(job, runtime::HookEvent::SubagentStop, &completion.status, completion.result.as_deref(), completion.error.as_deref());
     super::completion::notify_agent_completion(completion,
         Some(job.manifest.run_generation), Some(PathBuf::from(&job.manifest.manifest_file)));
 }

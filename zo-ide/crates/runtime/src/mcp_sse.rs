@@ -16,15 +16,15 @@ use tokio::sync::Mutex;
 
 use crate::mcp_client::McpRemoteTransport;
 use crate::mcp_http_common::{
-    InboundBuffer, apply_headers_with_auth, build_http_client, read_bounded_body,
-    resolve_headers_helper, select_jsonrpc_response_frame,
+    CONNECT_TIMEOUT, InboundBuffer, apply_headers, broken_stream, build_http_client, read_bounded_body,
+    resolve_headers_helper, select_jsonrpc_response_frame, send_signed_in, sign_in_hint, sign_in_name,
 };
 use crate::mcp_limits::guard_mcp_read_growth;
 use crate::mcp_stdio::{
     InboundEvent, JsonRpcId, JsonRpcRequest, JsonRpcResponse, McpInitializeParams,
     McpInitializeResult, McpListResourcesParams, McpListResourcesResult, McpListToolsParams,
     McpListToolsResult, McpReadResourceParams, McpReadResourceResult, McpToolCallParams,
-    McpToolCallResult, inbound_event_for_notification,
+    McpToolCallResult, inbound_event_for_notification, notification_message,
 };
 
 /// An active SSE connection to a remote MCP server.
@@ -36,8 +36,8 @@ use crate::mcp_stdio::{
 /// 4. Responses arrive either as SSE `message` events or as HTTP response bodies.
 #[derive(Debug)]
 pub struct McpSseProcess {
-    /// Base URL of the SSE server (the original connection URL).
-    base_url: String,
+    /// The address in the settings: the one an OAuth token is kept for.
+    url: String,
     /// POST endpoint for sending JSON-RPC messages, discovered from the SSE stream.
     message_endpoint: String,
     /// HTTP client used for all requests.
@@ -84,27 +84,26 @@ impl McpSseProcess {
     ) -> io::Result<Self> {
         // Merge statically-configured headers with any extras from the helper script.
         let mut merged_headers = transport.headers.clone();
-        let helper_headers = resolve_headers_helper(transport.headers_helper.as_deref(), false)?;
+        let helper_headers = resolve_headers_helper(transport.headers_helper.as_deref(), false).await?;
         merged_headers.extend(helper_headers);
 
         let client = build_http_client(&merged_headers)?;
+        let auth_server_name = sign_in_name(auth_server_name, &merged_headers);
 
-        let mut request = client.get(&transport.url);
-        request = apply_headers_with_auth(request, &merged_headers, auth_server_name.as_deref());
-        request = request.header("Accept", "text/event-stream");
-
-        let mut response = request
-            .send()
+        let request = || {
+            apply_headers(client.get(&transport.url), &merged_headers).header("Accept", "text/event-stream")
+        };
+        let mut response = send_signed_in(request, auth_server_name.as_deref(), &transport.url)
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e))?;
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionRefused, e.without_url()))?;
 
         if !response.status().is_success() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionRefused,
                 format!(
-                    "SSE connection to {} failed with status {}",
-                    transport.url,
-                    response.status()
+                    "SSE connection failed with status {}{}",
+                    response.status(),
+                    sign_in_hint(response.status(), auth_server_name.as_deref())
                 ),
             ));
         }
@@ -112,8 +111,8 @@ impl McpSseProcess {
         // Read the event stream incrementally and stop at the first `endpoint`
         // event. Reading the whole body with `.text()` would block until the
         // server closes the connection — but an SSE stream is long-lived by
-        // design (it stays open for server→client messages), so a standard
-        // server would only finish connecting after the request timeout fired.
+        // design (it stays open for server→client messages), so connecting to
+        // a standard server would never finish.
         // The leftover `buffer` (bytes after the endpoint event) and the live
         // `response` are kept so later responses can be read off the stream.
         let mut buffer = String::new();
@@ -134,7 +133,7 @@ impl McpSseProcess {
             match response
                 .chunk()
                 .await
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.without_url()))?
             {
                 Some(chunk) => {
                     guard_mcp_read_growth(buffer.len(), chunk.len(), "SSE endpoint discovery")?;
@@ -143,17 +142,14 @@ impl McpSseProcess {
                 None => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!(
-                            "SSE stream from {} ended before an endpoint event",
-                            transport.url
-                        ),
+                        "SSE stream ended before an endpoint event",
                     ));
                 }
             }
         };
 
         Ok(Self {
-            base_url: transport.url.clone(),
+            url: transport.url.clone(),
             message_endpoint,
             client,
             headers: merged_headers,
@@ -180,23 +176,7 @@ impl McpSseProcess {
         let body = serde_json::to_vec(&request)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        let mut http_request = self.client.post(&self.message_endpoint);
-        http_request = self.apply_auth(http_request);
-        http_request = http_request.header("Content-Type", "application/json");
-
-        let response = http_request
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
-
-        if !response.status().is_success() {
-            return Err(io::Error::other(format!(
-                "SSE POST to {} for {method} failed with status {}",
-                self.message_endpoint,
-                response.status()
-            )));
-        }
+        let response = self.post(&body, &format!("for {method}")).await?;
 
         // A classic SSE server (2024-11-05) returns an empty 202 and delivers
         // the response as a `message` event on the GET stream. A Streamable-style
@@ -275,11 +255,7 @@ impl McpSseProcess {
                 }
                 return Ok(rpc_response);
             }
-            match response
-                .chunk()
-                .await
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-            {
+            match response.chunk().await.map_err(broken_stream)? {
                 Some(chunk) => {
                     guard_mcp_read_growth(buffer.len(), chunk.len(), "SSE event")?;
                     push_utf8_lossy(buffer, pending, &chunk);
@@ -288,8 +264,7 @@ impl McpSseProcess {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         format!(
-                            "SSE stream from {} closed before a {method} response to {expected_id:?}",
-                            self.base_url
+                            "SSE stream closed before a {method} response to {expected_id:?}"
                         ),
                     ));
                 }
@@ -307,31 +282,38 @@ impl McpSseProcess {
     }
 
     /// Send a JSON-RPC notification (no `id`, no response expected).
-    pub async fn send_notification(&self, method: &str) -> io::Result<()> {
-        let notification = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method
-        });
-        let body = serde_json::to_vec(&notification)
+    pub async fn send_notification(
+        &self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> io::Result<()> {
+        let body = serde_json::to_vec(&notification_message(method, params))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
-        let mut http_request = self.client.post(&self.message_endpoint);
-        http_request = self.apply_auth(http_request);
-        http_request = http_request.header("Content-Type", "application/json");
+        self.post(&body, &format!("notification {method}")).await.map(drop)
+    }
 
-        let response = http_request
-            .body(body)
-            .send()
+    /// POST one message, signed in. `what` it is stands in the error of a
+    /// refused one.
+    async fn post(&self, body: &[u8], what: &str) -> io::Result<reqwest::Response> {
+        let server_name = self.auth_server_name.as_deref();
+        let request = || {
+            apply_headers(self.client.post(&self.message_endpoint), &self.headers)
+                .header("Content-Type", "application/json")
+                .body(body.to_vec())
+        };
+        let response = send_signed_in(request, server_name, &self.url)
             .await
-            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+            .map_err(broken_stream)?;
 
         if !response.status().is_success() {
             return Err(io::Error::other(format!(
-                "SSE POST notification {method} failed with status {}",
-                response.status()
+                "SSE POST {what} failed with status {}{}",
+                response.status(),
+                sign_in_hint(response.status(), server_name)
             )));
         }
-        Ok(())
+        Ok(response)
     }
 
     /// MCP `tools/list`.
@@ -381,19 +363,6 @@ impl McpSseProcess {
     #[must_use]
     pub fn message_endpoint(&self) -> &str {
         &self.message_endpoint
-    }
-
-    /// Returns the base SSE URL.
-    #[must_use]
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
-    /// Apply this connection's headers plus, for an OAuth-authenticated server,
-    /// the current `Authorization: Bearer` token. The single point every POST
-    /// routes through, so a request can never silently skip auth.
-    fn apply_auth(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        apply_headers_with_auth(builder, &self.headers, self.auth_server_name.as_deref())
     }
 
     /// Drain inbound events captured off the GET stream since the last poll.
@@ -531,10 +500,7 @@ fn resolve_endpoint_url(base_url: &str, endpoint: &str) -> io::Result<String> {
         if !base_origin.eq_ignore_ascii_case(endpoint_origin) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!(
-                    "SSE endpoint redirect to different origin is not allowed: \
-                     base={base_origin}, endpoint={endpoint_origin}"
-                ),
+                "SSE endpoint redirect to different origin is not allowed",
             ));
         }
         return Ok(endpoint.to_string());
@@ -561,11 +527,16 @@ pub async fn connect_mcp_sse(
     transport: &McpRemoteTransport,
     auth_server_name: Option<String>,
 ) -> io::Result<McpSseProcess> {
-    McpSseProcess::connect(transport, auth_server_name).await
+    let connecting = McpSseProcess::connect(transport, auth_server_name);
+    tokio::time::timeout(CONNECT_TIMEOUT, connecting)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SSE connect timed out"))?
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -643,7 +614,7 @@ mod tests {
     async fn connect_returns_endpoint_without_waiting_for_stream_close() {
         // Regression: an SSE stream is long-lived. `connect` must read the
         // `endpoint` event incrementally and return, not block on `.text()`
-        // until the server closes the connection (or the request timeout fires).
+        // until the server closes the connection.
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
@@ -888,6 +859,200 @@ mod tests {
             arguments: Some(serde_json::json!({})),
             meta: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_connection_older_than_a_minute_still_answers_a_call() {
+        // The answer comes on the event stream, which has been open since
+        // `connect`: a limit on that whole response ends the connection.
+        use tokio::io::AsyncWriteExt;
+
+        let Some((addr, server)) =
+            serve_sse_post_reply(|mut get_stream, mut post_stream, id| async move {
+                post_stream
+                    .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .expect("write 202");
+                let response = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "content": [{ "type": "text", "text": "late" }], "isError": false }
+                });
+                get_stream
+                    .write_all(format!("event: message\ndata: {response}\n\n").as_bytes())
+                    .await
+                    .expect("write response");
+                // Hold both connections until the test ends.
+                std::future::pending::<()>().await;
+            })
+            .await
+        else {
+            return;
+        };
+        let process = connect_to(addr).await;
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+
+        let call = process
+            .call_tool(JsonRpcId::Number(8), echo_params())
+            .await
+            .expect("the stream outlives a minute");
+        assert_eq!(
+            call.result.expect("call result").content[0].data["text"],
+            serde_json::json!("late")
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_connection_lost_during_a_call_is_not_a_bad_answer() {
+        // The manager takes `InvalidData` for an answer it cannot read, and
+        // then does not tell the model that the tool may have run.
+        use tokio::io::AsyncWriteExt;
+
+        // The event stream is reset after the request was accepted.
+        let Some((addr, server)) = serve_sse_post_reply(|get_stream, mut post_stream, _id| async move {
+            post_stream
+                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("write 202");
+            get_stream.set_zero_linger().expect("reset on close");
+            drop(get_stream);
+            std::future::pending::<()>().await;
+        })
+        .await
+        else {
+            return;
+        };
+        let error = connect_to(addr)
+            .await
+            .call_tool(JsonRpcId::Number(9), echo_params())
+            .await
+            .expect_err("the event stream is gone");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "event stream: {error}");
+        server.abort();
+
+        // The reply to the POST stops in the middle.
+        let Some((addr, server)) = serve_sse_post_reply(|_get, mut post_stream, _id| async move {
+            post_stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+                .await
+                .expect("write half a reply");
+        })
+        .await
+        else {
+            return;
+        };
+        let error = connect_to(addr)
+            .await
+            .call_tool(JsonRpcId::Number(10), echo_params())
+            .await
+            .expect_err("the reply is cut short");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "POST reply: {error}");
+        server.abort();
+    }
+
+    /// The address of a server can hold a key, and the model reads the error
+    /// of a failed call: no failure says it.
+    #[tokio::test]
+    async fn a_failed_connection_does_not_say_the_servers_address() {
+        use tokio::io::AsyncWriteExt;
+
+        // The request is refused; the event stream ends before the answer.
+        for reply in ["500 Internal Server Error", "202 Accepted"] {
+            let Some((addr, server)) = serve_sse_post_reply(move |_get, mut post_stream, _id| async move {
+                post_stream
+                    .write_all(format!("HTTP/1.1 {reply}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+                    .await
+                    .expect("write the reply");
+            })
+            .await
+            else {
+                return;
+            };
+            let process = connect_to(addr).await;
+            let error = process
+                .call_tool(JsonRpcId::Number(11), echo_params())
+                .await
+                .expect_err("the call fails");
+            assert!(!error.to_string().contains(&addr.to_string()), "{reply}: {error}");
+
+            // The listener ended with the server's task.
+            server.await.expect("the server's one answer");
+            let transport = McpRemoteTransport {
+                url: format!("http://{addr}/sse?token=key"),
+                headers: BTreeMap::new(),
+                headers_helper: None,
+                auth: crate::mcp_client::McpClientAuth::None,
+            };
+            let error = McpSseProcess::connect(&transport, None).await.expect_err("nobody listens");
+            assert!(!error.to_string().contains(&addr.to_string()), "{error}");
+        }
+    }
+
+    /// A headers command that never ends is given up at the limit of the
+    /// connection it holds up. The clock stands still but for that limit.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_headers_command_that_hangs_is_given_up() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let command = std::env::temp_dir().join(format!("zo-hanging-headers-{}", std::process::id()));
+        std::fs::write(&command, "#!/bin/sh\nsleep 3\n").expect("write the command");
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).expect("make it run");
+        let transport = McpRemoteTransport {
+            url: "http://127.0.0.1:9/sse".to_string(),
+            headers: BTreeMap::new(),
+            headers_helper: Some(command.to_string_lossy().into_owned()),
+            auth: crate::mcp_client::McpClientAuth::None,
+        };
+        let error = connect_mcp_sse(&transport, None).await.expect_err("the command hangs");
+        let _ = std::fs::remove_file(&command);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_names_its_endpoint_is_given_up() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("skipping SSE test: listener bind not permitted here");
+                return;
+            }
+            Err(error) => panic!("bind: {error}"),
+        };
+        let addr = listener.local_addr().expect("addr");
+        let connecting = tokio::spawn(async move {
+            let transport = McpRemoteTransport {
+                url: format!("http://{addr}/sse"),
+                headers: BTreeMap::new(),
+                headers_helper: None,
+                auth: crate::mcp_client::McpClientAuth::None,
+            };
+            connect_mcp_sse(&transport, None).await.map(drop)
+        });
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request).await;
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+            .await
+            .expect("write the head");
+
+        // With nothing left to do, a paused clock runs on to the next limit;
+        // the hour stands for a connect that has none.
+        tokio::time::pause();
+        let given_up = tokio::time::timeout(Duration::from_secs(3_600), connecting)
+            .await
+            .expect("connecting has a limit")
+            .expect("the connecting task ends")
+            .expect_err("a silent server is not a connection");
+        assert_eq!(given_up.kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

@@ -127,13 +127,12 @@ mod tests {
             ..Default::default()
         };
         let mut cost = AgentUsageCost { requests: 2, unreported_requests: 2, ..Default::default() };
-        let first = "claude-sonnet-4-6";
-        let second = "claude-opus-4-6";
-        cost.record_usage(first, &sample, true);
-        cost.record_usage(second, &sample, true);
-        let price = |model| sample.estimate_cost_usd_with_pricing(core_types::pricing_for_model(model).unwrap()).total_cost_usd();
-        assert!((cost.estimated_cost_usd - price(first) - price(second)).abs() < 1e-12);
-        assert!((cost.estimated_cost_usd - 2.0 * price(second)).abs() > 1e-6);
+        cost.record_usage("claude-sonnet-4-6", &sample, true);
+        cost.record_usage("claude-opus-4-6", &sample, true);
+        // Input, output, cache write and cache read, each at its model's own rate.
+        let sonnet = 3_000.0 + 7_500.0 + 750.0 + 30.0;
+        let opus = 5_000.0 + 12_500.0 + 1_250.0 + 50.0;
+        assert!((cost.estimated_cost_usd - (sonnet + opus) / 1_000_000.0).abs() < 1e-12);
         assert_eq!(cost.unreported_requests, 0);
     }
 

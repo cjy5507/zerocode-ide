@@ -13,6 +13,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use runtime::message_stream::SystemLevel;
 
 use super::ansi::{Line, Span};
+use super::btw::Aside;
 use super::footer_hints::{INDENT, SEPARATOR};
 use super::mention::{KEY_ESC, KEY_LEFT, KEY_RIGHT};
 use super::wrap::wrap_line;
@@ -112,12 +113,13 @@ pub enum Outcome {
     Close,
 }
 
-/// A scrollable footer page for F2 or a local diagnostic.
+/// A scrollable footer page for F2, a local diagnostic or a side answer.
 #[derive(Debug)]
 pub struct Viewer {
     pages: Pages,
     drawn: Vec<Line>,
-    drawn_for: Option<(usize, usize, usize, usize)>,
+    /// Width, rows, page, offset and how much of a side answer had come.
+    drawn_for: Option<(usize, usize, usize, usize, usize)>,
     current: usize,
     offset: usize,
     page: usize,
@@ -128,6 +130,7 @@ pub struct Viewer {
 enum Pages {
     Warnings(Vec<Entry>),
     Report { title: &'static str, text: String },
+    Aside(Aside),
 }
 
 impl Viewer {
@@ -138,6 +141,17 @@ impl Viewer {
 
     pub(super) fn report(title: &'static str, text: String) -> Self {
         Self::with_pages(Pages::Report { title, text })
+    }
+
+    pub(super) fn aside(aside: Aside) -> Self {
+        Self::with_pages(Pages::Aside(aside))
+    }
+
+    /// Whether the page changes without a key: a side answer is still coming,
+    /// or some of it came after the page was last laid out.
+    pub(super) fn moves(&self) -> bool {
+        let Pages::Aside(aside) = &self.pages else { return false };
+        aside.is_answering() || self.drawn_for.is_none_or(|(.., came)| came != aside.len())
     }
 
     fn with_pages(pages: Pages) -> Self {
@@ -184,22 +198,24 @@ impl Viewer {
         Outcome::Handled
     }
 
-    /// Rewrap only after a resize or a move. A steady footer borrows these rows.
+    /// Rewrap only after a resize, a move or more of a side answer. A steady
+    /// footer borrows these rows.
     pub(super) fn layout(&mut self, width: usize, max_rows: usize) {
         let rows = VIEWER_ROWS.min(max_rows);
-        if self.drawn_for == Some((width, rows, self.current, self.offset)) { return; }
+        let came = if let Pages::Aside(aside) = &self.pages { aside.len() } else { 0 };
+        if self.drawn_for == Some((width, rows, self.current, self.offset, came)) { return; }
         let inner = width.saturating_sub(2 * INDENT.len()).max(1);
+        let plain = |text: &str| text.lines().map(Line::from_text).collect::<Vec<_>>();
         let (title, details) = match &self.pages {
-            Pages::Report { title, text } => ((*title).to_string(), text.as_str()),
+            Pages::Report { title, text } => ((*title).to_string(), plain(text)),
             Pages::Warnings(entries) => entries.get(self.current).map_or_else(
-                || (TITLE.to_string(), EMPTY),
-                |entry| (format!("{TITLE}{SEPARATOR}{} of {}{SEPARATOR}{}", self.current + 1, entries.len(), entry.source.label()), entry.details.as_str()),
+                || (TITLE.to_string(), plain(EMPTY)),
+                |entry| (format!("{TITLE}{SEPARATOR}{} of {}{SEPARATOR}{}", self.current + 1, entries.len(), entry.source.label()), plain(&entry.details)),
             ),
+            Pages::Aside(aside) => (aside.title().to_string(), aside.lines(inner)),
         };
-        let body: Vec<Line> = details
-            .lines()
-            .flat_map(|line| wrap_line(&Line::from_text(line), inner, &Span::raw("")))
-            .collect();
+        let body: Vec<Line> =
+            details.iter().flat_map(|line| wrap_line(line, inner, &Span::raw(""))).collect();
         let page = rows.saturating_sub(VIEWER_CHROME_ROWS);
         self.page = page.max(1);
         self.max_offset = body.len().saturating_sub(page);
@@ -214,13 +230,13 @@ impl Viewer {
         lines.resize(rows.saturating_sub(1), Line::empty());
         let footer = match &self.pages {
             Pages::Warnings(_) => Self::footer(inner),
-            Pages::Report { .. } if self.max_offset > 0 => hint_items(&[(KEY_ESC, "close"), (KEY_DOWN, SCROLL)]),
-            Pages::Report { .. } => hint_items(&[(KEY_ESC, "close")]),
+            Pages::Report { .. } | Pages::Aside(_) if self.max_offset > 0 => hint_items(&[(KEY_ESC, "close"), (KEY_DOWN, SCROLL)]),
+            Pages::Report { .. } | Pages::Aside(_) => hint_items(&[(KEY_ESC, "close")]),
         };
         lines.push(indented(footer));
         lines.truncate(rows);
         self.drawn = lines.into_iter().map(|line| line.truncated(width)).collect();
-        self.drawn_for = Some((width, rows, self.current, self.offset));
+        self.drawn_for = Some((width, rows, self.current, self.offset, came));
     }
 
     pub(super) fn rows(&self) -> &[Line] { &self.drawn }

@@ -63,14 +63,14 @@ pub use file_tools::sniff_image_mime;
 pub use tool_digest::{configure_tool_digest, ToolDigestMode, TOOL_DIGEST_ENV};
 pub use codegraph_tools::{codegraph_cache_path, prune_old_codegraph_caches_under};
 pub use aliases::canonical_tool_name;
-pub use bash_redirect::{dedicated_read_for, redirect_note, redirected_read, DedicatedRead};
+pub use bash_redirect::{dedicated_read_for, DedicatedRead};
 pub use computer_tools::COMPUTER_SHIM;
 pub use artifacts::{ARTIFACT_STORE_ENV, PROJECT_ARTIFACTS_DIR};
 pub use artifacts::{
     prune_artifact_files_in, prune_artifact_stores_under, read_artifact, working_folder_artifact_store,
 };
 pub use context::{
-    ForkSource, HelperModel, SubagentIdentity, ToolContext, TurnAgentPolicy, UserQuestionChannel,
+    ForkSource, HandedOn, HelperModel, SubagentIdentity, ToolContext, TurnAgentPolicy, UserQuestionChannel,
 };
 pub use dispatch::{
     bound_tool_error, bound_tool_error_text, bound_tool_output_text, enforce_permission_check,
@@ -119,7 +119,6 @@ pub use misc_tools::{
 pub use misc_tools::{
     mark_session_process, registry_locator_for, store_root_for, AgentRegistry, RegistryRecord,
 };
-pub use misc_tools::{stranded_proposed_skills, ProposedSkill};
 pub use misc_tools::{live_pane_children, PaneChildChannel};
 pub use misc_tools::{
     send_agent_message_for_session, AgentSendOutcome,
@@ -157,8 +156,8 @@ pub use misc_tools::push_notification::{
 pub use registry::{
     deferred_tool_manifest_section, deferred_tool_manifest_section_for, harness_tool_set,
     is_hidden_legacy_alias, ledger_reachable, mvp_tool_specs, prompt_names_advisor,
-    GlobalToolRegistry, RuntimeToolDefinition, ToggleableTool, ToggleableToolSource,
-    ToolManifestEntry, ToolOffer, ToolReach, ToolRegistry, ToolSource, ToolSpec, ADVISOR_HOOK,
+    GlobalToolRegistry, RuntimeToolDefinition, ToolManifestEntry, ToolOffer, ToolReach,
+    ToolRegistry, ToolSource, ToolSpec, ADVISOR_HOOK, FORMER_SKILL_TOOL,
 };
 pub use workflow_tools::request_foreground_workflow_cancel;
 pub use workspace_checkpoint::{

@@ -69,14 +69,9 @@ pub const HEADER_DWELL: Duration = Duration::from_secs(3);
 /// How long after a request leaves the marks look names the wait
 /// ([`Status::name_the_wait_after`]): long enough that a model which answers
 /// at once never shows the phrase, short enough that a turn waiting on one
-/// says so before it reads as stopped.
+/// says so before it reads as stopped. The footer names the key that sends a
+/// command to the background after the same time.
 pub const WAIT_NAMED_AFTER: Duration = Duration::from_secs(2);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusDetailsCapitalization {
-    CapitalizeFirst,
-    Preserve,
-}
 
 /// 진행 중 표시. `header` 는 shimmer 가 훑는 글자다.
 #[derive(Debug, Clone)]
@@ -508,23 +503,13 @@ impl Status {
             .or_else(|| self.phase_activity())
     }
 
-    pub fn set_details(
-        &mut self,
-        details: impl IntoIterator<Item = String>,
-        capitalization: StatusDetailsCapitalization,
-    ) {
+    pub fn set_details(&mut self, details: impl IntoIterator<Item = String>) {
         self.names_helpers = false;
         self.details = details
             .into_iter()
             .filter_map(|detail| {
                 let detail = detail.trim_start();
-                if detail.is_empty() {
-                    return None;
-                }
-                Some(match capitalization {
-                    StatusDetailsCapitalization::CapitalizeFirst => capitalize_first(detail),
-                    StatusDetailsCapitalization::Preserve => detail.to_string(),
-                })
+                (!detail.is_empty()).then(|| detail.to_string())
             })
             .collect();
     }
@@ -695,14 +680,6 @@ impl Status {
         }
         rows
     }
-}
-
-fn capitalize_first(text: &str) -> String {
-    let mut chars = text.chars();
-    let Some(first) = chars.next() else {
-        return String::new();
-    };
-    first.to_uppercase().chain(chars).collect()
 }
 
 /// 번호 선택 다이얼로그 — 권한·질문·신뢰 게이트가 모두 이 문법을 쓴다.
@@ -1266,8 +1243,10 @@ fn selection_rows(
         }
         lines
     };
+    // A cursor past the rows stands on none of them: the list shows its top.
+    let shown = if selected < rows.len() { selected } else { 0 };
     let mut visible = budget.max(1).min(rows.len());
-    let mut start = selected
+    let mut start = shown
         .saturating_sub(visible.saturating_sub(1))
         .min(rows.len().saturating_sub(visible));
     // The budget is LINES on screen, and a row whose description wraps is
@@ -1276,7 +1255,7 @@ fn selection_rows(
     // alone may still exceed the budget, and then it is shown whole.
     let mut lines: Vec<Vec<Line>> = (start..start + visible).map(render).collect();
     while visible > 1 && lines.iter().map(Vec::len).sum::<usize>() > budget.max(1) {
-        if start + visible - 1 > selected {
+        if start + visible - 1 > shown {
             lines.pop();
         } else {
             lines.remove(0);
@@ -2469,9 +2448,10 @@ fn build_start_page(frame: &Frame<'_>, page: &super::start::StartPage, focus: Co
         frame.effort_tier,
         frame.max_rows.saturating_sub(around),
     );
-    let where_row = match frame.status_line {
-        Some(custom) => custom_footer(custom, frame.permission, column),
-        None => footer(
+    let where_row = match (frame.composer.search_line(column), frame.status_line) {
+        (Some(search), _) => search,
+        (None, Some(custom)) => custom_footer(custom, frame.permission, column),
+        (None, None) => footer(
             frame.model,
             frame.effort,
             frame.model_note,
@@ -2827,7 +2807,12 @@ fn rows_under_the_composer(frame: &Frame<'_>, focus: Color, core_above: usize, t
         // row one is the model/cwd footer and row two holds the mode's hints
         // (and any warnings/background badges).
         under.push(footer_row(frame));
-        under.push(super::footer_hints::hint_row(frame.hints, frame.width));
+        under.push(
+            frame
+                .composer
+                .search_line(frame.width)
+                .unwrap_or_else(|| super::footer_hints::hint_row(frame.hints, frame.width)),
+        );
         if matches!(
             frame.hints.mode,
             super::footer_hints::HintMode::Empty
@@ -2902,40 +2887,27 @@ fn clip_newest(active: &[Line], budget: usize, skipped: usize) -> Vec<Line> {
     lines
 }
 
-/// The keep-list of slash commands — the `?` card's last section
+/// Where a row of [`shortcut_card`] starts its words: one cell past the
+/// longest call.
+pub const COMMAND_COLUMN: usize = 22;
+
+/// The keep-list of slash commands in the words the popup shows, and the two
+/// prefixes that are no command — the `?` card's last section
 /// ([`super::shortcuts::card`]), where codex prints `/keymap customize`.
 #[must_use]
 pub fn shortcut_card() -> Vec<String> {
-    let catalog_row = |command: crate::slash::Slash| format!("{:<22}{}", command.name(), command.description());
-    vec![
-        "/model [alias]        switch model — no alias opens the model + effort picker".to_string(),
-        "/permissions <mode>   read-only · workspace-write · danger-full-access".to_string(),
-        "/plan off|on          approve the plan · back to plan mode".to_string(),
-        format!("/fast                 {}", super::fast::COMMAND_DESCRIPTION),
-        format!("/thinking             {}", super::strings::THINKING_COMMAND_DESCRIPTION),
-        "/theme [name]         choose zo's color theme — no name opens the picker".to_string(),
-        "/new [name]           start a new chat — optional name".to_string(),
-        "/resume [id]          resume a saved chat — no id opens the picker".to_string(),
-        "/find [text]          search saved conversation and tool output".to_string(),
-        "/diff                 review this turn’s recorded file changes".to_string(),
-        "/fork [name]          fork this chat into independent saved history".to_string(),
-        "/rename <name>        rename this saved chat".to_string(),
-        "/export <new-file>    export this chat as JSONL".to_string(),
-        "/copy                 copy the last answer as markdown".to_string(),
-        "/compact [focus]      compact the conversation".to_string(),
-        "/rewind [list|N|turn] preview recovery · list checkpoints · legacy file restore".to_string(),
-        "/goal [command]       persistent goal · bounded autonomous gates · read-only without --allow-writes unless Full Access".to_string(),
-        "/loop [command]       bounded count · interval · file-watch loops · read-only without --allow-writes unless Full Access".to_string(),
-        "/status               model · permissions · effort · session · context".to_string(),
-        "/context              what fills the context window · when it compacts".to_string(),
-        catalog_row(crate::slash::Slash::Harness),
-        catalog_row(crate::slash::Slash::Result),
-        "/warnings             this conversation's warnings, one page each (F2 too)".to_string(),
-        "/help                 this list          /exit  quit (Ctrl-D too)".to_string(),
-        "/clear [name]         clear terminal + start a new chat".to_string(),
-        "//text                send a literal leading slash".to_string(),
-        "@name                 mention a file, skill or vault page — ↑↓ pick · tab/enter insert · esc close".to_string(),
-    ]
+    let row = |call: &str, words: &str| format!("{call:<COMMAND_COLUMN$}{words}");
+    crate::slash::Slash::CATALOG
+        .iter()
+        .map(|command| {
+            let call = format!("{} {}", command.name(), command.arguments());
+            row(call.trim_end(), command.description())
+        })
+        .chain([
+            row("//text", "send a literal leading slash"),
+            row("@name", "mention a file, skill or vault page · tab/enter inserts"),
+        ])
+        .collect()
 }
 
 /// 집 폴더(`HOME`) 아래의 cwd 는 `~/…` 로 줄이고, 그 밖의 경로는 그대로 둔다 —
@@ -2970,7 +2942,7 @@ mod tests {
 
     use super::{
         build, footer, footer_location, palette, selection_rows, shortcut_card, Dialog, Frame,
-        Picker, PickerRow, Status, StatusDetailsCapitalization,
+        Picker, PickerRow, Status,
     };
     use crate::tui::ansi::{Color, Line, Style};
     use crate::tui::composer::Composer;
@@ -3191,7 +3163,7 @@ mod tests {
 
         let mut status = Status::working(Duration::from_secs(3));
         let mut running_empty = frame(&composer, Some(&status));
-        running_empty.hints.mode = HintMode::Running { live_details: false };
+        running_empty.hints.mode = HintMode::Running { live_details: false, to_background: false };
         let rows = plain(&running_empty);
         assert!(rows[rows.len() - 1].contains("esc stop"), "{rows:#?}");
         assert_eq!(rows[rows.len() - 2], idle[last - 1], "the model row stays visible while running: {rows:#?}");
@@ -3208,7 +3180,7 @@ mod tests {
 
         // The working row and what hangs under it wear the look's marks.
         assert_eq!(status.line(60).plain(), "✻ Working (3s · esc to interrupt)");
-        status.set_details(["cargo test parser".to_string()], StatusDetailsCapitalization::Preserve);
+        status.set_details(["cargo test parser".to_string()]);
         assert_eq!(status.detail_lines(60)[0].plain(), "  ⎿ cargo test parser");
         // The steps an open fold has taken stand beside the clock.
         status.set_steps(7);
@@ -3322,7 +3294,7 @@ mod tests {
         let status = Status::working(Duration::from_secs(7));
         let mut s3 = frame(&empty, Some(&status));
         s3.width = 80;
-        s3.hints.mode = HintMode::Running { live_details: false };
+        s3.hints.mode = HintMode::Running { live_details: false, to_background: false };
         let r3 = render_plain(&s3);
 
         let live = vec![
@@ -3357,7 +3329,7 @@ mod tests {
         let mut s4 = frame(&empty, Some(&status));
         s4.width = 80;
         s4.max_height = 36;
-        s4.hints.mode = HintMode::Running { live_details: false };
+        s4.hints.mode = HintMode::Running { live_details: false, to_background: false };
         s4.hints.running_agents = 2;
         s4.hints.running_shells = 1;
         s4.live_tasks = &live;
@@ -3469,7 +3441,6 @@ mod tests {
                 "✓ survey",
             ]
             .map(String::from),
-            StatusDetailsCapitalization::Preserve,
         );
         status.names_helpers = true;
         let composer = Composer::new();
@@ -3479,7 +3450,7 @@ mod tests {
             f.max_rows = height;
             f.max_height = height;
             if status.is_some() {
-                f.hints.mode = HintMode::Running { live_details: false };
+                f.hints.mode = HintMode::Running { live_details: false, to_background: false };
             }
             f.tail_owns_slot = tail_owns_slot;
             f.live_tasks = &live;
@@ -3596,7 +3567,7 @@ mod tests {
         status.set_details([
             "scout · reading src/lib.rs · 12s".to_string(),
             "reviewer · thinking · 9s".to_string(),
-        ], StatusDetailsCapitalization::Preserve);
+        ]);
         let (rows, _) = build(&frame(&composer, Some(&status)));
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
         assert_eq!(plain[2], format!("{}scout · reading src/lib.rs · 12s", crate::tui::style::glyphs().result_first));
@@ -3609,7 +3580,6 @@ mod tests {
         let mut status = Status::working(Duration::from_secs(3));
         status.set_details(
             (1..=5).map(|number| format!("agent-{number}")),
-            StatusDetailsCapitalization::Preserve,
         );
         let (rows, _) = build(&frame(&composer, Some(&status)));
         let plain: Vec<String> = rows.iter().map(Line::plain).collect();
@@ -3677,23 +3647,11 @@ mod tests {
         let mut status = Status::working(Duration::ZERO);
         status.set_details(
             ["alpha bravo charlie delta".to_string()],
-            StatusDetailsCapitalization::Preserve,
         );
 
         let plain: Vec<String> = status.detail_lines(14).iter().map(Line::plain).collect();
 
         assert_eq!(plain, [format!("{}alpha", crate::tui::style::glyphs().result_first).as_str(), "    bravo", "    charlie…"]);
-    }
-
-    #[test]
-    fn status_detail_capitalization_is_a_surface_policy() {
-        let mut status = Status::working(Duration::ZERO);
-        status.set_details(
-            ["reading src/lib.rs".to_string()],
-            StatusDetailsCapitalization::CapitalizeFirst,
-        );
-
-        assert_eq!(status.details, ["Reading src/lib.rs"]);
     }
 
     #[test]
@@ -4275,14 +4233,13 @@ mod tests {
 
     #[test]
     fn the_shortcut_card_covers_the_keep_list() {
-        let card = shortcut_card().join("\n");
-        // 목록은 카탈로그에서 읽는다 — 카드와 keep-list 가 갈라지면 여기서 잡힌다.
+        let rows = shortcut_card();
+        let card = rows.join("\n");
+        // 줄마다 팝업과 같은 말을 쓰고, 부르는 꼴이 설명 칸을 넘지 않는다.
         for command in crate::slash::Slash::CATALOG {
-            assert!(
-                card.contains(command.name()),
-                "missing {} in {card}",
-                command.name()
-            );
+            let row = rows.iter().find(|row| row.split(' ').next() == Some(command.name()));
+            let words = row.and_then(|row| row.get(super::COMMAND_COLUMN..));
+            assert_eq!(words, Some(command.description()), "{} in {card}", command.name());
         }
         assert!(card.contains("//"), "the escape hatch is missing: {card}");
         assert!(!card.contains("/effort"), "the card still offers /effort: {card}");
@@ -4903,7 +4860,7 @@ mod footer_mark_tests {
     fn footer_keeps_plain_model_style_without_rainbow_rgb() {
         let line = footer(
             "example-model",
-            "smart → xhigh",
+            "smart → high",
             None,
             "/tmp",
             80,
@@ -4915,7 +4872,7 @@ mod footer_mark_tests {
             None,
             Some(EffortTier::Smart.caret_span()),
         );
-        assert_eq!(line.plain(), "  example-model ◆ smart → xhigh · /tmp");
+        assert_eq!(line.plain(), "  example-model ◆ smart → high · /tmp");
         let model_span = line
             .spans
             .iter()
@@ -4924,7 +4881,7 @@ mod footer_mark_tests {
         let effort_span = line
             .spans
             .iter()
-            .find(|span| span.text == " smart → xhigh")
+            .find(|span| span.text == " smart → high")
             .expect("effort span");
         assert_eq!(effort_span.style, model_span.style);
 

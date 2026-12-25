@@ -7,7 +7,6 @@
 //!   [`run_workflow`], and the production [`LiveBackend`] that binds the engine
 //!   to zo's live agent primitives (`execute_agent` + `wait_for_agent_completions`).
 
-mod auto_lanes;
 mod cache;
 // `pub(crate)`: Phase 4 verdict widening reuses the engine's existing
 // verdict-attribution recorder (`engine::attribution`) and structured-verdict
@@ -56,7 +55,7 @@ Prompt tokens: {item}, {index}, {input}. An optional `schema` (JSON schema) make
 `budget`:{max_agents} caps total agents; `synthesize`:{prompt} runs a final agent over all results ({all}). \
 Outside graph mode, a phase may set `repeat`:{max_rounds, until} to re-run itself with prior rounds' results substituted as {seen}: `until` is \"fixed\" (always max_rounds), \"no_new\" (stop once a round adds no new `dedup_by` result — loop-until-dry), or {\"command_green\":{\"command\":\"cargo test\"}} (stop once that shell command exits 0, else run max_rounds — the implement→test→repeat-until-green loop; the command runs in the working tree). \
 `mode` is \"phases\" (default), \"pipeline\", or \"graph\": phases run sequentially behind a barrier (items within a phase run in parallel); pipeline streams each first-phase item through all later phases as an independent chain (stage k receives that item's stage k-1 result as {item}, no cross-item barrier). \
-`isolation` is \"none\" (default) or \"worktree\" (each agent runs in its own git worktree so parallel editors never clobber each other); with \"worktree\" set `apply`:\"sequential\" to merge every agent's diff back into the working tree (git apply --3way, in spawn order) — the default \"none\" discards the isolated changes (read/analysis fan-out). \
+`isolation` is \"none\" (default) or \"worktree\" (each agent runs in its own git worktree so parallel editors never clobber each other); with \"worktree\" set `apply`:\"sequential\" to merge every agent's diff back into the working tree (git apply --3way, in spawn order) — the default \"none\" leaves changes in worktrees (read/analysis fan-out). \
 For an implementation request big enough to warrant a workflow at all (multiple files or subsystems — one file or one module is direct solo work, not a workflow), build an efficient implement→verify pipeline: the `implement` agent starts with the required file inspection and local planning, actually edits files (use isolation \"worktree\"+apply \"sequential\" only when several edit in parallel; otherwise the default \"none\" edits the working tree directly), then a `verify` phase with `repeat`:{until:{command_green:{command:\"<your test command>\"}}} — produce real changes and prove they pass, never an analysis-only summary. Tell the verifier to run the requested comprehensive suite once when it passes; repeat the identical suite only after a fix or an inconclusive/unstable result. For one dependent implementation lane, do not add a standalone analysis phase; reserve one for an artifact consumed by multiple implementers. Do not set `synthesize` for a single implement→verify chain because the structured report already returns both results; synthesize only when merging multiple independent or competing outputs. \
 Use this for multi-stage work; use SpawnMultiAgent for a single flat fan-out. \
 Author a workflow only for dependent multi-phase work at real scale — a whole-repo refactor, a multi-subsystem migration, an audit the user asked to make exhaustive — never for a bounded fix, a routine question, or a document. Documentation and prose take direct writing with at most one review pass, not a workflow or a repair loop around subjective prose criteria.";
@@ -363,7 +362,8 @@ pub(crate) fn run_workflow(
     parent_model: Option<&str>,
     parent_model_pinned: bool,
     helper_model: Option<crate::HelperModel>,
-    hook_config: &runtime::RuntimeHookConfig,
+    named_model: Option<&'static str>,
+    handed_on: &crate::HandedOn,
     parent_session_id: Option<&str>,
     registry: Option<std::sync::Arc<crate::misc_tools::AgentRegistry>>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
@@ -416,6 +416,9 @@ pub(crate) fn run_workflow(
     // Verification-command runner for `repeat.until = "command_green"`: runs the
     // command in the main working tree. Declared before `opts` so it outlives
     // the borrow; harmless (never invoked) unless a phase declares command_green.
+    // The main conversation has judged the `Workflow` call, not the commands in it.
+    let rules = PermissionEnforcer::new(handed_on.rules());
+    let permission_enforcer = permission_enforcer.or(Some(&rules));
     let check = |command: &str| {
         run_check_command(command, parent_permission_mode, permission_enforcer)
     };
@@ -450,6 +453,7 @@ pub(crate) fn run_workflow(
         parent_model: parent_model.map(str::to_string),
         parent_model_pinned,
         helper_model,
+        named_model,
         parent_session_id: parent_session_id.map(str::to_string),
         registry,
         // Smuggled by the runtime dispatcher into this call's execution input
@@ -459,7 +463,7 @@ pub(crate) fn run_workflow(
             .and_then(Value::as_str)
             .map(str::to_owned),
         mcp_passthrough,
-        hook_config: hook_config.clone(),
+        handed_on: handed_on.clone(),
         parent_permission_mode,
         attempts: std::collections::HashMap::new(),
     };
@@ -815,6 +819,9 @@ struct LiveBackend {
     /// Explicitly chosen session-default helper model from the foreground
     /// [`crate::ToolContext`], applied to unpinned workflow agents when set.
     helper_model: Option<crate::HelperModel>,
+    /// The model the person named in the turn that made this call. It runs
+    /// every agent the spec gives no model.
+    named_model: Option<&'static str>,
     /// Foreground session id stamped onto workflow-spawned agent manifests so
     /// HUD/detail views do not show agents from another chat in the same cwd.
     parent_session_id: Option<String>,
@@ -830,11 +837,9 @@ struct LiveBackend {
     /// they advertise and dispatch the session's MCP tools (mirroring
     /// `parent_session_id`/`tool_call_id` above).
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
-    /// Parent runtime's hook config, inherited by every workflow agent so
-    /// SubagentStart/Stop and tool hooks fire for them exactly like for
-    /// `Agent`/`SpawnMultiAgent` spawns (this was the one spawn path that
-    /// silently dropped hooks).
-    hook_config: runtime::RuntimeHookConfig,
+    /// What the session hands on to every workflow agent, exactly like to
+    /// an `Agent`/`SpawnMultiAgent` helper.
+    handed_on: crate::HandedOn,
     /// Parent's active permission mode, stamped onto every workflow agent so
     /// the spawn clamp applies to engine-spawned agents exactly like
     /// `Agent`/`SpawnMultiAgent` spawns.
@@ -1176,6 +1181,9 @@ fn apply_smart_model_to_workflow_agent(
 
 impl AgentBackend for LiveBackend {
     fn spawn(&mut self, mut input: AgentInput) -> Result<String, ToolError> {
+        // The helper of a step is held to the rules about `Agent`, as every helper is.
+        let helper = json!({ "subagent_type": input.subagent_type });
+        crate::dispatch::enforce_permission_check(&PermissionEnforcer::new(self.handed_on.rules()), "Agent", &helper)?;
         input.parent_session_id.clone_from(&self.parent_session_id);
         input.registry.clone_from(&self.registry);
         input.parent_permission_mode = self.parent_permission_mode;
@@ -1187,10 +1195,14 @@ impl AgentBackend for LiveBackend {
             self.helper_model.as_ref(),
             &mut input,
         );
+        // A step's own model stays: a workflow can have one model check another.
+        if input.model.as_deref().is_none_or(|model| model.trim().is_empty()) {
+            crate::misc_tools::run_on_the_named_model(&mut input, self.named_model);
+        }
         crate::misc_tools::execute_agent_with_parent_model_and_hooks(
             input,
             self.parent_model.as_deref(),
-            Some(&self.hook_config),
+            Some(&self.handed_on),
         )
         .map(|output| {
             self.attempts.insert(output.agent_id.clone(), output.run_generation);
@@ -1919,9 +1931,32 @@ mod tests {
         LiveBackend {
             attempts: HashMap::new(), parent_model: None, parent_model_pinned: false,
             helper_model: None,
+            named_model: None,
             parent_session_id: None, registry: Some(registry), tool_call_id: None,
-            mcp_passthrough: None, hook_config: runtime::RuntimeHookConfig::default(),
+            mcp_passthrough: None, handed_on: crate::HandedOn::default(),
             parent_permission_mode: Some(PermissionMode::ReadOnly),
+        }
+    }
+
+    /// `Agent` rules hold for the helper of a step. No step of a refused type starts,
+    /// and none the person wants to be asked about: nobody can be asked in a workflow.
+    #[test]
+    fn a_step_starts_no_helper_the_rules_refuse() {
+        let rule = || vec!["Agent(Explore)".to_string()];
+        for (word, rules) in [
+            ("deny", runtime::RuntimePermissionRuleConfig::new(Vec::new(), rule(), Vec::new())),
+            ("ask", runtime::RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), rule())),
+        ] {
+            let mut backend = readonly_backend(crate::misc_tools::AgentRegistry::unowned_from_cwd());
+            backend.handed_on.permission_rules = vec![(std::path::PathBuf::from("."), rules)];
+            let step = json!({ "description": "look", "prompt": "look at a.rs", "subagent_type": "Explore" });
+            let refused = backend.spawn(serde_json::from_value(step).expect("a step"));
+            let Err(ToolError::PermissionDenied { tool, reason }) = refused else {
+                panic!("{word}: {refused:?}");
+            };
+            assert_eq!(tool, "Agent");
+            assert!(reason.contains("Agent(Explore)"), "{word}: {reason}");
+            assert!(backend.attempts.is_empty(), "{word}");
         }
     }
 
@@ -1978,12 +2013,13 @@ mod tests {
         let backend = LiveBackend {
             parent_model_pinned: false,
             helper_model: None,
+            named_model: None,
             parent_model: None,
             parent_session_id: None,
             registry: None,
             tool_call_id: None,
             mcp_passthrough: None,
-            hook_config: runtime::RuntimeHookConfig::default(),
+            handed_on: crate::HandedOn::default(),
             parent_permission_mode: None,
             attempts: std::collections::HashMap::new(),
         };

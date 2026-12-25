@@ -35,7 +35,6 @@ mod mcp_client;
 pub mod mcp_references;
 pub mod mcp_http;
 pub mod mcp_http_common;
-pub mod mcp_lifecycle_hardened;
 mod mcp_limits;
 pub mod mcp_oauth;
 pub mod mcp_tool_listings;
@@ -129,9 +128,7 @@ pub use compact::{
     LocalSummarizer, MicrocompactEvent, SummaryShape, COMPACTION_SYSTEM_PROMPT,
     MICROCOMPACT_IMAGE_PLACEHOLDER, MICROCOMPACT_PLACEHOLDER,
 };
-pub use zerocode_core::compact_diff::{
-    CompactDiffHunk, CompactDiffLine, CompactDiffLineKind, compact_line_diff,
-};
+pub use zerocode_core::compact_diff::{compact_line_diff, CompactDiffLineKind};
 pub use config::{
     conventional_config_home, default_config_home, durable_traces_armed, jev_ledger_dir,
     judgment_evidence_dir,
@@ -145,7 +142,7 @@ pub use config::{
     McpWebSocketServerConfig, OAuthConfig, ResolvedPermissionMode, RuntimeConfig,
     RuntimeFeatureConfig, RuntimeHookConfig, RuntimePermissionRuleConfig, RuntimePluginConfig,
     RuntimeSecondBrainConfig, ScopedMcpServerConfig, UntrustedMcpServer,
-    TRUSTED_MCP_SERVERS_FILE, ZO_SETTINGS_SCHEMA_NAME,
+    TRUSTED_MCP_SERVERS_FILE,
     narrow_broad_allow_always_rules, take_allow_always_narrow_notice, AllowAlwaysNarrowing,
     take_allow_always_session_only_notice,
     NarrowedRule,
@@ -159,6 +156,7 @@ pub use config::{
     RECORDED_LOCAL_FILES,
 };
 pub use conversation::{adjustable_mode_skip, is_fan_out_tool, SteeringObserver, SteeringQueue, WindowNotices};
+pub use conversation::{NoSideQuestion, SentRequest, SideAnswer, SideQuestion};
 pub use conversation::{
     step_questions, step_request, step_state, EffortStep,
     RungMove, StepAsk, StepAskContext, StepBatch, StepDecision, StepEffortConfig,
@@ -169,6 +167,10 @@ pub use conversation::{
 };
 pub use conversation::{
     AgentNotification, AgentNotificationInbox, AgentNotificationKind,
+};
+pub use conversation::{
+    network_reaches, network_wait_is_off, NETWORK_WAIT_CEILING, NETWORK_WAIT_INITIAL_BACKOFF,
+    NETWORK_WAIT_MAX_BACKOFF,
 };
 pub use conversation::{
     auto_compaction_tail_budget, auto_compaction_threshold_for_model, auto_compaction_threshold_from_env, bash_result_exited_zero, MICROCOMPACT_MIN_OUTPUT_BYTES,
@@ -202,11 +204,10 @@ pub use convert_messages::{
 pub use picture_budget::{
     PictureBudget, PictureShedPlan, KEEP_NEWEST_PICTURES, SHED_START_PERCENT, SHED_STEP_PERCENT,
 };
-pub use core_types::{format_usd, pricing_for_model};
 pub use core_types::{
     ContentBlock, ConversationMessage, IncrementalSseParser, JsonError, JsonValue,
     LaneEvent, LaneEventName, LaneEventStatus, LaneFailureClass, MemoryEntry,
-    MemoryHit, MemoryRetriever, MessageRole, ModelPricing, OutputTokensDetails, Session,
+    MemoryHit, MemoryRetriever, MessageRole, OutputTokensDetails, Session,
     SessionCompaction, SessionError, SessionFork, SseEvent, TokenUsage, UsageTracker,
 };
 pub use file_ops::{
@@ -219,7 +220,7 @@ pub use file_ops::process_alive_from_probe;
 pub use file_read_registry::{FileFreshness, FileReadRegistry};
 pub use verified_state::{VerifiedStateEvent, VerifiedStateLedger};
 pub use hooks::{
-    HookAbortOrigin, HookAbortSignal, HookEvent, HookProgressEvent, HookProgressReporter,
+    HookAbortOrigin, HookAbortSignal, HookEvent,
     HookRunResult, HookRunner,
 };
 pub use mcp::{mcp_tool_name, mcp_tool_prefix, normalize_name_for_mcp};
@@ -231,9 +232,6 @@ pub use mcp_http::{connect_mcp_http, McpHttpProcess};
 pub use mcp_references::{
     is_reference_name, resolve_reference_name, LaunchReferenceKeys, ReferenceKeys, ReferenceMiss,
     ReferenceSource,
-};
-pub use mcp_lifecycle_hardened::{
-    McpDegradedReport, McpErrorSurface, McpFailedServer, McpLifecyclePhase,
 };
 pub use mcp_sse::{connect_mcp_sse, McpSseProcess};
 pub use mcp_stdio::{
@@ -299,7 +297,7 @@ pub use oauth::{
     OpenAiOAuthTokens, PkceChallengeMethod, PkceCodePair,
 };
 pub use permissions::{
-    normalize_tool_name, rule_tool_names, PermissionContext, PermissionMode, PermissionOutcome,
+    address_fetched, normalize_tool_name, rule_tool_names, PermissionContext, PermissionMode, PermissionOutcome,
     PermissionOverride, PermissionPolicy, PermissionPromptDecision, PermissionPrompter,
     PermissionRequest, ReadOnlyHold, RuleToolName, TemporaryAllowGrant,
 };

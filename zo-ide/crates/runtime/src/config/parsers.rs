@@ -46,6 +46,7 @@ pub(crate) mod mcp_keys {
     pub const COMMAND: &str = "command";
     pub const ARGS: &str = "args";
     pub const ENV: &str = "env";
+    /// Stdio and remote: the limit of one tool call.
     pub const TOOL_CALL_TIMEOUT_MS: &str = "toolCallTimeoutMs";
     /// Remote (http/sse/ws) and the managed proxy.
     pub const URL: &str = "url";
@@ -633,6 +634,7 @@ pub(super) fn parse_mcp_server_config(
             headers: optional_string_map(object, mcp_keys::HEADERS, context)?.unwrap_or_default(),
             headers_helper: optional_string(object, mcp_keys::HEADERS_HELPER, context)?
                 .map(str::to_string),
+            tool_call_timeout_ms: optional_u64(object, mcp_keys::TOOL_CALL_TIMEOUT_MS, context)?,
         })),
         mcp_keys::SDK => Ok(McpServerConfig::Sdk(McpSdkServerConfig {
             name: expect_string(object, mcp_keys::NAME, context)?.to_string(),
@@ -673,6 +675,7 @@ pub(super) fn parse_mcp_remote_server_config(
         headers_helper: optional_string(object, mcp_keys::HEADERS_HELPER, context)?
             .map(str::to_string),
         oauth: parse_optional_mcp_oauth_config(object, context)?,
+        tool_call_timeout_ms: optional_u64(object, mcp_keys::TOOL_CALL_TIMEOUT_MS, context)?,
     })
 }
 

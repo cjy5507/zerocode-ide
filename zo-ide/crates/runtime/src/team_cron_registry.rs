@@ -187,7 +187,7 @@ pub fn shortest_gap_minutes(schedule: &str) -> Result<Option<u64>, String> {
     let mut fewest_days: Option<u64> = None;
     for day in 0..GAP_CYCLE_DAYS {
         let day_start = (GAP_CYCLE_FIRST_DAY + day) * SECONDS_PER_DAY;
-        if !cron_date_matches(&parsed, datetime_from_wall_secs(day_start)) {
+        if !cron_date_matches(&parsed, date_from_wall_secs(day_start)) {
             continue;
         }
         if let Some(before) = ran_on {
@@ -207,13 +207,12 @@ pub fn shortest_gap_minutes(schedule: &str) -> Result<Option<u64>, String> {
 
 /// Validate the deliberately small cron subset Zo currently registers.
 ///
-/// Automatic scheduler execution is not wired yet, so accepting arbitrary strings would
-/// create persistent records that the manual due runner cannot interpret safely. Keep
-/// this parse-only gate conservative: five Vixie-style fields with `*`, numeric
+/// An idle session fires what is registered ([`AUTOMATIC_SCHEDULER_NOTE`]), so
+/// a string it cannot read would stand as a record that never fires. Keep this
+/// gate conservative: five Vixie-style fields with `*`, numeric
 /// values, ranges, steps, comma lists, plus month/day names in the fields where
 /// cron traditionally supports them. Macros (for example `@daily`), seconds
-/// fields, and Quartz-only tokens can be added with an explicit migration when
-/// execution lands.
+/// fields, and Quartz-only tokens are refused.
 pub fn validate_cron_schedule(schedule: &str) -> Result<(), String> {
     let parsed = parse_cron_schedule(schedule)?;
     if !schedule_has_possible_calendar_date(&parsed) {
@@ -436,14 +435,7 @@ fn schedule_has_possible_calendar_date(parsed: &ParsedCronSchedule) -> bool {
         let mut weekday = day_of_week_from_civil_date(year, 1, 1);
         for month in 1..=12 {
             for day in 1..=days_in_month(year, month) {
-                let dt = CronDateTime {
-                    minute: *parsed.minute.values.iter().next().unwrap_or(&0),
-                    hour: *parsed.hour.values.iter().next().unwrap_or(&0),
-                    day,
-                    month,
-                    day_of_week: weekday,
-                };
-                if cron_date_matches(parsed, dt) {
+                if cron_date_matches(parsed, CronDate { day, month, day_of_week: weekday }) {
                     return true;
                 }
                 weekday = (weekday + 1) % 7;
@@ -498,30 +490,10 @@ pub struct CronDueEntry {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct CronDateTime {
-    minute: u32,
-    hour: u32,
+struct CronDate {
     day: u32,
     month: u32,
     day_of_week: u32,
-}
-
-/// Return whether the supported five-field cron schedule matches the minute of
-/// [`cron_zone`] that contains `timestamp`.
-pub fn cron_matches_timestamp(schedule: &str, timestamp: u64) -> Result<bool, String> {
-    cron_matches_timestamp_in_zone(schedule, timestamp, cron_zone().offset_secs)
-}
-
-/// [`cron_matches_timestamp`] against a pinned offset — what a fixture uses so
-/// its instants mean the same thing on every host.
-pub fn cron_matches_timestamp_in_zone(
-    schedule: &str,
-    timestamp: u64,
-    offset_secs: i64,
-) -> Result<bool, String> {
-    let parsed = parse_cron_schedule(schedule)?;
-    let wall = datetime_from_wall_secs(wall_secs(timestamp, offset_secs));
-    Ok(cron_matches_parsed_datetime(&parsed, wall))
 }
 
 /// The same instant counted from the zone's own epoch, so every calendar helper
@@ -536,15 +508,9 @@ fn instant_secs(wall: u64, offset_secs: i64) -> u64 {
     wall.saturating_add_signed(offset_secs.saturating_neg())
 }
 
-fn cron_matches_parsed_datetime(parsed: &ParsedCronSchedule, dt: CronDateTime) -> bool {
-    parsed.minute.contains(dt.minute)
-        && parsed.hour.contains(dt.hour)
-        && cron_date_matches(parsed, dt)
-}
-
-fn cron_date_matches(parsed: &ParsedCronSchedule, dt: CronDateTime) -> bool {
-    let day_of_month_matches = parsed.day_of_month.contains(dt.day);
-    let weekday_matches = parsed.day_of_week.contains(dt.day_of_week);
+fn cron_date_matches(parsed: &ParsedCronSchedule, date: CronDate) -> bool {
+    let day_of_month_matches = parsed.day_of_month.contains(date.day);
+    let weekday_matches = parsed.day_of_week.contains(date.day_of_week);
     let day_matches = if parsed.day_of_month.wildcard && parsed.day_of_week.wildcard {
         true
     } else if parsed.day_of_month.wildcard {
@@ -557,17 +523,13 @@ fn cron_date_matches(parsed: &ParsedCronSchedule, dt: CronDateTime) -> bool {
         day_of_month_matches || weekday_matches
     };
 
-    parsed.month.contains(dt.month) && day_matches
+    parsed.month.contains(date.month) && day_matches
 }
 
-/// Find the next minute of [`cron_zone`] strictly after `after_timestamp` that
-/// matches the supported cron schedule, as unix seconds. Returns `None` only if
-/// the bounded five-year search cannot find a match.
-pub fn next_due_at_after(schedule: &str, after_timestamp: u64) -> Result<Option<u64>, String> {
-    next_due_at_after_in_zone(schedule, after_timestamp, cron_zone().offset_secs)
-}
-
-/// [`next_due_at_after`] against a pinned offset.
+/// Find the next minute strictly after `after_timestamp` that matches the
+/// supported cron schedule on a clock `offset_secs` ahead of UTC, as unix
+/// seconds. Returns `None` only if the bounded five-year search cannot find a
+/// match.
 pub fn next_due_at_after_in_zone(
     schedule: &str,
     after_timestamp: u64,
@@ -589,7 +551,7 @@ fn next_due_at_on_or_after(
     let start_day = floor_to_day(start);
     for day_offset in 0..=MAX_NEXT_DUE_LOOKAHEAD_DAYS {
         let day_start = start_day.saturating_add(day_offset.saturating_mul(SECONDS_PER_DAY));
-        let date = datetime_from_wall_secs(day_start);
+        let date = date_from_wall_secs(day_start);
         if !cron_date_matches(&parsed, date) {
             continue;
         }
@@ -621,7 +583,7 @@ fn latest_due_at_between(
         if day_start < earliest_day {
             break;
         }
-        let date = datetime_from_wall_secs(day_start);
+        let date = date_from_wall_secs(day_start);
         if !cron_date_matches(&parsed, date) {
             continue;
         }
@@ -683,17 +645,11 @@ fn ceil_to_minute(timestamp: u64) -> u64 {
 }
 
 /// Split a wall-clock instant (seconds from the zone's own epoch, i.e. the
-/// output of [`wall_secs`]) into the fields a cron expression names.
-fn datetime_from_wall_secs(wall: u64) -> CronDateTime {
-    let total_minutes = wall / SECONDS_PER_MINUTE;
-    let minute = (total_minutes % 60) as u32;
-    let total_hours = total_minutes / 60;
-    let hour = u32::try_from(total_hours % 24).unwrap_or_default();
-    let days = i64::try_from(total_hours / 24).unwrap_or(i64::MAX);
+/// output of [`wall_secs`]) into the day fields a cron expression names.
+fn date_from_wall_secs(wall: u64) -> CronDate {
+    let days = i64::try_from(wall / SECONDS_PER_DAY).unwrap_or(i64::MAX);
     let (_year, month, day) = civil_from_days(days);
-    CronDateTime {
-        minute,
-        hour,
+    CronDate {
         day,
         month,
         day_of_week: day_of_week_from_unix_days(days),
@@ -1317,43 +1273,6 @@ impl CronRegistry {
         fold_persistence(result, persisted)
     }
 
-    /// Disable a cron entry without removing it.
-    pub fn disable(&self, cron_id: &str) -> Result<(), String> {
-        let mut inner = lock_recovered(&self.inner);
-        let (result, persisted) = self.commit_mutation_status(&mut inner, |inner| {
-            let rev = inner.bump_revision();
-            let entry = inner
-                .entries
-                .get_mut(cron_id)
-                .ok_or_else(|| format!("cron not found: {cron_id}"))?;
-            entry.enabled = false;
-            entry.updated_at = now_secs();
-            entry.rev = rev;
-            prune_crons(inner);
-            Ok(())
-        });
-        fold_persistence(result, persisted)
-    }
-
-    /// Record a cron run.
-    pub fn record_run(&self, cron_id: &str) -> Result<(), String> {
-        let mut inner = lock_recovered(&self.inner);
-        let (result, persisted) = self.commit_mutation_status(&mut inner, |inner| {
-            let rev = inner.bump_revision();
-            let entry = inner
-                .entries
-                .get_mut(cron_id)
-                .ok_or_else(|| format!("cron not found: {cron_id}"))?;
-            entry.last_run_at = Some(now_secs());
-            entry.run_count += 1;
-            entry.updated_at = now_secs();
-            entry.rev = rev;
-            prune_crons(inner);
-            Ok(())
-        });
-        fold_persistence(result, persisted)
-    }
-
     #[must_use]
     pub fn len(&self) -> usize {
         let inner = lock_recovered(&self.inner);
@@ -1524,6 +1443,19 @@ fn quarantine_invalid_crons_on_load(inner: &mut CronInner) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// What the registry does to a schedule it cannot read or settle: the
+    /// entry stays and is never due.
+    fn disable(registry: &CronRegistry, cron_id: &str) {
+        let mut inner = lock_recovered(&registry.inner);
+        registry.commit_mutation(&mut inner, |inner| {
+            let rev = inner.bump_revision();
+            let entry = inner.entries.get_mut(cron_id).expect("the cron is registered");
+            entry.enabled = false;
+            entry.rev = rev;
+            prune_crons(inner);
+        });
+    }
 
     fn graph_snapshot() -> serde_json::Value {
         serde_json::json!({"spec":{
@@ -1742,27 +1674,31 @@ mod tests {
         const EST: i64 = -5 * 3_600;
         let monday_9am = 1_704_099_600; // 2024-01-01T09:00:00Z, Monday.
         let sunday_midnight = 1_704_585_600; // 2024-01-07T00:00:00Z, Sunday.
+        let matches = |schedule: &str, instant: u64, offset_secs: i64| {
+            next_due_at_after_in_zone(schedule, instant - SECONDS_PER_MINUTE, offset_secs).unwrap()
+                == Some(instant)
+        };
 
         // Vixie: both day fields restricted → either may match.
-        assert!(cron_matches_timestamp_in_zone("0 9 * JAN MON-FRI", monday_9am, UTC).unwrap());
-        assert!(!cron_matches_timestamp_in_zone("1 9 * JAN MON-FRI", monday_9am, UTC).unwrap());
-        assert!(cron_matches_timestamp_in_zone("0 0 * * 0", sunday_midnight, UTC).unwrap());
-        assert!(cron_matches_timestamp_in_zone("0 0 * * 7", sunday_midnight, UTC).unwrap());
-        assert!(cron_matches_timestamp_in_zone("0 9 1 * TUE", monday_9am, UTC).unwrap());
-        assert!(!cron_matches_timestamp_in_zone("0 9 2 * TUE", monday_9am, UTC).unwrap());
+        assert!(matches("0 9 * JAN MON-FRI", monday_9am, UTC));
+        assert!(!matches("1 9 * JAN MON-FRI", monday_9am, UTC));
+        assert!(matches("0 0 * * 0", sunday_midnight, UTC));
+        assert!(matches("0 0 * * 7", sunday_midnight, UTC));
+        assert!(matches("0 9 1 * TUE", monday_9am, UTC));
+        assert!(!matches("0 9 2 * TUE", monday_9am, UTC));
 
         // The zone, not the instant, decides which hour the expression names.
-        assert!(!cron_matches_timestamp_in_zone("0 9 * JAN MON-FRI", monday_9am, KST).unwrap());
-        assert!(cron_matches_timestamp_in_zone("0 18 * JAN MON-FRI", monday_9am, KST).unwrap());
+        assert!(!matches("0 9 * JAN MON-FRI", monday_9am, KST));
+        assert!(matches("0 18 * JAN MON-FRI", monday_9am, KST));
         // 2024-01-07T00:00:00Z is already Sunday 09:00 in Seoul, and the day
         // field has to move with the hour.
-        assert!(!cron_matches_timestamp_in_zone("0 0 * * 0", sunday_midnight, KST).unwrap());
-        assert!(cron_matches_timestamp_in_zone("0 9 * * 0", sunday_midnight, KST).unwrap());
+        assert!(!matches("0 0 * * 0", sunday_midnight, KST));
+        assert!(matches("0 9 * * 0", sunday_midnight, KST));
         // West of UTC the wall clock is still on the previous day: that instant
         // is Saturday 19:00 on the 6th in New York, so the Sunday expression
         // must not match and the Saturday one must.
-        assert!(!cron_matches_timestamp_in_zone("0 0 * * 0", sunday_midnight, EST).unwrap());
-        assert!(cron_matches_timestamp_in_zone("0 19 6 JAN SAT", sunday_midnight, EST).unwrap());
+        assert!(!matches("0 0 * * 0", sunday_midnight, EST));
+        assert!(matches("0 19 6 JAN SAT", sunday_midnight, EST));
     }
 
     /// The red of t-2904: a person writes the wall clock they read off their
@@ -1819,7 +1755,7 @@ mod tests {
         );
 
         // The newly-created in-memory entry is newer than the fixed timestamp,
-        // so use the pure matcher above for historical timestamps and exercise
+        // so use the pure functions above for historical timestamps and exercise
         // registry idempotency at the current local minute.
         let now = now_secs();
         let due_this_minute = registry.due_at(now);
@@ -1848,7 +1784,7 @@ mod tests {
         let at_nine = cron("0 9 * JAN MON");
         let at_ten = cron("0 10 * JAN MON");
         let disabled = cron("0 9 * JAN MON");
-        registry.disable(&disabled).expect("disable cron");
+        disable(&registry, &disabled);
 
         let due = registry.due_at(five_past_nine);
         assert_eq!(due.len(), 1, "{due:?}");
@@ -1918,9 +1854,7 @@ mod tests {
         let c2 = registry
             .create("0 * * * *", "Task 2", None)
             .expect("create cron 2");
-        registry
-            .disable(&c1.cron_id)
-            .expect("disable should succeed");
+        disable(&registry, &c1.cron_id);
 
         let all = registry.list(false);
         assert_eq!(all.len(), 2);
@@ -1945,25 +1879,10 @@ mod tests {
     }
 
     #[test]
-    fn records_cron_runs() {
-        let registry = CronRegistry::new_in_memory();
-        let entry = registry
-            .create("*/5 * * * *", "Recurring", None)
-            .expect("create recurring cron");
-        registry.record_run(&entry.cron_id).unwrap();
-        registry.record_run(&entry.cron_id).unwrap();
-
-        let fetched = registry.get(&entry.cron_id).unwrap();
-        assert_eq!(fetched.run_count, 2);
-        assert!(fetched.last_run_at.is_some());
-    }
-
-    #[test]
     fn rejects_missing_cron_operations() {
         let registry = CronRegistry::new_in_memory();
         assert!(registry.delete("nonexistent").is_err());
-        assert!(registry.disable("nonexistent").is_err());
-        assert!(registry.record_run("nonexistent").is_err());
+        assert!(registry.record_due_run_at("nonexistent", now_secs()).is_err());
         assert!(registry.get("nonexistent").is_none());
     }
 
@@ -1980,7 +1899,7 @@ mod tests {
                 .create("0 * * * *", &format!("disabled {i}"), None)
                 .expect("create disabled cron");
             disabled_ids.push(cron.cron_id.clone());
-            registry.disable(&cron.cron_id).unwrap();
+            disable(&registry, &cron.cron_id);
         }
 
         assert!(registry.len() <= MAX_CRON_REGISTRY_ENTRIES);
@@ -2023,12 +1942,8 @@ mod tests {
         let second = registry
             .create("0 * * * *", "Task 2", None)
             .expect("create second cron");
-        registry
-            .disable(&first.cron_id)
-            .expect("disable should succeed");
-        registry
-            .disable(&second.cron_id)
-            .expect("disable should succeed");
+        disable(&registry, &first.cron_id);
+        disable(&registry, &second.cron_id);
 
         // when
         let enabled_only = registry.list(true);
@@ -2071,48 +1986,6 @@ mod tests {
         assert_eq!(registry.len(), 0);
         assert!(enabled_only.is_empty());
         assert!(all_entries.is_empty());
-    }
-
-    #[test]
-    fn cron_record_run_updates_timestamp_and_counter() {
-        // given
-        let registry = CronRegistry::new_in_memory();
-        let entry = registry
-            .create("*/5 * * * *", "Recurring", None)
-            .expect("create recurring cron");
-
-        // when
-        registry
-            .record_run(&entry.cron_id)
-            .expect("first run should succeed");
-        registry
-            .record_run(&entry.cron_id)
-            .expect("second run should succeed");
-        let fetched = registry.get(&entry.cron_id).expect("entry should exist");
-
-        // then
-        assert_eq!(fetched.run_count, 2);
-        assert!(fetched.last_run_at.is_some());
-        assert!(fetched.updated_at >= entry.updated_at);
-    }
-
-    #[test]
-    fn cron_disable_updates_timestamp() {
-        // given
-        let registry = CronRegistry::new_in_memory();
-        let entry = registry
-            .create("0 0 * * *", "Nightly", None)
-            .expect("create nightly cron");
-
-        // when
-        registry
-            .disable(&entry.cron_id)
-            .expect("disable should succeed");
-        let fetched = registry.get(&entry.cron_id).expect("entry should exist");
-
-        // then
-        assert!(!fetched.enabled);
-        assert!(fetched.updated_at >= entry.updated_at);
     }
 
     #[test]
@@ -2197,7 +2070,7 @@ mod tests {
             .create("*/10 * * * *", "Durable cron", Some("persisted"))
             .expect("create durable cron");
         registry
-            .record_run(&created.cron_id)
+            .record_due_run_at(&created.cron_id, now_secs())
             .expect("run should succeed");
 
         let restored = CronRegistry::with_persistence_path(Some(path.clone()));
@@ -2260,7 +2133,7 @@ mod tests {
             let created = registry
                 .create("*/5 * * * *", &format!("cron {i}"), None)
                 .expect("create cron");
-            registry.disable(&created.cron_id).expect("disable cron");
+            disable(&registry, &created.cron_id);
             ids.push(created.cron_id);
         }
         let pruned: Vec<String> = ids
@@ -2340,8 +2213,11 @@ mod tests {
         // and the merge tie-rule kept `self`, so B silently overwrote A. With
         // the lock-serialized rebase, B allocates its revision after merging A's
         // committed write, so the entry's revision strictly advances by two.
-        a.record_run(&entry.cron_id).expect("A record_run");
-        b.record_run(&entry.cron_id).expect("B record_run");
+        let due = now_secs();
+        assert!(a.record_due_run_at(&entry.cron_id, due).expect("A records its minute"));
+        assert!(b
+            .record_due_run_at(&entry.cron_id, due + SECONDS_PER_MINUTE)
+            .expect("B records the next"));
 
         let reloaded = CronRegistry::with_persistence_path(Some(path.clone()));
         let final_entry = reloaded.get(&entry.cron_id).expect("entry survives");
@@ -2353,7 +2229,7 @@ mod tests {
         // Both runs are accounted for rather than one being dropped.
         assert_eq!(
             final_entry.run_count, 2,
-            "a concurrent record_run was lost to a silent tie overwrite"
+            "a concurrent run was lost to a silent tie overwrite"
         );
 
         fs::remove_dir_all(root).expect("cleanup temp dir");
@@ -2434,7 +2310,7 @@ mod tests {
         );
         // A status-aware mutation surfaces the persistence failure.
         assert!(
-            reg.record_run(&created.cron_id).is_err(),
+            reg.record_due_run_at(&created.cron_id, now_secs()).is_err(),
             "a status-aware mutation must report the persistence failure as an error"
         );
         restore_registry_path(&path);

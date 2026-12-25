@@ -13,12 +13,19 @@
 
 use zerocode_core::shell_rule::kill::{KillCall, KillTarget, ProcessPattern};
 
+/// How many letters are read of a command and of the texts in it that run as
+/// well. Chosen, not measured: past it strings are nested in strings by the
+/// thousand.
+const MOST_LETTERS: usize = 1 << 20;
+
 /// One word of a statement, its quoting taken off. `listed` says it followed
-/// a comma, so it is one more value of the word before it (`-Id 1,2`).
+/// a comma, so it is one more value of the word before it (`-Id 1,2`), and
+/// `quoted` that it began with a quote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Word {
     text: String,
     listed: bool,
+    quoted: bool,
 }
 
 /// One statement, and whether a pipe feeds it the one before.
@@ -30,8 +37,12 @@ struct Statement {
 
 /// The calls `command` makes that end processes, as `PowerShell` runs it.
 pub(crate) fn kill_calls(command: &str) -> Vec<KillCall> {
-    let statements = statements(command);
+    let (statements, all) = statements(command);
     let mut calls = Vec::new();
+    if !all {
+        let written = "a command too deep to read".to_string();
+        calls.push(KillCall { targets: vec![KillTarget::Unknown(written.clone())], written });
+    }
     for (at, statement) in statements.iter().enumerate() {
         let Some(program) = statement.words.first() else {
             continue;
@@ -60,6 +71,14 @@ pub(crate) fn kill_calls(command: &str) -> Vec<KillCall> {
         });
     }
     calls
+}
+
+/// The words of each statement of `command`, the first the program it runs, and
+/// whether they are all of them.
+pub(crate) fn programs(command: &str) -> (Vec<Vec<String>>, bool) {
+    let (statements, all) = statements(command);
+    let words = |statement: Statement| statement.words.into_iter().map(|word| word.text).collect();
+    (statements.into_iter().map(words).collect(), all)
 }
 
 /// A program's name as `PowerShell` resolves it: the last part of a path,
@@ -299,31 +318,86 @@ fn taskkill_targets(args: &[Word]) -> Vec<KillTarget> {
 /// `command` cut into statements, as `PowerShell` reads it closely enough to
 /// find each statement's program: `;`, a newline, `|`, `&&`, `||`, the call
 /// operator `&`, and the brackets of a script block or a sub-expression end
-/// one; a `$( … )` inside a double-quoted string runs, so it is read as
-/// statements of its own; quotes, the backtick escape and comments are taken
-/// off.
-fn statements(command: &str) -> Vec<Statement> {
-    let mut reader = Reader {
-        chars: command.chars().collect(),
-        at: 0,
-        statements: vec![Statement::default()],
-        word: None,
-        listed: false,
+/// one; a `$( … )` inside a double-quoted string runs, and so does the text
+/// handed to an `Invoke-Expression`, so they are read as statements of their
+/// own; quotes, the backtick escape and comments are taken off. Whether all of it
+/// was read.
+fn statements(command: &str) -> (Vec<Statement>, bool) {
+    let mut texts = vec![command.to_string()];
+    let (mut read, mut letters) = (Vec::new(), 0);
+    while let Some(text) = texts.pop() {
+        letters += text.len();
+        if letters > MOST_LETTERS {
+            return (read, false);
+        }
+        let mut reader = Reader {
+            chars: text.chars().collect(),
+            at: 0,
+            statements: vec![Statement::default()],
+            word: None,
+            quoted: false,
+            listed: false,
+            inner: Vec::new(),
+        };
+        reader.read();
+        for mut statement in reader.statements {
+            statement.words.drain(..before_program(&statement.words));
+            texts.extend(script(&statement.words));
+            if !statement.words.is_empty() {
+                read.push(statement);
+            }
+        }
+        texts.append(&mut reader.inner);
+    }
+    (read, true)
+}
+
+/// How many of the `words` of a statement stand before the program it runs:
+/// `$out = git push`, `return git push`, `. ./a.ps1`.
+fn before_program(words: &[Word]) -> usize {
+    let first = words.first().filter(|word| !word.quoted).map_or("", |word| word.text.as_str());
+    let set = first.starts_with('$') && words.get(1).is_some_and(|word| word.text.ends_with('='));
+    match words.get(2) {
+        // A quoted text is a value, and runs nothing.
+        Some(value) if set && !value.quoted => 2,
+        _ => usize::from(first == "." || first.eq_ignore_ascii_case("return")),
+    }
+}
+
+/// The command line the `words` of a statement hand on to be run.
+fn script(words: &[Word]) -> Option<String> {
+    let (program, args) = words.split_first()?;
+    let behind = |is: &dyn Fn(&Word) -> bool| args.iter().position(is).map(|at| &args[at + 1..]);
+    let named = |word: &Word| !word.quoted && parameter(word).is_some();
+    let words: Vec<&Word> = match program_name(&program.text).as_str() {
+        "iex" | "invoke-expression" | "start-process" | "saps" | "start" => args.iter().filter(|word| !named(word)).collect(),
+        "pwsh" | "powershell" => behind(&|word| parameter(word).is_some_and(|(name, _)| names(&name, "command")))?.iter().collect(),
+        "cmd" => behind(&|word| ["/c", "/k"].contains(&word.text.to_lowercase().as_str()))?.iter().collect(),
+        _ => return None,
     };
-    reader.read(None);
-    reader.end_word();
-    reader.statements.retain(|statement| !statement.words.is_empty());
-    reader.statements
+    Some(words.iter().map(|word| word.text.as_str()).collect::<Vec<_>>().join(" "))
+}
+
+/// The quote `c` is to `PowerShell`, which takes the curly ones as well.
+fn quote(c: char) -> Option<char> {
+    match c {
+        '\'' | '\u{2018}'..='\u{201b}' => Some('\''),
+        '"' | '\u{201c}'..='\u{201e}' => Some('"'),
+        _ => None,
+    }
 }
 
 struct Reader {
     chars: Vec<char>,
     at: usize,
     statements: Vec<Statement>,
-    /// The word being read.
+    /// The word being read, and whether it began with a quote.
     word: Option<String>,
+    quoted: bool,
     /// Whether a comma came before the next word.
     listed: bool,
+    /// What the `$( … )` in double-quoted strings hold.
+    inner: Vec<String>,
 }
 
 impl Reader {
@@ -333,9 +407,9 @@ impl Reader {
 
     fn end_word(&mut self) {
         if let Some(text) = self.word.take() {
-            let listed = std::mem::take(&mut self.listed);
+            let (listed, quoted) = (std::mem::take(&mut self.listed), std::mem::take(&mut self.quoted));
             if let Some(statement) = self.statements.last_mut() {
-                statement.words.push(Word { text, listed });
+                statement.words.push(Word { text, listed, quoted });
             }
         }
     }
@@ -358,23 +432,22 @@ impl Reader {
         self.word.get_or_insert_with(String::new).push(c);
     }
 
-    /// Read until `close` (a sub-expression's `)`) or the end.
-    fn read(&mut self, close: Option<char>) {
-        let mut depth = 0usize;
+    /// Read to the end.
+    fn read(&mut self) {
         while let Some(c) = self.peek(0) {
             self.at += 1;
             match c {
-                c if close == Some(c) && depth == 0 => return,
-                '(' if close.is_some() => {
-                    depth += 1;
-                    self.end_statement(false);
+                '@' if self.opens_here_string() => self.string(true),
+                c if quote(c).is_some() => {
+                    self.at -= 1;
+                    self.string(false);
                 }
-                ')' if close.is_some() => {
-                    depth = depth.saturating_sub(1);
-                    self.end_statement(false);
+                // `$out=git push` is `$out = git push`.
+                '=' if self.sets_a_variable() => {
+                    self.end_word();
+                    self.push('=');
+                    self.end_word();
                 }
-                '\'' => self.single_quoted(),
-                '"' => self.double_quoted(),
                 '`' => {
                     if let Some(next) = self.peek(0) {
                         self.at += 1;
@@ -407,13 +480,7 @@ impl Reader {
                     self.end_word();
                     self.listed = true;
                 }
-                '$' if self.peek(0) == Some('(') => {
-                    self.at += 1;
-                    self.end_statement(false);
-                    self.read(Some(')'));
-                    self.end_statement(false);
-                }
-                '@' if self.peek(0) == Some('(') => {
+                '$' | '@' if self.peek(0) == Some('(') => {
                     self.at += 1;
                     self.end_statement(false);
                 }
@@ -421,69 +488,62 @@ impl Reader {
                 c => self.push(c),
             }
         }
+        self.end_word();
     }
 
-    fn single_quoted(&mut self) {
-        self.word.get_or_insert_with(String::new);
-        while let Some(c) = self.peek(0) {
-            self.at += 1;
-            if c == '\'' {
-                if self.peek(0) == Some('\'') {
-                    self.at += 1;
-                    self.push('\'');
-                    continue;
-                }
-                return;
-            }
-            self.push(c);
-        }
+    /// Whether the word being read is a variable that opens its statement.
+    fn sets_a_variable(&self) -> bool {
+        let first = self.statements.last().is_some_and(|statement| statement.words.is_empty());
+        first && !self.quoted && self.word.as_ref().is_some_and(|word| word.starts_with('$'))
     }
 
-    /// A double-quoted string: its text is one word, and each `$( … )` in it
-    /// is read as statements of its own after the one the string is in.
-    fn double_quoted(&mut self) {
+    /// Whether a quote and the end of the line follow: `@'` opens a string that
+    /// ends at a line that begins with `'@`.
+    fn opens_here_string(&self) -> bool {
+        let mut line = self.chars[self.at..].iter().take_while(|c| **c != '\n').skip(1);
+        self.peek(0).and_then(quote).is_some() && line.all(|c| c.is_whitespace())
+    }
+
+    /// A string from its quote on, `here` one of whole lines: its text is part of
+    /// one word, and each `$( … )` in a double-quoted one runs.
+    fn string(&mut self, here: bool) {
+        self.quoted |= self.word.is_none();
         self.word.get_or_insert_with(String::new);
-        let mut inner = Vec::new();
+        let own = self.peek(0).and_then(quote);
+        let ends = |c: Option<char>| c.and_then(quote) == own;
+        self.at += 1;
         while let Some(c) = self.peek(0) {
             self.at += 1;
             match c {
-                '"' if self.peek(0) == Some('"') => {
-                    self.at += 1;
-                    self.push('"');
+                '\n' if here && ends(self.peek(0)) && self.peek(1) == Some('@') => {
+                    self.at += 2;
+                    return;
                 }
-                '"' => break,
-                '`' => {
+                c if !here && ends(Some(c)) => {
+                    if !ends(self.peek(0)) {
+                        return;
+                    }
+                    self.at += 1;
+                    self.push(c);
+                }
+                '`' if own == Some('"') => {
                     if let Some(next) = self.peek(0) {
                         self.at += 1;
                         self.push(next);
                     }
                 }
-                '$' if self.peek(0) == Some('(') => {
-                    self.at += 1;
-                    let start = self.at;
-                    let mut depth = 1usize;
-                    while let Some(c) = self.peek(0) {
-                        self.at += 1;
-                        match c {
-                            '(' => depth += 1,
-                            ')' => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let end = self.at.saturating_sub(1).max(start);
-                    inner.push(self.chars[start..end].iter().collect::<String>());
+                '$' if own == Some('"') && self.peek(0) == Some('(') => {
+                    let mut depth = 0usize;
+                    let closes = |c: &char| {
+                        depth = if *c == '(' { depth + 1 } else { depth - usize::from(*c == ')') };
+                        depth == 0
+                    };
+                    let rest = &self.chars[self.at..];
+                    let end = rest.iter().position(closes).unwrap_or(rest.len());
+                    self.inner.push(rest[1..end].iter().collect());
+                    self.at += (end + 1).min(rest.len());
                 }
                 c => self.push(c),
-            }
-        }
-        for text in inner {
-            for statement in statements(&text) {
-                self.statements.insert(self.statements.len() - 1, statement);
             }
         }
     }
@@ -556,6 +616,45 @@ mod tests {
         assert_eq!(targets("if ($true) { Stop-Process -Id 500 }; echo done"), [KillTarget::Pid(500)]);
         assert_eq!(targets("& 'Stop-Process' -Id 500"), [KillTarget::Pid(500)]);
         assert!(matches!(targets("(Get-Process -Id 500).Kill()")[..], [KillTarget::Unknown(_)]));
+    }
+
+    #[test]
+    fn powershell_kill_calls_are_read_where_powershell_runs_them() {
+        for command in [
+            "$null = Stop-Process -Id 500",
+            "$out=Stop-Process -Id 500",
+            "return Stop-Process -Id 500",
+            ". Stop-Process -Id 500",
+            "iex 'Stop-Process -Id 500'",
+            "Invoke-Expression -Command \"Stop-Process -Id 500\"",
+            "pwsh -NoProfile -c \"Stop-Process -Id 500\"",
+            "powershell -Command Stop-Process -Id 500",
+            "cmd /c taskkill /PID 500",
+            "Start-Process taskkill -ArgumentList '/PID','500'",
+            "git commit -m @'\nit's done\n'@\nStop-Process -Id 500",
+            "git show stash@'{1}'; Stop-Process -Id 500",
+            "Write-Host @\"\nsay \"$(Stop-Process -Id 500)\"\n\"@",
+            "Write-Host \"a\u{201d}; Stop-Process -Id 500",
+            "Write-Host \"$(Write-Host \"$(Stop-Process -Id 500)\")\"",
+        ] {
+            assert_eq!(targets(command), [KillTarget::Pid(500)], "{command}");
+        }
+        for command in [
+            "$text = 'Stop-Process -Id 500'",
+            "git commit -m @'\nStop-Process -Id 500\n'@",
+            "Write-Host \"$(Get-Date\"",
+            "Write-Host \"$(\"",
+        ] {
+            assert_eq!(targets(command), [], "{command}");
+        }
+    }
+
+    #[test]
+    fn a_powershell_command_nested_by_the_thousand_is_asked_about() {
+        for open in ["$(", "(", "@(", "{"] {
+            assert_eq!(targets(&format!("{}Stop-Process -Id 500", open.repeat(100_000))), [KillTarget::Pid(500)], "{open}");
+        }
+        assert!(matches!(targets(&"\"$(".repeat(20_000))[..], [KillTarget::Unknown(_)]));
     }
 
     #[test]

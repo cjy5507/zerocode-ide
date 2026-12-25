@@ -27,6 +27,17 @@ pub const START_TIPS: [(&str, &str); 4] = [
     (super::keymap::KEY_SHORTCUTS, "shortcuts"),
 ];
 
+/// How the answer to a slash command nobody has begins.
+pub const UNRECOGNIZED_COMMAND: &str = "Unrecognized command";
+/// Codex's answer to a slash command nobody has.
+#[must_use]
+pub fn unrecognized_command(name: &str) -> String {
+    format!("{UNRECOGNIZED_COMMAND} '/{name}'. Type \"/\" for a list of supported commands.")
+}
+/// `/fast` on a model that serves no priority tier: the command is listed in
+/// `/help` whatever the model is, so it is not called unrecognized.
+pub const NO_FAST_MODE: &str = "this model has no fast mode";
+
 /// The words under an `AskUserQuestion` question, one per key — Claude Code
 /// 2.1.345's (t-174220 명세 H9). [`super::question::tips`] lays them out.
 pub const QUESTION_NAVIGATE: &str = "↑/↓ to navigate";
@@ -60,23 +71,28 @@ pub const SHORTCUT_PASTE_IMAGE: &str = "Paste image";
 pub const SHORTCUT_SHOW: &str = "Show shortcuts";
 pub const SHORTCUT_QUIT: &str = "Quit";
 pub const SHORTCUT_INTERRUPT: &str = "Interrupt";
+pub const SHORTCUT_BACKGROUND: &str = "Command to background";
 pub const SHORTCUT_REDRAW: &str = "Redraw screen";
 pub const SHORTCUT_STASH: &str = "Stash / restore draft";
+pub const SHORTCUT_SEARCH: &str = "Search past prompts";
 pub const SHORTCUT_COPY: &str = "Copy last answer";
 pub const SHORTCUT_EFFORT_DOWN: &str = "Lower effort";
 pub const SHORTCUT_EFFORT_UP: &str = "Raise effort";
 pub const SHORTCUT_THINKING: &str = "Cycle thinking";
-pub const SHORTCUT_FIND: &str = "Search saved history";
-pub const SHORTCUT_DIFF: &str = "Review changes";
-pub const SHORTCUT_REWIND: &str = "Recover a turn";
 pub const SHORTCUT_SCROLL: &str = "Scroll";
 pub const SHORTCUT_TRANSCRIPT_ENDS: &str = "Top / latest";
 
 pub const RUNNING_STOP: &str = " stop";
+pub const NOTHING_FOR_THE_BACKGROUND: &str = "what runs now cannot move to the background";
+pub const RUNNING_BACKGROUND: &str = " background";
 pub const RUNNING_DETAILS: &str = " details";
 pub const RUNNING_FOLD: &str = " fold";
 pub const RUNNING_TRANSCRIPT: &str = " transcript";
 pub const RUNNING_SHORTCUTS: &str = " shortcuts";
+pub const SEARCH_LABEL: &str = "search past prompts: ";
+pub const SEARCH_KEEP: &str = " keep";
+pub const SEARCH_OLDER: &str = " older";
+pub const SEARCH_CANCEL: &str = " cancel";
 pub const DRAFT_STASHED: &str = "Draft stashed";
 pub const DRAFT_RESTORED: &str = "Draft restored";
 pub const DRAFT_STASH_EMPTY: &str = "No draft to stash or restore";
@@ -119,8 +135,18 @@ pub const WORKING: &str = "Working";
 /// (t-10956) — a job that can take minutes on a large one.
 pub const COMPACTING: &str = "Compacting conversation";
 
+/// `/btw`: the popup row, and what the person is told.
+pub const BTW_COMMAND_DESCRIPTION: &str = "ask about this conversation on the side, kept out of it";
+pub const BTW_USAGE: &str = "btw: /btw <question> answers beside the work, and the conversation never holds it";
+pub const BTW_NO_CONVERSATION: &str = "Nothing to ask about yet — /btw reads the conversation so far";
+pub const BTW_ONE_REQUEST: &str = "This model answers one request at a time — ask again when the turn has ended";
+pub const BTW_HELD_ELSEWHERE: &str = "/btw cannot read this model's conversation, which its own program holds — ask it as a normal prompt";
+pub const BTW_ANSWERING: &str = "Answering…";
+pub const BTW_NO_WORDS: &str = "The model answered without a word. Ask it as a normal prompt.";
+pub const BTW_WANTED_TOOL: &str = "The model wanted to look something up, which /btw does not do. Ask it as a normal prompt.";
+
 /// `/rewind` (t-19459): the popup row, and what the person is told.
-pub const REWIND_COMMAND_DESCRIPTION: &str = "preview and recover a conversation turn";
+pub const REWIND_COMMAND_DESCRIPTION: &str = "recover a turn, list checkpoints or restore files";
 pub const REWIND_USAGE: &str = "rewind: /rewind opens recovery · /rewind list lists checkpoints · /rewind N [force] restores files · /rewind turn drops the last turn";
 pub const REWIND_NOTHING: &str = "Nothing to rewind — the conversation has no finished turn to drop";
 pub const REWIND_BLOCKED: &str = "Nothing was rewound — the last record is a summary or system notice, which a rewind does not remove";

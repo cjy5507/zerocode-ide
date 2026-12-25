@@ -18,7 +18,6 @@ use super::crons;
 use super::loops::LoopTurn;
 use super::runner::{elapsed_millis, TurnReceipt};
 use super::scheduler::now_unix_ms;
-use super::wakeup;
 use super::TurnWrites;
 use crate::session::plain_session::PlainSession;
 
@@ -36,7 +35,7 @@ pub struct TurnOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopTurnEnd<'a> {
     Recorded {
-        /// The turn's own `loop_schedule` said nothing changed.
+        /// The turn's own `ScheduleWakeup` said nothing changed.
         noop: bool,
         quiet_streak: u32,
         notice: &'a str,
@@ -208,8 +207,6 @@ async fn drive_loops<F: AutonomyFrontend>(front: &mut F) -> Drive {
         let expected_gate = session.expected_loop_gate(&turn).map(str::to_string);
         let started = TurnStart::capture(session);
         let dynamic_iteration = turn.dynamic && PlainSession::loop_turn_is_iteration(&turn);
-        // A self-paced iteration may call `loop_schedule`; the scope collects it.
-        let _schedule_scope = dynamic_iteration.then(wakeup::begin_scope);
         front.loop_turn_started(&turn, dynamic_iteration);
         front.note(
             SystemLevel::Info,
@@ -224,12 +221,8 @@ async fn drive_loops<F: AutonomyFrontend>(front: &mut F) -> Drive {
             return Drive::Leaving;
         };
         let receipt = started.receipt(session, expected_gate.as_deref(), outcome);
-        let noop = receipt
-            .loop_schedule
-            .as_ref()
-            .is_some_and(|schedule| schedule.noop);
         match session.record_loop_turn(&turn, receipt) {
-            Ok(notice) => {
+            Ok((notice, noop)) => {
                 let quiet_streak = session.loop_quiet_streak(&turn.id).unwrap_or_default();
                 front.loop_turn_ended(
                     &turn,

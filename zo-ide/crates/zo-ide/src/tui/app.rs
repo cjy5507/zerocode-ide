@@ -37,13 +37,14 @@ use runtime::message_stream::{
     AgentResultStatus, BlockIdGen, NotificationRoad, PermissionDecision, RenderBlock, SystemLevel,
     ToolCallId, ToolCallStatus, ToolPresentation, ToolPreview, ToolResultBody,
 };
-use runtime::PermissionMode;
+use runtime::{NoSideQuestion, PermissionMode};
 
 #[cfg(unix)]
 const PASTE_LIMIT_NOTICE: &str = "Paste discarded: limit is 16 MiB. Paste smaller sections.";
 
 use super::agents;
 use super::bell;
+use super::btw::Aside;
 use super::transcript;
 use super::tty;
 use super::ansi::{Hyperlink, Line, Style};
@@ -56,7 +57,7 @@ use super::footer_hints::{EnterKey, FooterHints, HintMode};
 use super::keymap::{self, Action};
 use super::models;
 use super::model_menu::{self, ModelMenu};
-use crate::session::model_setup::{ModelSetup, SelectionScope};
+use crate::session::model_setup::{LeadChoice, ModelSetup, SelectionScope};
 use super::painter::{Painter, MIN_ROWS};
 use super::palette::OscReplyGuard;
 use super::pending_input::PendingInputs;
@@ -72,7 +73,7 @@ use super::summary::{self, SessionSummary};
 use super::thinking;
 use super::tools::{Outcome, RetryKey, Step, ToolCall, ToolGroup, ToolKind, ToolOutcomeKind, ASK_USER_QUESTION_TOOL};
 use super::view::{
-    self, Dialog, Frame, Picker, PickerRow, Popup, PopupRow, Status, StatusDetailsCapitalization,
+    self, Dialog, Frame, Picker, PickerRow, Popup, PopupRow, Status,
     STATUS_DETAILS_DEFAULT_MAX_LINES,
 };
 use crate::effort::Effort;
@@ -199,14 +200,6 @@ const STREAM_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// Max queued `RenderBlock` items absorbed in one `select!` wake before
 /// yielding back so keyboard interrupts (`Esc`) and IDE commands never starve.
 const BLOCK_COALESCE_BATCH: usize = 64;
-
-/// `RenderBlock` 이 TUI 에 닿은 순서를 남기는 opt-in 계측 파일.
-///
-/// 값은 로그 파일 경로다. 환경변수가 없으면 파일도 락도 만들지 않는다.
-/// stdout/stderr 를 쓰지 않는 이유는 전체 화면 PTY 바이트와 계측을 섞지 않고,
-/// 두 실행의 화면 타이밍을 같은 방식으로 비교하기 위해서다.
-const PROFILE_TOOL_RESULTS_ENV: &str = "ZO_PROFILE_TOOL_RESULTS";
-static PROFILE_TOOL_RESULTS: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
 
 /// TUI 가 열릴 수 있는 화면인지. 아니면 호출자가 파이프 경로로 되돌린다.
 #[must_use]
@@ -895,7 +888,7 @@ struct Ui {
     /// Context tokens occupied **right now**, from the latest response.
     ///
     /// Deliberately not derived from [`Self::usage`], which is the session
-    /// cumulative and drives cost. With prompt caching, cumulative
+    /// cumulative. With prompt caching, cumulative
     /// `context_tokens()` adds roughly the whole window again on every turn, so
     /// a long session reads as `0% context left` after a handful of turns.
     /// codex splits the same way — its percentage comes from `last_token_usage`
@@ -911,6 +904,9 @@ struct Ui {
     /// does not switch. Taken with the session a turn runs in
     /// ([`App::lend_session`]).
     permission_cell: Option<std::sync::Arc<std::sync::Mutex<Option<PermissionMode>>>>,
+    /// What the running work last sent, for a `/btw` typed meanwhile; `None`
+    /// between turns, and on a model whose own program holds the conversation.
+    sent_request: Option<runtime::SentRequest>,
     /// Display label used by the footer and session card (`~/…` below HOME).
     cwd: String,
     /// Exact filesystem identity used by the resume picker's `[Cwd]` filter.
@@ -1945,6 +1941,7 @@ impl Ui {
     ///   함수라 프레임마다 달라진다.
     /// - 확정 행을 스크롤백으로 흘려보내는 커밋 애니메이션
     ///   ([`Self::commit_stream`]) — 아직 흘릴 것이 남아 있을 때.
+    /// - 아직 오고 있는 `/btw` 답([`warnings::Viewer::moves`]).
     /// - Max·Ultra·Smart를 새로 고른 뒤 2.5초 안에 끝나는 컴포저/푸터 전환.
     ///
     /// 그 밖의 화면(컴포저·피커·팝업·다이얼로그·히스토리)은 **사건이 있어야**
@@ -1954,6 +1951,7 @@ impl Ui {
     /// 넓혀야 한다.
     fn animating(&self) -> bool {
         if self.transcript().is_some_and(transcript::Transcript::needs_poll) { return true; }
+        if matches!(self.footer_view(), Some(FooterView::Page(page)) if page.moves()) { return true; }
         // The quit reminder has to be painted away when its second lapses.
         if self.status.is_some() || self.quit_reminder_until().is_some() {
             return true;
@@ -2388,7 +2386,7 @@ impl Ui {
         }
         if let Some(status) = self.status.as_mut() {
             status.set_details_max_lines(details.len().max(STATUS_DETAILS_DEFAULT_MAX_LINES));
-            status.set_details(details, StatusDetailsCapitalization::Preserve);
+            status.set_details(details);
             status.names_helpers = names_helpers;
         }
     }
@@ -3284,6 +3282,7 @@ impl Ui {
         let opens_panel = match Slash::from_word(name) {
             Some(Slash::Model) => arg.trim().is_empty(),
             Some(Slash::Harness) => true,
+            Some(Slash::Btw) => !arg.trim().is_empty(),
             _ => false,
         };
         if !opens_panel {
@@ -3462,6 +3461,7 @@ impl Ui {
     /// 물러나는 것은 뷰포트를 통째로 쓰는 화면(피커·다이얼로그)뿐이다.
     fn popup(&self) -> Option<Popup> {
         if self.parked.is_some()
+            || self.composer.is_searching()
             || self.mentions.is_open()
             || matches!(
                 self.overlay.as_ref(),
@@ -3564,6 +3564,7 @@ impl Ui {
                 {
                     return KeyOutcome::Nothing;
                 }
+                if self.composer.search_paste(text) { return KeyOutcome::Nothing; }
                 // The ZeroCode window pastes an image as the PATH of a temp
                 // file it just wrote, so a paste that decodes as an image
                 // becomes an attachment rather than a line of path text.
@@ -3650,6 +3651,7 @@ impl Ui {
             self.callables = Some(crate::slash::callables_on_disk(&self.session_cwd));
         }
         if self.parked.is_some()
+            || self.composer.is_searching()
             || matches!(
                 self.overlay.as_ref(),
                 Some(
@@ -3695,7 +3697,7 @@ impl Ui {
 
     fn idle_key(&mut self, key: KeyEvent) -> KeyOutcome {
         let action = keymap::match_shortcut(&key, false, self.composer.is_empty());
-        if self.shortcut_overlay_key(&key, action) || self.edit_latest_queued(action) {
+        if self.prompt_search_key(&key, action) || self.shortcut_overlay_key(&key, action) || self.edit_latest_queued(action) {
             return KeyOutcome::Nothing;
         }
         if let Some(outcome) = self.start_page_key(&key) {
@@ -4133,6 +4135,13 @@ impl Ui {
     /// under it names the transcript keys. An empty prompt names the running
     /// controls instead.
     fn footer_hints(&self) -> FooterHints {
+        self.footer_hints_at(Instant::now())
+    }
+
+    /// [`Self::footer_hints`] at `now`. The key that sends a command to the
+    /// background is named once the command has run a while: a name that came
+    /// and went with every short command would push the row's other names about.
+    fn footer_hints_at(&self, now: Instant) -> FooterHints {
         let running = self.turn_running();
         let overlay = matches!(self.footer_view(), Some(FooterView::Shortcuts));
         let mode = if overlay {
@@ -4140,7 +4149,17 @@ impl Ui {
         } else if self.quit_reminder_until().is_some() {
             HintMode::QuitReminder
         } else if self.composer.is_empty() {
-            if running { HintMode::Running { live_details: !self.compact_turns() } } else { HintMode::Empty }
+            if running {
+                HintMode::Running {
+                    live_details: !self.compact_turns(),
+                    to_background: keymap::background_key_reaches_zo()
+                        && self.tasks.has_foreground_run()
+                        && self.tool_cell.as_ref().and_then(ToolGroup::active_started)
+                            .is_some_and(|started| now.saturating_duration_since(started) >= super::view::WAIT_NAMED_AFTER),
+                }
+            } else {
+                HintMode::Empty
+            }
         } else if running && self.composer_has_input() {
             HintMode::Queue(self.enter_key_during_turn())
         } else {
@@ -4217,6 +4236,24 @@ impl Ui {
         open && key.code == KeyCode::Esc
     }
 
+    /// The search in earlier prompts, while it is open, reads a key before
+    /// everything that reads the composer's keys: esc closes it and stops no
+    /// turn, `?` is a letter of its words. Ctrl+R opens it over the draft, in
+    /// place of the card and of the suggestion lists.
+    fn prompt_search_key(&mut self, key: &KeyEvent, action: Option<Action>) -> bool {
+        if self.composer.search_key(key) {
+            return true;
+        }
+        if action != Some(Action::SearchPrompts) {
+            return false;
+        }
+        if matches!(self.footer_view(), Some(FooterView::Shortcuts)) {
+            self.overlay = None;
+        }
+        self.composer.open_search();
+        true
+    }
+
     fn composer_popups_closed(&self) -> bool {
         self.popup().is_none() && !self.mentions.is_open()
     }
@@ -4270,13 +4307,37 @@ impl Ui {
         self.overlay = Some(ViewportOverlay::Footer(FooterView::Page(self.warnings.viewer())));
     }
 
+    /// `/btw <question>`: `question` asked behind what `sent` holds, and its
+    /// answer on the footer page. A turn goes on under it.
+    fn ask_aside(&mut self, sent: Option<runtime::SentRequest>, question: &str) {
+        if self.parked.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let refused = if question.is_empty() {
+            super::strings::BTW_USAGE
+        } else if let Some(sent) = sent {
+            match sent.side_question(question, self.turn_running()) {
+                Ok(asked) => {
+                    let page = warnings::Viewer::aside(Aside::ask(question, asked));
+                    self.overlay = Some(ViewportOverlay::Footer(FooterView::Page(page)));
+                    return;
+                }
+                Err(NoSideQuestion::NoConversation) => super::strings::BTW_NO_CONVERSATION,
+                Err(NoSideQuestion::OneRequestAtATime) => super::strings::BTW_ONE_REQUEST,
+            }
+        } else {
+            super::strings::BTW_HELD_ELSEWHERE
+        };
+        self.note(SystemLevel::Info, refused);
+    }
+
     /// `/help`: the `?` card, printed into the transcript whole, where no
-    /// window height cuts it.
+    /// window height cuts it, and no row cut at the right edge.
     fn help_card(&mut self) {
         if self.parked.is_some() {
             return;
         }
-        let card = shortcuts::card(self.width(), self.turn_running());
+        let card = shortcuts::whole_card(self.width(), self.turn_running());
         self.history(&card);
     }
 
@@ -4321,7 +4382,7 @@ impl Ui {
             return;
         }
         let setup = ModelSetup {
-            chose_lead: false, chose_helper: false, model: self.model.clone(),
+            chose_lead: LeadChoice::Kept, chose_helper: false, model: self.model.clone(),
             effort: Effort::from_token(&self.effort).unwrap_or(crate::session::plain_session::DEFAULT_EFFORT),
             helper: self.helper_model.clone(),
             scope: self.selection_scope,
@@ -4351,6 +4412,15 @@ impl Ui {
         self.effort_tier = EffortTier::from_effort(effort);
     }
 
+    /// What of the lead `setup` picked, on the screen.
+    fn show_lead(&mut self, setup: &ModelSetup) {
+        match setup.chose_lead {
+            LeadChoice::Kept => {}
+            LeadChoice::Effort => self.show_choice(None, setup.effort),
+            LeadChoice::Model => self.show_choice(Some(&setup.model), setup.effort),
+        }
+    }
+
     fn next_effort(&self, delta: i8) -> Option<Effort> {
         let current = Effort::from_token(&self.effort)?;
         let at = Effort::ALL.iter().position(|effort| *effort == current)?;
@@ -4368,14 +4438,14 @@ impl Ui {
     }
 
     fn queue_deferred_choice(&mut self, mut setup: ModelSetup) {
-        if setup.chose_lead {
+        if setup.chose_lead != LeadChoice::Kept {
             self.deferred.retain(|work| !matches!(work, Deferred::Choice(Choice::Effort(_))));
         }
         if let Some(existing) = self.deferred.iter_mut().find_map(|work| match work {
             Deferred::Choice(Choice::Model(choice)) => Some(choice),
             _ => None,
         }) {
-            setup.chose_lead |= existing.chose_lead;
+            setup.chose_lead = setup.chose_lead.max(existing.chose_lead);
             setup.chose_helper |= existing.chose_helper;
             setup.chose_advisor |= existing.chose_advisor;
             *existing = setup;
@@ -4394,13 +4464,16 @@ impl Ui {
         }
     }
 
-    /// The footer's effort label: appends `→ <active>` beside `smart` while
-    /// a turn is running so the user sees the resolved effort tier live;
-    /// idle states and static effort pins stay unchanged.
+    /// The footer's effort label. Beside `smart` a running turn's request that
+    /// goes out at another level than `smart` stands for says which: a step
+    /// the governor lowered, a retry after an empty answer, a model that does
+    /// not take the level.
     fn footer_effort(&self) -> String {
         let base = match self.active_effort {
             Some(level)
-                if self.turn_running() && self.effort == Effort::Smart.canonical() =>
+                if self.turn_running()
+                    && self.effort == Effort::Smart.canonical()
+                    && Effort::Smart.level() != Some(level) =>
             {
                 view::format_smart_active_effort(&self.effort, level.label())
             }
@@ -5724,6 +5797,8 @@ impl Ui {
                 ParkedScreen::Question(Box::new(question::view(question)))
             }
         };
+        // The prompt reads the keys and draws over the search.
+        self.composer.close_search();
         // The composer is the question's own-answer input: what the person
         // was typing waits aside until the question ends (검수 4).
         let question = matches!(prompt, PendingPrompt::Question(_));
@@ -5815,6 +5890,7 @@ impl Ui {
                 {
                     return true;
                 }
+                if self.composer.search_paste(text) { return true; }
                 if !self.composer.handle_paste_image_path(text) {
                     self.composer.insert_pasted(text);
                 }
@@ -5849,9 +5925,7 @@ impl Ui {
 
     fn choose_during_turn(&mut self, key: KeyEvent) {
         if let KeyOutcome::Chosen(setup) = self.picker_key(key) {
-            if setup.chose_lead {
-                self.show_choice(Some(&setup.model), setup.effort);
-            }
+            self.show_lead(&setup);
             self.helper_model.clone_from(&setup.helper);
             self.advisor_model.clone_from(&setup.advisor);
             self.selection_scope = setup.scope;
@@ -5912,7 +5986,7 @@ impl Ui {
             return true;
         }
         // The card closes on any key, and esc closing it is not an interrupt.
-        self.shortcut_overlay_key(key, action)
+        self.prompt_search_key(key, action) || self.shortcut_overlay_key(key, action)
     }
 
     #[cfg(test)]
@@ -6010,12 +6084,22 @@ impl Ui {
             Some(Action::CyclePermissions) => self.take_permission_mode_mid_turn(self.next_permission_mode()),
             Some(Action::QueueMessage) if self.popup().is_none() => self.queue_composer_input(),
             Some(Action::ToggleView) => self.turn_view_during_turn(),
+            Some(Action::MoveToBackground) => self.move_to_background(),
             Some(Action::RedrawScreen) => self.painter.invalidate(),
             Some(Action::StepEffortDown) => self.step_effort(-1),
             Some(Action::StepEffortUp) => self.step_effort(1),
             _ => return self.apply_composer_shortcut(action),
         }
         true
+    }
+
+    /// The running shell commands go on in the background, and the model gets
+    /// what they printed so far. A command with no such road — a helper's, or
+    /// one of `PowerShell` — runs on as it was, and one line says so.
+    fn move_to_background(&mut self) {
+        if !self.tasks.move_foreground_runs() && self.tool_cell.as_ref().is_some_and(ToolGroup::is_active) {
+            self.note(SystemLevel::Info, super::strings::NOTHING_FOR_THE_BACKGROUND);
+        }
     }
 
     fn queue_composer_input(&mut self) {
@@ -6039,7 +6123,9 @@ impl Ui {
         if trimmed.is_empty() {
             return;
         }
-        if Slash::Exit.is_bare_line(&trimmed) {
+        // As between turns, words after `/exit` change nothing.
+        let word = trimmed.strip_prefix('/').and_then(|rest| rest.split(char::is_whitespace).next());
+        if word.and_then(Slash::from_word) == Some(Slash::Exit) {
             *exit_after = true;
             self.exit = Some(ExitReason::UserExit);
             return;
@@ -6115,6 +6201,7 @@ impl Ui {
             Some(Slash::Help) => self.help_card(),
             Some(Slash::Copy) => self.copy_last_answer(),
             Some(Slash::Warnings) => self.open_warnings(),
+            Some(Slash::Btw) => self.ask_aside(self.sent_request.clone(), arg),
             Some(Slash::Model) if arg.is_empty() => self.open_model_picker(),
             // codex `SlashCommand::Resume::available_during_task()` 는 참이다 —
             // 턴 중에도 피커를 띄운다. 확정한 세션으로 갈아 끼우는 것만 턴
@@ -6131,7 +6218,7 @@ impl Ui {
                 if let Some(enabled) = self.toggle_fast_display() {
                     self.deferred.push(Deferred::Fast(enabled));
                 } else {
-                    self.note(SystemLevel::Info, fast::UNSUPPORTED_COMMAND_MESSAGE);
+                    self.note(SystemLevel::Info, super::strings::NO_FAST_MODE);
                 }
             }
             Some(Slash::Thinking) => self.toggle_thinking(),
@@ -6211,11 +6298,11 @@ impl Ui {
                     }
                     self.pending_input.push_queued(Submission { text: expansion.text, image_paths: Vec::new() });
                 }
-                None => self.note(SystemLevel::Info, &not_in_zo(name)),
+                None => self.note(SystemLevel::Info, &super::strings::unrecognized_command(name)),
             },
             // `/exit` 는 여기 오지 않는다 — 제출 자리에서 먼저 걸러 턴을 끝까지
             // 돌리고 나간다.
-            Some(Slash::Exit) => self.note(SystemLevel::Info, &not_in_zo(name)),
+            Some(Slash::Exit) => {}
         }
     }
 
@@ -6641,7 +6728,7 @@ impl Ui {
                 // A shell read the runtime ran as its dedicated tool shows as
                 // that read; every other result as it came.
                 let (result_kind, shown) = match ToolKind::redirected_read(&body) {
-                    Some((kind, shown)) => (Some(kind), shown),
+                    Some(redirected) => redirected,
                     None => (ToolKind::from_result(&body), body),
                 };
                 let mut outcome = match shown {
@@ -6659,12 +6746,6 @@ impl Ui {
                     self.turn_tally.mode_hint_shown = true;
                     self.displayed_mode_notice = Some((id.0.saturating_add(1), notice));
                 }
-                write_tool_profile(|file| writeln!(file,
-                    "session=ui block=Outcome id={} ok={} change={}",
-                    tool_call_id.0,
-                    outcome.ok,
-                    outcome.change.is_some(),
-                ));
                 let effective_kind = result_kind
                     .as_ref()
                     .or_else(|| announced.as_ref().map(|pending| &pending.kind));
@@ -6798,12 +6879,6 @@ impl Ui {
                     self.painter.emit_raw(&bell::terminal_notification(&title, &body));
                 }
             }
-            RenderBlock::Card { card, .. } => {
-                self.words_newest = None;
-                self.close_segment();
-                let cell = cells::verbatim_cell(&card.plain_text(), width);
-                self.history(&cell);
-            }
             RenderBlock::PermissionPrompt(prompt) => {
                 self.words_newest = None;
                 self.close_segment();
@@ -6832,9 +6907,7 @@ impl Ui {
             }
             // 유저 셀은 제출 순간 이미 넣었다. 나머지는 라이브 원장의 재료지
             // 트랜스크립트의 재료가 아니다.
-            RenderBlock::UserMessage { .. }
-            | RenderBlock::Image { .. }
-            | RenderBlock::RateLimit(_) => {}
+            RenderBlock::UserMessage { .. } | RenderBlock::RateLimit(_) => {}
             // How far a compaction's summary has come — the turn's own or a
             // `/compact` — counts on the status row, never in the transcript.
             RenderBlock::CompactionProgress { streamed_chars } => {
@@ -7163,7 +7236,6 @@ impl Ui {
 
     /// 훅 보고용 관찰 — 블록을 소비하지 않는다.
     fn observe(&self, block: &RenderBlock, session_id: &str, last_assistant: &mut String) {
-        self.profile_tool_block(block, session_id);
         let Some(reporter) = self.reporter.as_ref() else {
             return;
         };
@@ -7248,103 +7320,6 @@ impl Ui {
             }
             _ => {}
         }
-    }
-
-    /// 도구 블록이 화면 상태기계에 닿은 **그 순간**의 변종과 라우팅 상태.
-    ///
-    /// 이 계측은 [`PROFILE_TOOL_RESULTS_ENV`] 가 파일 경로로 주어졌을 때만
-    /// 열린다. 특히 결과를 소비하기 전에 찍으므로 `Diff` 가 위에서부터
-    /// 사라졌는지, 아니면 TUI 안에서 잃었는지를 한 줄로 가른다.
-    fn profile_tool_block(&self, block: &RenderBlock, session_id: &str) {
-        match block {
-            RenderBlock::ToolCall {
-                tool_call_id,
-                name,
-                status,
-                ..
-            } => {
-                write_tool_profile(|file| writeln!(file,
-                    "session={session_id} block=ToolCall id={} name={name} status={status:?} announced={}",
-                    tool_call_id.0,
-                    self.tools.contains_key(&tool_call_id.0),
-                ));
-            }
-            RenderBlock::ToolResult {
-                tool_call_id,
-                is_error,
-                body,
-                ..
-            } => {
-                write_tool_profile(|file| writeln!(file,
-                    "session={session_id} block=ToolResult id={} is_error={is_error} body={} announced={}",
-                    tool_call_id.0,
-                    tool_result_profile(body),
-                    self.tools.contains_key(&tool_call_id.0),
-                ));
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Defer formatting a tool result until the opt-in profile has a writer.
-fn write_tool_profile(write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) {
-    let Some(file) = PROFILE_TOOL_RESULTS
-        .get_or_init(|| {
-            let path = std::env::var_os(PROFILE_TOOL_RESULTS_ENV)?;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .ok()
-                .map(Mutex::new)
-        })
-        .as_ref()
-    else {
-        return;
-    };
-    let Ok(mut file) = file.lock() else {
-        return;
-    };
-    let _ = write(&mut file);
-}
-
-fn tool_result_profile(body: &ToolResultBody) -> String {
-    match body {
-        ToolResultBody::Text { content, truncated } => {
-            format!("Text(len={},truncated={truncated})", content.len())
-        }
-        ToolResultBody::Bash(result) => format!(
-            "Bash(exit={},stdout_len={},stderr_len={})",
-            result.exit_code,
-            result.stdout.len(),
-            result.stderr.len()
-        ),
-        ToolResultBody::Read {
-            path,
-            content,
-            truncated,
-            ..
-        } => format!(
-            "Read(path={path:?},len={},truncated={truncated})",
-            content.len()
-        ),
-        ToolResultBody::Diff(diff) => format!("Diff(hunks={})", diff.hunks.len()),
-        ToolResultBody::Listing { entries, truncated } => format!(
-            "Listing(entries={},truncated={truncated})",
-            entries.len()
-        ),
-        ToolResultBody::Todos(items) => format!("Todos(items={})", items.len()),
-        ToolResultBody::Declined { reason } => format!("Declined(len={})", reason.len()),
-        ToolResultBody::NotRun { reason } => format!("NotRun(len={})", reason.len()),
-        ToolResultBody::Generic {
-            name,
-            content,
-            truncated,
-        } => format!(
-            "Generic(name={name:?},len={},truncated={truncated})",
-            content.len()
-        ),
     }
 }
 
@@ -7474,6 +7449,7 @@ impl App {
                 permission_mode: session.permission_mode,
                 named_permission_mode: session.named_permission_mode,
                 permission_cell: None,
+                sent_request: None,
                 cwd,
                 session_cwd,
                 settings_path: crate::preferences::preferences_path(),
@@ -8410,7 +8386,7 @@ impl App {
                     }
                     self.asked = Some(Work::Turn(Submission { text: expansion.text, image_paths: Vec::new() }));
                 }
-                None => self.ui.note(SystemLevel::Info, &not_in_zo(name)),
+                None => self.ui.note(SystemLevel::Info, &super::strings::unrecognized_command(name)),
             },
         }
     }
@@ -8440,6 +8416,10 @@ impl App {
             Slash::Copy => self.ui.copy_last_answer(),
             Slash::Help => self.ui.help_card(),
             Slash::Warnings => self.ui.open_warnings(),
+            Slash::Btw => {
+                let sent = self.session_mut().share_sent_request();
+                self.ui.ask_aside(sent, arg);
+            }
             // codex 는 `/status` 에 한 줄이 아니라 카드로 답한다 — 조립은
             // `status_format::session_status_card` 한 함수뿐이고, 파이프도
             // 같은 행을 인쇄한다.
@@ -8585,7 +8565,7 @@ impl App {
         let current = self.session().model.clone();
         let Some(target) = fast::target(&current, enabled) else {
             self.ui
-                .note(SystemLevel::Info, fast::UNSUPPORTED_COMMAND_MESSAGE);
+                .note(SystemLevel::Info, super::strings::NO_FAST_MODE);
             return;
         };
         if !self.switch_model(&target) {
@@ -8604,13 +8584,15 @@ impl App {
 
     /// The session, lent to work that runs while the screen keeps reading
     /// keys, and with it the cell a mode changed meanwhile must land in: every
-    /// rebuilt session (`/model`, `/new`, `/resume`) has a cell of its own.
+    /// rebuilt session (`/model`, `/new`, `/resume`) has a cell of its own. The
+    /// screen keeps what the session last sent, for a `/btw` asked meanwhile.
     fn lend_session(&mut self) -> PlainSession {
-        let session = self
+        let mut session = self
             .session
             .take()
             .expect("the session is only away while a turn runs");
         self.ui.permission_cell = Some(session.permission_cell());
+        self.ui.sent_request = session.share_sent_request();
         session
     }
 
@@ -8763,9 +8745,7 @@ impl App {
         if let Err(error) = result {
             self.ui.note(SystemLevel::Error, &format!("model selection: {error}"));
         } else {
-            if setup.chose_lead {
-                self.ui.show_choice(Some(&setup.model), setup.effort);
-            }
+            self.ui.show_lead(setup);
             self.ui.note(SystemLevel::Info, &setup.summary());
         }
         self.resync_model_display();
@@ -9514,6 +9494,7 @@ impl App {
         let cancelled = verdict.cancelled;
         ui.status = None;
         ui.active_effort = None;
+        ui.sent_request = None;
         ui.publish_working_activity(turn_scaffold.ide);
         // What the turn leaves running, said on its end frame and its `Stop`:
         // a pane whose shell or helper still works is not at rest (t-158340).
@@ -9738,6 +9719,7 @@ impl App {
         let cancelled = matches!(outcome, Ok(CompactReport::Cancelled));
         ui.turn_prompt_guard.clear_turn_cancelled();
         ui.status = None;
+        ui.sent_request = None;
         ui.publish_working_activity(scaffold.ide);
         scaffold.finish(&outcome);
         match &outcome {
@@ -10995,10 +10977,6 @@ fn named_theme_visible_here() -> bool {
     super::theme::named_theme_visible(level)
 }
 
-fn not_in_zo(name: &str) -> String {
-    format!("/{name} is not in zo — use zerocode IDE for it (? for shortcuts)")
-}
-
 #[cfg(test)]
 #[allow(clippy::too_many_lines)] // `Ui` 의 필드마다 한 줄.
 fn test_ui() -> Ui {
@@ -11098,6 +11076,7 @@ fn test_ui() -> Ui {
         permission_mode: PermissionMode::WorkspaceWrite,
         named_permission_mode: None,
         permission_cell: None,
+        sent_request: None,
         cwd: "/test".to_string(),
         session_cwd: std::path::PathBuf::from("/test"),
         settings_path: std::env::temp_dir().join(format!("zo-test-ui-{}.json", std::process::id())),
@@ -11122,6 +11101,10 @@ fn test_ui() -> Ui {
 #[cfg(test)]
 #[path = "app_slash_tests.rs"]
 mod slash_tests;
+
+#[cfg(test)]
+#[path = "app_btw_tests.rs"]
+mod btw_tests;
 
 #[cfg(test)]
 mod tests {
@@ -14044,6 +14027,115 @@ mod tests {
         assert_eq!(ui.view, ConversationView::Turns);
     }
 
+    /// Ctrl+B types nothing and does nothing while no command runs, says so
+    /// when what runs cannot move, and sends a running command on. The footer
+    /// names it only for a command that has run a while.
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_b_sends_the_running_command_to_the_background() {
+        use super::{Instant, KeyCode, KeyEvent, KeyModifiers};
+        use crate::tui::{footer_hints::hint_row, strings::NOTHING_FOR_THE_BACKGROUND, view::WAIT_NAMED_AFTER};
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(std::time::Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let press = |ui: &mut super::Ui| {
+            ui.turn_key(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), &NoopTurnControl, &mut false, None);
+            assert_eq!(ui.composer.text(), "");
+        };
+        let names_the_key_at = |ui: &super::Ui, now: Instant| hint_row(ui.footer_hints_at(now), 100).plain().contains("ctrl+b background");
+        let names_the_key = |ui: &super::Ui| names_the_key_at(ui, Instant::now() + WAIT_NAMED_AFTER);
+        let mut ui = marks_turn();
+        press(&mut ui);
+        assert!(history(&ui).is_empty(), "{:#?}", history(&ui));
+
+        ui.block(tool_call(&BlockIdGen::default(), "helper", "Agent", &json!({ "description": "scout", "prompt": "look" })));
+        assert!(!names_the_key(&ui));
+        press(&mut ui);
+        let said = || history(&ui).iter().filter(|row| row.contains(NOTHING_FOR_THE_BACKGROUND)).count();
+        assert_eq!(said(), 1, "{:#?}", history(&ui));
+
+        let folder = tempfile::tempdir().expect("temporary directory");
+        let command = runtime::BashCommandInput {
+            command: "while [ ! -e go ]; do sleep 0.05; done".to_string(),
+            timeout: Some(600_000),
+            description: None,
+            run_in_background: None,
+            cwd: Some(folder.path().to_path_buf()),
+            run_as_allowed: false,
+        };
+        let before = Instant::now();
+        ui.tool_cell = None;
+        ui.block(tool_call(&BlockIdGen::default(), "shell", "bash", &json!({ "command": &command.command })));
+        let tasks = std::sync::Arc::clone(&ui.tasks);
+        let run = std::thread::spawn(move || runtime::execute_bash_with_tasks(command, Some(&tasks), Some("test-session")));
+        until("the command starts", &|| names_the_key(&ui));
+        assert!(!names_the_key_at(&ui, before), "a command that has just started moves nothing in the row");
+        press(&mut ui);
+        let moved = run.join().expect("no panic").expect("the command runs");
+        assert_eq!(moved.backgrounded_by_user, Some(true));
+        assert!(!names_the_key(&ui));
+        assert_eq!(history(&ui).iter().filter(|row| row.contains(NOTHING_FOR_THE_BACKGROUND)).count(), 1);
+
+        std::fs::write(folder.path().join("go"), "").expect("let the command end");
+        let id = moved.background_task_id.expect("a task id");
+        until("the command ends", &|| {
+            ui.tasks.get(&id).is_some_and(|task| task.status == runtime::task_registry::TaskStatus::Completed)
+        });
+    }
+
+    /// The search takes the keys from the turn, the card and the suggestion
+    /// lists alike, and gives them back when it closes.
+    #[test]
+    fn ctrl_r_searches_the_prompts_between_turns_and_during_one() {
+        use super::{Event, FooterView, KeyCode, KeyEvent, KeyModifiers};
+        use crate::tui::test_screen::TestScreen;
+        let ctrl_r = Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        let plain = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        for running in [false, true] {
+            let mut ui = if running { marks_turn() } else { test_ui() };
+            let turn = RecordingTurnControl { cancels: std::cell::Cell::new(0) };
+            let press = |ui: &mut super::Ui, event: &Event| {
+                if running {
+                    ui.turn_event(event, &turn, &mut false, None);
+                } else {
+                    assert!(matches!(ui.idle_event(event), super::KeyOutcome::Nothing));
+                }
+            };
+            ui.composer.insert_str("why?");
+            ui.composer.submit();
+            press(&mut ui, &plain(KeyCode::Char('?')));
+            assert!(matches!(ui.footer_view(), Some(FooterView::Shortcuts)));
+            press(&mut ui, &ctrl_r);
+            assert!(ui.footer_view().is_none() && ui.composer.is_searching(), "the card made way");
+            press(&mut ui, &plain(KeyCode::Char('?')));
+            assert!(ui.footer_view().is_none(), "a letter of the search");
+            press(&mut ui, &plain(KeyCode::Enter));
+            assert_eq!(ui.composer.text(), "why?", "kept, not sent");
+
+            ui.composer.clear();
+            for ch in "/mod".chars() {
+                press(&mut ui, &plain(KeyCode::Char(ch)));
+            }
+            assert!(ui.popup().is_some());
+            press(&mut ui, &ctrl_r);
+            assert!(ui.popup().is_none());
+            press(&mut ui, &Event::Paste("WHY".to_string()));
+            let frame = painted(&mut ui, &mut TestScreen::new(80, 24)).join("\n");
+            assert!(frame.contains("› why?") && frame.contains("search past prompts: WHY · enter keep"), "{frame}");
+            press(&mut ui, &plain(KeyCode::Esc));
+            assert_eq!((ui.composer.text(), turn.cancels.get()), ("/mod", 0));
+            assert!(ui.popup().is_some(), "the list is back");
+
+            ui.open_transcript();
+            press(&mut ui, &ctrl_r);
+            assert!(!ui.composer.is_searching(), "the transcript reads its own keys");
+        }
+    }
+
     #[test]
     fn effort_steps_show_the_next_value_before_the_turn_ends() {
         use super::{keymap, Choice, Deferred, Effort, KeyCode, KeyEvent, KeyModifiers, KeyOutcome};
@@ -14907,6 +14999,28 @@ mod tests {
         ui.copy_last_answer_with(|_| true, false, |_| {});
         let said = history(&ui).join("\n");
         assert!(said.contains("copied the last answer (1 line)"), "{said}");
+    }
+
+    /// A mistyped command is answered with Codex's words and not sent to the
+    /// window; `/fast`, which `/help` lists, says what the model lacks; and
+    /// `/exit now` leaves during a turn as it does between turns.
+    #[test]
+    fn a_command_typed_during_a_turn_gets_a_true_answer() {
+        let mut ui = test_ui();
+        let mut exit_after = false;
+        send_turn_line(&mut ui, "/hepl me", &mut exit_after);
+        let said = history(&ui).join("\n");
+        assert!(said.contains("Unrecognized command '/hepl'. Type \"/\" for a list"), "{said}");
+
+        ui.model = "claude-sonnet-4-6".to_string();
+        send_turn_line(&mut ui, "/fast", &mut exit_after);
+        let said = history(&ui).join("\n");
+        assert!(said.contains(crate::tui::strings::NO_FAST_MODE), "{said}");
+        assert!(!exit_after);
+
+        send_turn_line(&mut ui, "/exit now", &mut exit_after);
+        assert!(exit_after);
+        assert_eq!(ui.exit, Some(super::ExitReason::UserExit));
     }
 
     #[test]
@@ -23614,7 +23728,7 @@ mod tests {
         assert!(history.iter().any(|row| row.contains("Advisor(sample/top max)")), "{history:#?}");
 
         ui.deferred.push(super::Deferred::Choice(super::Choice::Model(crate::session::model_setup::ModelSetup {
-            chose_lead: false,
+            chose_lead: super::LeadChoice::Kept,
             chose_helper: false,
             model: ui.model.clone(),
             effort: crate::session::plain_session::DEFAULT_EFFORT,
@@ -23631,7 +23745,7 @@ mod tests {
         );
 
         let second = crate::session::model_setup::ModelSetup {
-            chose_lead: false,
+            chose_lead: super::LeadChoice::Kept,
             chose_helper: true,
             model: ui.model.clone(),
             effort: crate::session::plain_session::DEFAULT_EFFORT,
@@ -24141,17 +24255,28 @@ mod tests {
     }
 
     #[test]
-    fn footer_effort_shows_active_resolved_level_beside_smart_only_while_running() {
+    fn a_smart_footer_reads_the_same_idle_and_running() {
         let mut ui = test_ui();
         ui.effort = "smart".to_string();
-        ui.active_effort = Some(api::EffortLevel::Max);
+        ui.active_effort = Some(api::EffortLevel::Xhigh);
+        let idle = ui.footer_effort();
+        ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
+        assert_eq!(ui.footer_effort(), idle);
+        assert_eq!(idle, "smart");
+    }
+
+    #[test]
+    fn footer_effort_shows_another_level_beside_smart_only_while_running() {
+        let mut ui = test_ui();
+        ui.effort = "smart".to_string();
+        ui.active_effort = Some(api::EffortLevel::High);
         assert_eq!(ui.footer_effort(), "smart", "idle footer must keep static token");
 
         ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
-        assert_eq!(ui.footer_effort(), "smart → max");
+        assert_eq!(ui.footer_effort(), "smart → high");
 
         ui.fast = true;
-        assert_eq!(ui.footer_effort(), "smart → max fast");
+        assert_eq!(ui.footer_effort(), "smart → high fast");
 
         ui.fast = false;
         ui.effort = "high".to_string();
@@ -24946,7 +25071,7 @@ mod footer_key_tests {
         let mut ui = test_ui();
         ui.view = super::super::style::ConversationView::Turns;
         ui.status = Some(Status::working(std::time::Duration::ZERO));
-        assert_eq!(ui.footer_hints().mode, HintMode::Running { live_details: false });
+        assert_eq!(ui.footer_hints().mode, HintMode::Running { live_details: false, to_background: false });
         assert_eq!(row(&ui), "  esc stop · ctrl+o details · ctrl+t transcript · ? shortcuts");
 
         ui.composer.insert_str("also check the tests");
@@ -25093,7 +25218,7 @@ mod footer_key_tests {
         let mut ui = test_ui();
         ui.help_card();
         let history: Vec<String> = ui.pending_history.iter().map(super::Line::plain).collect();
-        for row in crate::tui::shortcuts::card(ui.width(), false) {
+        for row in crate::tui::shortcuts::whole_card(ui.width(), false) {
             let row = row.plain();
             assert!(history.contains(&row), "{row:?} missing: {history:#?}");
         }
@@ -25278,7 +25403,7 @@ mod theme_tests {
         // The road a line takes while a turn runs; an idle line calls the
         // same `open_theme_picker`.
         ui.turn_slash("theme");
-        assert!(!said(&ui).contains("is not in zo"), "{}", said(&ui));
+        assert!(!said(&ui).contains(crate::tui::strings::UNRECOGNIZED_COMMAND), "{}", said(&ui));
         let picker = ui.overlay().expect("/theme opens the picker");
         let slugs = theme::names();
         assert_eq!(picker.rows.len(), slugs.len());

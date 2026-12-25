@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use core_types::helper_run::HelperRun;
 use runtime::subagent_panes::{McpRoute, McpTool, ModelSelection, PermissionRules, ResolvedHarness};
-use runtime::{PermissionMode, RouteOutcomeRecord, RuntimeHookConfig};
+use runtime::{PermissionMode, RouteOutcomeRecord};
 
 use super::agent_runtime::{build_agent_runtime, subagent_hook_context};
 use super::completion::{AgentCompletion, notify_agent_completion, provider_error_class_metadata};
@@ -81,9 +81,8 @@ pub(crate) struct AgentJob {
     /// sub-agent's client advertises these tool schemas and its executor
     /// routes their calls back through the parent session's MCP runtime.
     pub mcp_passthrough: Option<crate::registry::McpPassthrough>,
-    /// Hook config inherited from the parent runtime so spawned agents honor
-    /// SubagentStart/SubagentStop and regular tool hooks across the thread boundary.
-    pub hook_config: RuntimeHookConfig,
+    /// What the conversation that started this agent handed it.
+    pub handed_on: crate::HandedOn,
     /// Cooperative cancel signal shared with the parent-side agent registry.
     /// Foreground Ctrl+C aborts it, and the sync conversation loop exits at the
     /// next safe boundary instead of running another model/tool iteration.
@@ -510,7 +509,7 @@ fn reconcile_completion_terminal_status(
 /// starts, and `startedAt`/`completedAt` bracket the run — a manifest that has
 /// not been stamped with an end yet is measured against now, which is what a
 /// still-arriving completion means.
-fn run_from_manifest(stored: &AgentOutput, output_tokens: u64) -> HelperRun {
+pub(super) fn run_from_manifest(stored: &AgentOutput, output_tokens: u64) -> HelperRun {
     let epoch = |value: Option<&str>| value.and_then(|value| value.parse::<u64>().ok());
     let started = epoch(stored.started_at.as_deref());
     let finished =
@@ -3082,7 +3081,7 @@ mod tests {
             api_concurrency: None,
             route_fallback_models: Vec::new(),
             mcp_passthrough: None,
-            hook_config: runtime::RuntimeHookConfig::default(),
+            handed_on: crate::HandedOn::default(),
             cancel_signal: runtime::HookAbortSignal::new(),
             judged_agent: None,
             verify_loop: None,
@@ -3261,7 +3260,7 @@ mod tests {
             api_concurrency: None,
             route_fallback_models: Vec::new(),
             mcp_passthrough: None,
-            hook_config: runtime::RuntimeHookConfig::default(),
+            handed_on: crate::HandedOn::default(),
             cancel_signal: runtime::HookAbortSignal::new(),
             judged_agent: judged_agent.map(|id| verdict_test_manifest(id, "Refactor")),
             verify_loop: None,

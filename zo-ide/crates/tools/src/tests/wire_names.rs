@@ -143,7 +143,7 @@ fn the_wire_carries_what_both_clis_carry_and_defers_what_neither_offers() {
     let multi_edit = CoreTool::MultiEdit.wire();
     assert!(!claude.contains(multi_edit) && !codex.contains(multi_edit), "a CLI offers {multi_edit} again");
     assert!(!wire.contains_key(multi_edit), "{multi_edit} is still advertised");
-    let found = builtin_registry_outside_cwd_windows().search(&format!("select:{multi_edit}"), 1, None, None);
+    let found = builtin_registry_outside_cwd_windows().search(&format!("select:{multi_edit}"), 1);
     assert!(
         found.schemas.iter().any(|schema| schema.name == multi_edit),
         "{multi_edit} left the wire and cannot be found again"
@@ -265,10 +265,10 @@ fn a_first_call_under_the_names_zo_prints_reaches_the_tool() {
 /// never told it.
 #[test]
 fn a_refusal_the_shape_does_not_explain_is_left_in_the_tools_own_words() {
-    let refused = run_tool("skill_load", &json!({ "names": [] }))
-        .expect_err("an empty list asks for nothing")
+    let refused = run_tool("skill_search", &json!({ "task": "" }))
+        .expect_err("an empty task asks for nothing")
         .to_string();
-    assert!(refused.contains("names must not be empty"), "{refused}");
+    assert!(refused.contains("task must not be empty"), "{refused}");
     assert!(!refused.contains(" takes {"), "{refused}");
 
     let on_the_wire = run_tool("TodoWrite", &json!({ "nope": true }))

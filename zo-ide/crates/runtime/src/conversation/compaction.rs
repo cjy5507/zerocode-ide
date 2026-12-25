@@ -1872,7 +1872,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         if let Some(reminder) = super::reminders::build_post_compact_hook_context_reminder(
             post_compact.additional_context_messages(),
         ) {
-            self.replace_transient_system_reminder_by_prefix(
+            self.set_persisted_compaction_notice(
                 super::reminders::POST_COMPACT_HOOK_CONTEXT_REMINDER_PREFIX,
                 Some(&reminder),
             );

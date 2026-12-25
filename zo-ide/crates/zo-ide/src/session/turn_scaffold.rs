@@ -173,6 +173,9 @@ impl TurnScaffold<'_> {
     pub(crate) fn cancel_turn(&self) {
         self.cancel.store(true, Ordering::SeqCst);
         self.abort.abort();
+        // 도는 `Workflow` 는 끊을 수 없는 blocking 스레드에 있고 위의 깃발을
+        // 읽지 않는다 — 제 깃발을 따로 세워야 다음 단계를 시작하지 않는다.
+        tools::request_foreground_workflow_cancel();
         // 깃발 **다음에** 이것. 도구가 떠 있는 동안 턴은 런타임의
         // `await_cancellable_tool_dispatch` 안에 주차돼 있고, 그 `select!` 의
         // 두 팔은 "도구 완료" 와 "이 신호" 뿐이다 — 위의 깃발 둘은 거기서

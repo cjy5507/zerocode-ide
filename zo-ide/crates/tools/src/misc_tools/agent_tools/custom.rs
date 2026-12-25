@@ -257,7 +257,10 @@ pub(crate) fn parse_custom_agent(name_hint: &str, contents: &str) -> Option<Cust
                             }
                             tools = Some(names);
                         }
-                        "model" if !value.is_empty() => model = Some(value.to_string()),
+                        // `inherit` is how a file made for Claude Code names none.
+                        "model" if !value.is_empty() && !value.eq_ignore_ascii_case("inherit") => {
+                            model = Some(value.to_string());
+                        }
                         // Security-critical: a present-but-unreadable permission
                         // field (e.g. a nested YAML block the flat parser can't
                         // see, leaving an empty value) must reject the whole
@@ -429,6 +432,13 @@ mod tests {
                 "edit_file".to_string()
             ]
         );
+    }
+
+    /// `inherit`, in a file made for Claude Code, names no model.
+    #[test]
+    fn a_file_that_inherits_names_no_model() {
+        let agent = parse_custom_agent("x", "---\nname: x\nmodel: inherit\n---\nbody\n").expect("parses");
+        assert_eq!(agent.model, None);
     }
 
     /// A list below its key is that list, under the names the tools run by,

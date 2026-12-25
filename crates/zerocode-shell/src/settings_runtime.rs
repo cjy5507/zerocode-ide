@@ -2646,10 +2646,10 @@ pub(super) struct SettingsDocument {
     /// Markdown folder configured as the local second-brain vault.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) second_brain_vault: String,
-    /// The skill's weekly review runs as a zo cron turn in the vault — opt-in.
-    /// The record itself lives in the vault's zo cron registry
-    /// (`<vault>/.zo/registries/crons.json`, written by `zo cron`); this is
-    /// the switch the card shows and the status road reads the receipt for.
+    /// The skill's weekly review runs as one of the window's automations, in
+    /// a zo pane on the vault — opt-in. The job itself is in the automation
+    /// list; this is the switch the card shows and the status road reads the
+    /// receipt for.
     #[serde(default)]
     pub(super) second_brain_weekly_review: bool,
     /// External pages an agent reads whole in this window land in the vault's

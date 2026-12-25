@@ -122,28 +122,39 @@ impl Scratch {
 /// A token store in memory. `forget` records what it was asked to forget, so a
 /// test can see the store was reached without a credentials file existing.
 struct Tokens {
-    held: RefCell<BTreeSet<String>>,
+    /// Each server's name and the address it gave its token at.
+    held: RefCell<BTreeMap<String, String>>,
+    expired: bool,
     forgotten: RefCell<Vec<String>>,
 }
 
 impl Tokens {
     fn empty() -> Self {
         Self {
-            held: RefCell::new(BTreeSet::new()),
+            held: RefCell::new(BTreeMap::new()),
+            expired: false,
             forgotten: RefCell::new(Vec::new()),
         }
     }
 
-    fn holding(names: &[&str]) -> Self {
+    fn holding(name: &str, url: &str) -> Self {
         let store = Self::empty();
-        *store.held.borrow_mut() = names.iter().map(|name| (*name).to_string()).collect();
+        store.held.borrow_mut().insert(name.to_string(), url.to_string());
         store
     }
 }
 
 impl TokenStore for Tokens {
     fn names(&self) -> Result<BTreeSet<String>, String> {
-        Ok(self.held.borrow().clone())
+        Ok(self.held.borrow().keys().cloned().collect())
+    }
+
+    fn held_for(&self, name: &str, url: &str) -> Result<SignIn, String> {
+        Ok(match self.held.borrow().get(name) {
+            Some(given_at) if given_at == url && self.expired => SignIn::Expired,
+            Some(given_at) if given_at == url => SignIn::Token,
+            _ => SignIn::None,
+        })
     }
 
     fn forget(&self, name: &str) -> Result<(), String> {
@@ -272,6 +283,7 @@ fn what_add_wrote_the_loader_reads_back_in_both_scopes_and_both_transports() {
         headers: BTreeMap::new(),
         headers_helper: None,
         oauth: None,
+        tool_call_timeout_ms: None,
     });
 
     let config = scratch.loader().load().expect("load");
@@ -433,13 +445,42 @@ fn a_stored_token_shows_up_against_its_server() {
     scratch
         .run(&["add", "remote", "--url", "https://example.test/mcp"])
         .expect("add");
-    let tokens = Tokens::holding(&["remote"]);
+    let tokens = Tokens::holding("remote", "https://example.test/mcp");
     let printed = scratch.run_with(&["get", "remote"], &tokens).expect("report");
     assert!(printed.contains("token stored"), "{printed}");
     let printed = scratch
         .run_with(&["get", "remote", "--json"], &tokens)
         .expect("report");
     assert!(printed.contains("\"authenticated\":true"), "{printed}");
+
+    // The name points to another server now, which gave no token.
+    scratch
+        .run(&["add", "remote", "--url", "https://other.example.test/mcp"])
+        .expect("add");
+    let printed = scratch.run_with(&["get", "remote"], &tokens).expect("report");
+    assert!(printed.contains("no token stored"), "{printed}");
+}
+
+/// A token that zo no longer sends does not count as a sign-in, and `get` names
+/// the way to a new one.
+#[test]
+fn an_expired_token_is_said_to_be_expired() {
+    let scratch = Scratch::new();
+    scratch
+        .run(&["add", "remote", "--url", "https://example.test/mcp"])
+        .expect("add");
+    let tokens = Tokens {
+        expired: true,
+        ..Tokens::holding("remote", "https://example.test/mcp")
+    };
+    let printed = scratch.run_with(&["list"], &tokens).expect("report");
+    assert!(printed.contains(" expired "), "{printed}");
+    let printed = scratch.run_with(&["get", "remote"], &tokens).expect("report");
+    assert!(printed.contains("`zo mcp login remote`"), "{printed}");
+    let printed = scratch
+        .run_with(&["list", "--json"], &tokens)
+        .expect("report");
+    assert!(printed.contains("\"authenticated\":false"), "{printed}");
 }
 
 // --- writing edge cases ------------------------------------------------
@@ -563,7 +604,7 @@ fn the_scopes_flag_is_split_on_commas() {
 #[test]
 fn logout_forgets_a_stored_token_and_says_so_when_there_was_none() {
     let scratch = Scratch::new();
-    let tokens = Tokens::holding(&["remote"]);
+    let tokens = Tokens::holding("remote", "https://example.test/mcp");
     let printed = scratch
         .run_with(&["logout", "remote"], &tokens)
         .expect("logout");

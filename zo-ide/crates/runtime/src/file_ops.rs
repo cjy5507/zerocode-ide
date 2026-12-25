@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
 use glob::Pattern;
+use ignore::overrides::OverrideBuilder;
+use ignore::types::{Types, TypesBuilder};
 use ignore::WalkBuilder;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -217,6 +219,9 @@ pub struct GlobSearchOutput {
     pub num_files: usize,
     pub filenames: Vec<String>,
     pub truncated: bool,
+    /// What the search could not do, in words for its reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Parameters accepted by the grep-style search tool.
@@ -261,6 +266,9 @@ pub struct GrepSearchOutput {
     pub applied_limit: Option<usize>,
     #[serde(rename = "appliedOffset")]
     pub applied_offset: Option<usize>,
+    /// What the search could not do, in words for its reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Whether `path` is a JSON Lines file — where zo keeps a session's transcript,
@@ -755,7 +763,7 @@ pub fn replace_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Follow a leaf-symlink chain (bounded like Linux `MAXSYMLINKS`) to the file
 /// replacement actually targets. Mirrors the leaf-following half of
-/// `tools`' `resolve_for_boundary_check`; parent directories resolve through
+/// `core_types::paths::resolve_for_boundary_check`; parent directories resolve through
 /// the OS during the rename itself. A cycle (or an unreadable/absurdly long
 /// chain) refuses with the `ELOOP`-style error plain `fs::write` produced,
 /// instead of renaming the temp file over the link itself.
@@ -912,8 +920,7 @@ pub fn multi_edit_file(
                 format!("edit[{index}] failed: old_string and new_string must differ"),
             ));
         }
-        let new_string = replacement_with_line_ending(&updated, new_string);
-        updated = apply_text_edit(&updated, old_string, &new_string, *replace_all).map_err(|error| {
+        updated = apply_text_edit(&updated, old_string, new_string, *replace_all).map_err(|error| {
             io::Error::new(error.kind(), format!("edit[{index}] failed: {error}"))
         })?;
     }
@@ -951,6 +958,14 @@ fn apply_text_edit(
             "old_string and new_string must differ",
         ));
     }
+    // An empty text stands between every two characters. In an empty file it
+    // stands once, and an edit there writes the file.
+    if old_string.is_empty() && !original.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "old_string must not be empty in a file that has text",
+        ));
+    }
     let occurrences = original.matches(old_string).count();
     if occurrences == 0 {
         return whitespace_tolerant_replace(original, old_string, new_string, replace_all)?
@@ -967,11 +982,28 @@ fn apply_text_edit(
         ));
     }
 
-    Ok(if replace_all {
-        original.replace(old_string, new_string)
-    } else {
-        original.replacen(old_string, new_string, 1)
-    })
+    // `Read` shows no `\r`, so a model that writes `\n` into a CRLF file does
+    // not know: it means the line ending of the place. A text that spells a
+    // `\r` itself is taken as written.
+    let means_the_places_ending =
+        new_string.contains('\n') && !new_string.contains('\r') && original.contains("\r\n");
+    let mut updated = String::with_capacity(original.len() + new_string.len());
+    let mut cursor = 0usize;
+    for (at, found) in original.match_indices(old_string) {
+        // A match that opens on the `\n` of a `\r\n` takes the `\r` with it.
+        let splits_a_break = found.starts_with('\n') && original[cursor..at].ends_with('\r');
+        let start = at - usize::from(splits_a_break);
+        let end = at + found.len();
+        updated.push_str(&original[cursor..start]);
+        // The same text once converted: the edit is of the endings themselves.
+        let converted = means_the_places_ending
+            .then(|| new_string.replace('\n', line_ending_at(original, at)))
+            .filter(|converted| converted != &original[start..end]);
+        updated.push_str(converted.as_deref().unwrap_or(new_string));
+        cursor = end;
+    }
+    updated.push_str(&original[cursor..]);
+    Ok(updated)
 }
 
 /// Per-line trailing-whitespace + line-ending normalization, used only to
@@ -1025,25 +1057,23 @@ fn line_spans(text: &str) -> Vec<LineSpan<'_>> {
     lines
 }
 
-fn preferred_line_ending(text: &str) -> &'static str {
-    text.find('\n').map_or("\n", |index| {
-        if index > 0 && text.as_bytes()[index - 1] == b'\r' {
-            "\r\n"
-        } else {
-            "\n"
-        }
-    })
-}
-
-fn replacement_with_line_ending(original: &str, replacement: &str) -> String {
-    replacement
-        .replace("\r\n", "\n")
-        .replace('\n', preferred_line_ending(original))
+/// The ending of the line `at` stands on, or on an unfinished last line the
+/// ending of the line before. A file may mix them.
+fn line_ending_at(text: &str, at: usize) -> &'static str {
+    let line_break = text[at..]
+        .find('\n')
+        .map(|found| at + found)
+        .or_else(|| text[..at].rfind('\n'));
+    match line_break {
+        Some(end) if text[..end].ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
 }
 
 /// Attempt a whitespace-tolerant replacement when the exact `old_string` was
 /// not found. Untouched bytes are copied verbatim and replacement newlines use
-/// the file's existing style, so tolerant matching never normalizes a CRLF file.
+/// the style of the place they go to, so tolerant matching never normalizes a
+/// CRLF file.
 fn whitespace_tolerant_replace(
     original: &str,
     old_string: &str,
@@ -1054,11 +1084,19 @@ fn whitespace_tolerant_replace(
     if needle.is_empty() {
         return Ok(None);
     }
+    // In a CRLF file a line break at the end is the one that ends the last line
+    // named. It does not ask for a blank line after it, only for a line that is
+    // ended. A file with plain line ends holds that break as it is written.
+    let (needle, ends_its_line) = needle
+        .strip_suffix('\n')
+        .filter(|_| original.contains("\r\n"))
+        .map_or((needle.as_str(), false), |needle| (needle, true));
     let lines = line_spans(original);
     let needle_lines: Vec<&str> = needle.split('\n').collect();
     let mut match_line_starts = Vec::new();
-    if needle_lines.len() <= lines.len() {
-        for start in 0..=(lines.len() - needle_lines.len()) {
+    let reach = needle_lines.len() + usize::from(ends_its_line);
+    if reach <= lines.len() {
+        for start in 0..=(lines.len() - reach) {
             let window_matches = needle_lines
                 .iter()
                 .enumerate()
@@ -1086,10 +1124,8 @@ fn whitespace_tolerant_replace(
         ));
     }
 
-    let replacement = replacement_with_line_ending(original, new_string);
-    let mut updated = String::with_capacity(
-        original.len().saturating_sub(needle.len()) + replacement.len(),
-    );
+    let new_string = new_string.replace("\r\n", "\n");
+    let mut updated = String::with_capacity(original.len() + new_string.len());
     let mut cursor = 0usize;
     let mut next_available_line = 0usize;
     for start_line in match_line_starts {
@@ -1098,8 +1134,9 @@ fn whitespace_tolerant_replace(
         }
         let end_line = start_line + needle_lines.len() - 1;
         updated.push_str(&original[cursor..lines[start_line].start]);
-        updated.push_str(&replacement);
-        cursor = lines[end_line].content_end;
+        let ending = line_ending_at(original, lines[start_line].start);
+        updated.push_str(&new_string.replace('\n', ending));
+        cursor = if ends_its_line { lines[end_line + 1].start } else { lines[end_line].content_end };
         next_available_line = end_line + 1;
         if !replace_all {
             break;
@@ -1111,7 +1148,7 @@ fn whitespace_tolerant_replace(
 
 const MAX_GLOB_BRACE_EXPANSIONS: usize = 128;
 
-fn expand_glob_braces(pattern: &str) -> io::Result<Vec<String>> {
+pub(crate) fn expand_glob_braces(pattern: &str) -> io::Result<Vec<String>> {
     let mut pending = vec![pattern.to_owned()];
     let mut expanded = Vec::new();
 
@@ -1155,6 +1192,13 @@ fn expand_glob_braces(pattern: &str) -> io::Result<Vec<String>> {
     Ok(expanded)
 }
 
+/// Where a file pattern starts from: what stands before its first wildcard, for
+/// each of its brace alternatives. None for one no search runs with.
+pub(crate) fn glob_roots(pattern: &str) -> Vec<PathBuf> {
+    let alternatives = expand_glob_braces(pattern).unwrap_or_default();
+    alternatives.iter().map(|pattern| glob_literal_root(pattern)).collect()
+}
+
 fn next_brace_group(pattern: &str) -> Option<(usize, usize, Vec<&str>)> {
     let mut offset = 0usize;
     while let Some(relative_open) = pattern[offset..].find('{') {
@@ -1170,8 +1214,13 @@ fn next_brace_group(pattern: &str) -> Option<(usize, usize, Vec<&str>)> {
     None
 }
 
-/// Expands a glob pattern and returns matching filenames.
-pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
+/// Expands a glob pattern and returns matching filenames, but for those a
+/// permission rule keeps `left_out`.
+pub fn glob_search(
+    pattern: &str,
+    path: Option<&str>,
+    left_out: impl Fn(&Path) -> bool,
+) -> io::Result<GlobSearchOutput> {
     let started = Instant::now();
     let base_dir = match path {
         Some(path) if path.chars().any(|character| "*?[{".contains(character)) => {
@@ -1192,6 +1241,8 @@ pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOu
     };
 
     let mut matches = Vec::new();
+    // By their words: two alternatives may walk the same folder.
+    let mut unreadable = std::collections::BTreeSet::new();
     for expanded_pattern in expand_glob_braces(&search_pattern)? {
         let glob_matcher = Pattern::new(&expanded_pattern)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
@@ -1206,7 +1257,13 @@ pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOu
         // ignore filters applied. Missing brace alternatives behave like shell
         // globs and contribute no matches instead of failing the whole search.
         for entry in WalkBuilder::new(literal_root).standard_filters(true).build() {
-            let entry = entry.map_err(|error| io::Error::other(error.to_string()))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    unreadable.insert(error.to_string());
+                    continue;
+                }
+            };
             if entry
                 .file_type()
                 .is_some_and(|file_type| file_type.is_file())
@@ -1219,6 +1276,9 @@ pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOu
 
     matches.sort();
     matches.dedup();
+    let found = matches.len();
+    matches.retain(|path| !left_out(path));
+    let kept_back = found - matches.len();
     sort_newest_first(&mut matches, modified_time);
 
     let truncated = matches.len() > 100;
@@ -1233,6 +1293,7 @@ pub fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOu
         num_files: filenames.len(),
         filenames,
         truncated,
+        note: search_note(false, unreadable.len(), kept_back),
     })
 }
 
@@ -1254,8 +1315,12 @@ fn sort_newest_first(
     paths.sort_by_cached_key(|path| modified(path).map(Reverse));
 }
 
-/// Runs a regex search over workspace files with optional context lines.
-pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
+/// Runs a regex search over workspace files with optional context lines. A file
+/// a permission rule keeps `left_out` is not read.
+pub fn grep_search(
+    input: &GrepSearchInput,
+    left_out: impl Fn(&Path) -> bool,
+) -> io::Result<GrepSearchOutput> {
     let base_path = input
         .path
         .as_deref()
@@ -1263,15 +1328,8 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         .transpose()?
         .unwrap_or(std::env::current_dir()?);
 
-    let regex = build_search_regex(input)?;
-
-    let glob_filter = input
-        .glob
-        .as_deref()
-        .map(Pattern::new)
-        .transpose()
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-    let file_type = input.file_type.as_deref();
+    let (regex, as_plain_text) = build_search_regex(input)?;
+    let filters = SearchFilters::new(input)?;
     let output_mode = input
         .output_mode
         .clone()
@@ -1287,9 +1345,14 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
     // exact path prefixes).
     let mut content_rows: Vec<(usize, String)> = Vec::new();
     let mut total_matches = 0usize;
+    let mut kept_back = 0usize;
 
-    visit_search_files(&base_path, |file_path| {
-        if !matches_optional_filters(file_path, &base_path, glob_filter.as_ref(), file_type) {
+    let unreadable = visit_search_files(&base_path, input.glob.as_deref(), |file_path| {
+        if !filters.let_through(file_path, &base_path) {
+            return Ok(true);
+        }
+        if left_out(file_path) {
+            kept_back += 1;
             return Ok(true);
         }
 
@@ -1307,13 +1370,11 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         }
 
         let lines: Vec<&str> = file_contents.lines().collect();
-        let mut matched_lines = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
-            if regex.is_match(line) {
-                total_matches += 1;
-                matched_lines.push(index);
-            }
-        }
+        let matched_lines = if input.multiline.unwrap_or(false) {
+            lines_touched(&regex, &file_contents, lines.len())
+        } else {
+            (0..lines.len()).filter(|index| regex.is_match(lines[*index])).collect()
+        };
 
         if matched_lines.is_empty() {
             return Ok(true);
@@ -1349,6 +1410,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         Ok(output_mode == "content" || !grep_window_reached(filenames.len(), stop_after))
     })?;
 
+    let note = search_note(as_plain_text, unreadable, kept_back);
     if output_mode == "content" {
         return Ok(windowed_grep_content_output(
             output_mode,
@@ -1356,6 +1418,7 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
             content_rows,
             input.head_limit,
             input.offset,
+            note,
         ));
     }
 
@@ -1370,7 +1433,42 @@ pub fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
         num_matches: (output_mode == "count").then_some(total_matches),
         applied_limit,
         applied_offset,
+        note,
     })
+}
+
+/// What the reader of a search has to know beside its hits, or it takes "0
+/// files" for more than it says: the pattern was read as plain text, or part
+/// of the tree could not be read, or is not to be.
+fn search_note(as_plain_text: bool, unreadable: usize, kept_back: usize) -> Option<String> {
+    let mut notes = Vec::new();
+    if as_plain_text {
+        notes.push("pattern is not a valid regex, searched as plain text".to_string());
+    }
+    if unreadable > 0 {
+        notes.push(format!("unreadable paths skipped: {unreadable}"));
+    }
+    if kept_back > 0 {
+        notes.push(format!("files left out by a permission rule about reading: {kept_back}"));
+    }
+    (!notes.is_empty()).then(|| notes.join(" · "))
+}
+
+/// The lines, counted from 0, that the matches of `regex` in the whole of
+/// `text` touch. A match may run over several, and each is listed once.
+fn lines_touched(regex: &Regex, text: &str, line_count: usize) -> Vec<usize> {
+    let breaks = |part: &str| part.matches('\n').count();
+    let mut touched = Vec::new();
+    let (mut line, mut at, mut next) = (0_usize, 0_usize, 0_usize);
+    for found in regex.find_iter(text) {
+        line += breaks(&text[at..found.start()]);
+        at = found.start();
+        // The line break a match ends on belongs to the line it closes.
+        let last = line + breaks(found.as_str().strip_suffix('\n').unwrap_or(found.as_str()));
+        touched.extend(line.max(next)..(last + 1).min(line_count));
+        next = last + 1;
+    }
+    touched
 }
 
 /// Merge overlapping/adjacent per-match context windows into disjoint line
@@ -1408,6 +1506,7 @@ fn windowed_grep_content_output(
     content_rows: Vec<(usize, String)>,
     head_limit: Option<usize>,
     offset: Option<usize>,
+    note: Option<String>,
 ) -> GrepSearchOutput {
     let (rows, applied_limit, applied_offset) = apply_limit(content_rows, head_limit, offset);
     let mut window_filenames: Vec<String> = Vec::new();
@@ -1435,6 +1534,7 @@ fn windowed_grep_content_output(
         num_matches: None,
         applied_limit,
         applied_offset,
+        note,
     }
 }
 
@@ -1474,38 +1574,94 @@ fn glob_matches_candidate(pattern: &Pattern, path: &Path, base_path: &Path) -> b
         || pattern.matches(&path.to_string_lossy())
 }
 
-fn matches_optional_filters(
-    path: &Path,
-    base_path: &Path,
-    glob_filter: Option<&Pattern>,
-    file_type: Option<&str>,
-) -> bool {
-    if let Some(pattern) = glob_filter {
-        if !glob_matches_candidate(pattern, path, base_path) {
-            return false;
-        }
-    }
-
-    if let Some(ext) = file_type {
-        if path.extension().and_then(|value| value.to_str()) != Some(ext) {
-            return false;
-        }
-    }
-
-    true
+/// Which files a search's `glob` and `type` let through. A `glob` that opens
+/// with `!` names what is left out, folders too, so the walk holds it
+/// ([`visit_search_files`]). Models send `""` for a field they do not use, so
+/// a blank one filters nothing.
+struct SearchFilters {
+    /// The `glob` with its braces spelled out, which [`Pattern`] does not
+    /// read. One of them has to match.
+    globs: Option<Vec<Pattern>>,
+    types: Option<Types>,
 }
 
-fn visit_search_files(
-    base_path: &Path,
-    mut visitor: impl FnMut(&Path) -> io::Result<bool>,
-) -> io::Result<()> {
-    if base_path.is_file() {
-        let _ = visitor(base_path)?;
-        return Ok(());
+impl SearchFilters {
+    fn new(input: &GrepSearchInput) -> io::Result<Self> {
+        let globs = input
+            .glob
+            .as_deref()
+            .filter(|glob| !glob.trim().is_empty() && !glob.starts_with('!'))
+            .map(|glob| {
+                expand_glob_braces(glob)?
+                    .iter()
+                    .map(|glob| Pattern::new(glob))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))
+            })
+            .transpose()?;
+        let types = input
+            .file_type
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .map(search_type)
+            .transpose()?;
+        Ok(Self { globs, types })
     }
 
-    for entry in WalkBuilder::new(base_path).standard_filters(true).build() {
-        let entry = entry.map_err(|error| io::Error::other(error.to_string()))?;
+    fn let_through(&self, path: &Path, base_path: &Path) -> bool {
+        self.globs.as_ref().is_none_or(|globs| {
+            globs.iter().any(|glob| glob_matches_candidate(glob, path, base_path))
+        }) && self.types.as_ref().is_none_or(|types| types.matched(path, false).is_whitelist())
+    }
+}
+
+/// The files a search's `type` names. Models send a language (`rust`) as well
+/// as an extension (`rs`, `tsx`): the first is ripgrep's, which also gives `ts`
+/// its `.tsx`; a word its table does not hold is the extension itself.
+fn search_type(name: &str) -> io::Result<Types> {
+    let mut types = TypesBuilder::new();
+    types.add_defaults();
+    let added = if types.definitions().iter().any(|known| known.name() == name) {
+        Ok(())
+    } else {
+        types.add(name, &format!("*.{name}"))
+    };
+    added.and_then(|()| types.select(name).build()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("type takes one file type (rust, ts, py) or one extension, not `{name}`"),
+        )
+    })
+}
+
+/// Hands `visitor` every file under `base_path` that is not ignored, nor left
+/// out by a `glob` that opens with `!`, until it says to stop. Returns how
+/// many paths could not be read: one such folder does not end the search.
+fn visit_search_files(
+    base_path: &Path,
+    glob: Option<&str>,
+    mut visitor: impl FnMut(&Path) -> io::Result<bool>,
+) -> io::Result<usize> {
+    if base_path.is_file() {
+        let _ = visitor(base_path)?;
+        return Ok(0);
+    }
+
+    let mut walk = WalkBuilder::new(base_path);
+    walk.standard_filters(true);
+    if let Some(glob) = glob.filter(|glob| glob.starts_with('!')) {
+        let left_out = OverrideBuilder::new(base_path)
+            .add(glob)
+            .and_then(|builder| builder.build())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        walk.overrides(left_out);
+    }
+    let mut unreadable = 0;
+    for entry in walk.build() {
+        let Ok(entry) = entry else {
+            unreadable += 1;
+            continue;
+        };
         if entry
             .file_type()
             .is_some_and(|file_type| file_type.is_file())
@@ -1514,28 +1670,29 @@ fn visit_search_files(
             break;
         }
     }
-    Ok(())
+    Ok(unreadable)
 }
 
-fn build_search_regex(input: &GrepSearchInput) -> io::Result<Regex> {
-    let mut builder = RegexBuilder::new(&input.pattern);
-    builder
-        .case_insensitive(input.case_insensitive.unwrap_or(false))
-        .dot_matches_new_line(input.multiline.unwrap_or(false));
-    match builder.build() {
-        Ok(regex) => Ok(regex),
-        Err(error) => {
-            let mut literal_builder = RegexBuilder::new(&regex::escape(&input.pattern));
-            literal_builder
-                .case_insensitive(input.case_insensitive.unwrap_or(false))
-                .dot_matches_new_line(input.multiline.unwrap_or(false));
-            literal_builder.build().map_err(|literal_error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("{error}; literal fallback failed: {literal_error}"),
-                )
-            })
-        }
+/// The regex a search runs, and whether its pattern is searched as plain text
+/// because it is no regex. `^` and `$` stand at a line's ends in every mode:
+/// counting and `multiline` read a file as one text.
+fn build_search_regex(input: &GrepSearchInput) -> io::Result<(Regex, bool)> {
+    let build = |pattern: &str| {
+        RegexBuilder::new(pattern)
+            .case_insensitive(input.case_insensitive.unwrap_or(false))
+            .multi_line(true)
+            .dot_matches_new_line(input.multiline.unwrap_or(false))
+            .build()
+    };
+    match build(&input.pattern) {
+        Ok(regex) => Ok((regex, false)),
+        Err(error) => match build(&regex::escape(&input.pattern)) {
+            Ok(regex) => Ok((regex, true)),
+            Err(literal_error) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{error}; literal fallback failed: {literal_error}"),
+            )),
+        },
     }
 }
 
@@ -1675,9 +1832,17 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        edit_file, glob_search, grep_search, is_symlink_escape, read_file, read_file_in_workspace,
-        sort_newest_first, write_file, GrepSearchInput, DEFAULT_READ_LINE_LIMIT, MAX_WRITE_SIZE,
+        edit_file, is_symlink_escape, read_file, read_file_in_workspace, sort_newest_first, write_file,
+        GlobSearchOutput, GrepSearchInput, GrepSearchOutput, DEFAULT_READ_LINE_LIMIT, MAX_WRITE_SIZE,
     };
+
+    fn glob_search(pattern: &str, path: Option<&str>) -> io::Result<GlobSearchOutput> {
+        super::glob_search(pattern, path, |_| false)
+    }
+
+    fn grep_search(input: &GrepSearchInput) -> io::Result<GrepSearchOutput> {
+        super::grep_search(input, |_| false)
+    }
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         let unique = SystemTime::now()
@@ -2115,6 +2280,74 @@ mod tests {
         );
     }
 
+    /// What `edit_file` and `multi_edit_file` make of `original`, one edit each.
+    fn edited(original: &str, old: &str, new: &str, replace_all: bool) -> io::Result<String> {
+        // Several tests call this at once, and a clock tick may be shared.
+        let path = temp_path(&format!("edit-bytes-{:?}", std::thread::current().id()));
+        std::fs::write(&path, original).expect("seed");
+        let one = edit_file(path.to_string_lossy().as_ref(), old, new, replace_all);
+        let by_one = std::fs::read_to_string(&path).expect("read back");
+        std::fs::write(&path, original).expect("seed");
+        let multi = super::multi_edit_file(path.to_string_lossy().as_ref(), &[(old, new, replace_all)]);
+        let by_multi = std::fs::read_to_string(&path).expect("read back");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(by_one, by_multi, "the two tools agree");
+        if one.is_err() {
+            assert_eq!(by_one, original, "a refused edit writes nothing");
+        }
+        one.and(multi).map(|_| by_one)
+    }
+
+    /// `Read` shows no `\r`, so a model's `\n` is the ending of the place it
+    /// goes to: `\n` stood in a CRLF file wherever `old_string` was one line,
+    /// and a file that mixes both got the ending of its first line.
+    #[test]
+    fn an_edit_takes_the_line_ending_of_the_place_it_goes_to() {
+        let to = |original: &str, old: &str, new: &str| edited(original, old, new, false).expect("edits");
+        assert_eq!(to("a\r\nb\r\n", "b", "b\nc"), "a\r\nb\r\nc\r\n");
+        assert_eq!(to("a\r\nb", "b", "b\nc"), "a\r\nb\r\nc");
+        assert_eq!(to("a\nb\r\nc\n", "b", "b\nx"), "a\nb\r\nx\r\nc\n");
+        assert_eq!(to("a\r\nb\nc\r\n", "b", "b\nx"), "a\r\nb\nx\nc\r\n");
+        assert_eq!(to("a\nb \r\nc\r\nd\n", "b\nc", "x\ny"), "a\nx\r\ny\r\nd\n");
+        assert_eq!(to("a\r\nb\r\n", "\nb", "\nx\nb"), "a\r\nx\r\nb\r\n");
+        assert_eq!(to("a\nb\n", "b", "b\nc"), "a\nb\nc\n");
+    }
+
+    /// An `old_string` that ends in a line break was looked for with a blank
+    /// line after it wherever the file does not hold it byte for byte.
+    #[test]
+    fn an_old_string_that_ends_a_line_is_found_in_a_crlf_file() {
+        let to = |original: &str, old: &str, new: &str| edited(original, old, new, false).expect("edits");
+        assert_eq!(to("a\r\nb\r\nc\r\n", "b\n", "B\n"), "a\r\nB\r\nc\r\n");
+        assert_eq!(to("a\r\nb\r\nc\r\n", "a\nb\n", ""), "c\r\n");
+        assert_eq!(to("a\r\nb\r\n", "b\n", "B\n"), "a\r\nB\r\n");
+        assert_eq!(to("b\r\n\r\nc\r\n", "b\n", "B\n"), "B\r\n\r\nc\r\n");
+        assert_eq!(edited("b\r\na\r\nb\r\n", "b\n", "", true).expect("edits"), "a\r\n");
+        // A last line without a line break, and a file with plain line ends.
+        for original in ["a\r\nb", "a\nb  \nc\n"] {
+            let refused = edited(original, "b\n", "B\n", false).expect_err("not there as written");
+            assert_eq!(refused.kind(), io::ErrorKind::NotFound, "{original:?}");
+        }
+    }
+
+    /// Changing the line endings themselves is an edit too.
+    #[test]
+    fn an_edit_that_spells_the_line_ending_is_taken_as_written() {
+        assert_eq!(edited("a\r\nb\r\n", "\r\n", "\n", true).expect("edits"), "a\nb\n");
+        assert_eq!(edited("a\nb\n", "\n", "\r\n", true).expect("edits"), "a\r\nb\r\n");
+    }
+
+    /// An empty text stands between every two characters: with `replace_all`
+    /// the new text went into each of those places.
+    #[test]
+    fn an_empty_old_string_is_refused_in_a_file_that_has_text() {
+        for replace_all in [false, true] {
+            let refused = edited("abc\n", "", "x", replace_all).expect_err("nothing is named");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(edited("", "", "first\n", false).expect("an empty file is written"), "first\n");
+    }
+
     #[test]
     fn edit_refuses_ambiguous_whitespace_match_without_replace_all() {
         let path = temp_path("edit-ambiguous.txt");
@@ -2183,6 +2416,7 @@ mod tests {
     #[test]
     fn add_dir_roots_extend_workspace_boundary() {
         use super::{set_additional_workspace_roots, validate_workspace_boundary};
+        let _lock = crate::test_env_lock();
         let workspace = temp_path("boundary-ws");
         let extra = temp_path("boundary-extra");
         std::fs::create_dir_all(&workspace).expect("workspace");
@@ -2873,6 +3107,163 @@ needle b
             .content
             .unwrap_or_default()
             .contains("func (runner localScanRunner"));
+    }
+
+    /// A search as a model calls it.
+    fn search(dir: &std::path::Path, mut call: serde_json::Value) -> io::Result<super::GrepSearchOutput> {
+        call["path"] = dir.to_string_lossy().into();
+        grep_search(&serde_json::from_value(call).expect("a search's input"))
+    }
+
+    fn folder_of_sources(label: &str) -> PathBuf {
+        let dir = temp_path(label);
+        std::fs::create_dir_all(dir.join("tests")).expect("directory should be created");
+        for name in ["a.ts", "b.tsx", "c.rs", "tests/d.ts"] {
+            std::fs::write(dir.join(name), "needle\n").expect("source file");
+        }
+        dir
+    }
+
+    /// `*.{ts,tsx}` and `!tests` are what `rg --glob` takes. Both selected no
+    /// file at all, and the search said there was no match.
+    /// A search says nothing of a file it leaves out but that there is one.
+    #[test]
+    fn a_search_counts_what_it_leaves_out() {
+        let dir = temp_path("left-out");
+        std::fs::create_dir_all(&dir).expect("a folder");
+        std::fs::write(dir.join("app.txt"), "TOKEN is read here\n").expect("app.txt");
+        std::fs::write(dir.join("secret.txt"), "TOKEN=1\n").expect("secret.txt");
+        let left_out = |path: &Path| path.ends_with("secret.txt");
+        let place = dir.to_string_lossy();
+
+        let listed = super::glob_search("*.txt", Some(&place), left_out).expect("a list");
+        assert_eq!((listed.num_files, listed.truncated), (1, false));
+        let note = Some("files left out by a permission rule about reading: 1");
+        assert_eq!(listed.note.as_deref(), note);
+        for mode in ["content", "count", "files_with_matches"] {
+            let input = serde_json::json!({ "pattern": "TOKEN", "path": place, "output_mode": mode });
+            let input: GrepSearchInput = serde_json::from_value(input).expect("a search");
+            let found = super::grep_search(&input, left_out).expect("an answer");
+            assert_eq!((found.num_files, found.note.as_deref()), (1, note), "{mode}");
+            assert!(!format!("{found:?}").contains("secret"), "{mode}: {found:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_search_glob_takes_braces_and_an_exclusion() {
+        let dir = folder_of_sources("grep-glob-forms");
+        let files = |glob: &str| {
+            search(&dir, serde_json::json!({ "pattern": "needle", "glob": glob }))
+                .expect("grep should succeed")
+                .num_files
+        };
+        assert_eq!(files("*.{ts,tsx}"), 3);
+        assert_eq!(files("!*.ts"), 2, "b.tsx and c.rs");
+        assert_eq!(files("!*.{ts,tsx}"), 1, "c.rs");
+        assert_eq!(files("!tests"), 3, "all but the folder's one file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `rust` is a type, not an extension: compared with one it found nothing.
+    #[test]
+    fn a_search_type_is_a_language_or_an_extension() {
+        let dir = folder_of_sources("grep-types");
+        let files = |file_type: &str| {
+            search(&dir, serde_json::json!({ "pattern": "needle", "type": file_type }))
+                .map(|output| output.num_files)
+        };
+        assert_eq!(files("rust").expect("a language"), 1);
+        assert_eq!(files("rs").expect("an extension"), 1);
+        assert_eq!(files("ts").expect("a language with two extensions"), 3);
+        assert_eq!(files("tsx").expect("one of them"), 1);
+        let refused = files("ts,tsx").expect_err("two types are not one");
+        assert!(refused.to_string().contains("one extension"), "{refused}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blank_search_filter_filters_nothing() {
+        let dir = folder_of_sources("grep-blank-filters");
+        for blank in ["", " "] {
+            let hit = search(&dir, serde_json::json!({ "pattern": "needle", "glob": blank, "type": blank }))
+                .expect("grep should succeed");
+            assert_eq!(hit.num_files, 4, "blank: {blank:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `multiline` took effect in `count` alone; the other two modes tested one
+    /// line at a time. A match over a session record's lines still hands back
+    /// no reasoning, and `^` counts in every line.
+    #[test]
+    fn a_multiline_search_shows_every_line_a_match_touches() {
+        let dir = temp_path("grep-multiline");
+        std::fs::create_dir_all(&dir).expect("directory should be created");
+        std::fs::write(dir.join("a.txt"), "first\nopen {\n  body\n}\nlast\n").expect("text file");
+        let hit = search(
+            &dir,
+            serde_json::json!({ "pattern": r"open \{.*?\}\n", "output_mode": "content", "multiline": true }),
+        )
+        .expect("grep should succeed");
+        let rows: Vec<String> = hit
+            .content
+            .unwrap_or_default()
+            .lines()
+            .map(|row| row.rsplit_once("a.txt:").map_or(row, |(_, row)| row).to_string())
+            .collect();
+        assert_eq!(rows, ["2:open {", "3:  body", "4:}"]);
+
+        let starts = search(&dir, serde_json::json!({ "pattern": "^[a-z]", "output_mode": "count" }))
+            .expect("grep should succeed");
+        assert_eq!(starts.num_matches, Some(3), "first, open and last");
+
+        let record = format!("{}\n{}\n", a_user_line("count the cards"), record_line_with_reasoning(REASONING_SENTINEL, "Done."));
+        std::fs::write(dir.join("session-1.jsonl"), record).expect("record");
+        let masked = search(
+            &dir,
+            serde_json::json!({ "pattern": "count the cards.*Done", "output_mode": "content", "multiline": true }),
+        )
+        .expect("grep should succeed")
+        .content
+        .unwrap_or_default();
+        assert!(masked.contains("Done."), "{masked}");
+        assert!(!masked.contains(REASONING_SENTINEL), "{masked}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the model reads of a search says that its pattern was no regex, and
+    /// that a folder could not be read — one such folder ended both searches.
+    #[test]
+    fn what_a_search_could_not_do_reaches_the_model() {
+        let dir = folder_of_sources("grep-notes");
+        let read_by_the_model = |raw: String, tool: &str| {
+            crate::context_compression::compress_tool_output(&raw, tool, Some(&dir)).content
+        };
+        let as_text = search(&dir, serde_json::json!({ "pattern": "needle(" })).expect("grep should succeed");
+        let as_text = read_by_the_model(serde_json::to_string_pretty(&as_text).expect("json"), "grep_search");
+        assert!(as_text.contains("searched as plain text"), "{as_text}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let denied = dir.join("denied");
+            std::fs::create_dir_all(&denied).expect("mkdir denied");
+            std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o000)).expect("chmod denied");
+            // Root reads every folder; there is nothing to skip then.
+            let shut = std::fs::read_dir(&denied).is_err();
+            let grepped = search(&dir, serde_json::json!({ "pattern": "needle" }));
+            let globbed = glob_search("**/*.{ts,tsx}", Some(dir.to_string_lossy().as_ref()));
+            std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o755)).ok();
+            let grepped = serde_json::to_string_pretty(&grepped.expect("the rest is searched")).expect("json");
+            let globbed = serde_json::to_string_pretty(&globbed.expect("the rest is listed")).expect("json");
+            for (raw, tool, found) in [(grepped, "grep_search", "c.rs"), (globbed, "glob_search", "b.tsx")] {
+                let shown = read_by_the_model(raw, tool);
+                assert!(shown.contains(found), "{shown}");
+                assert_eq!(shown.contains("unreadable paths skipped: 1"), shut, "{shown}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 잠금을 쥔 채 죽은 주인의 잠금은 되찾는다: 살아 있는 주인의 것은 폴 예산만큼 기다린 뒤 비켜서고, pid를 아직 적지 않은

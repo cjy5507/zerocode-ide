@@ -63,11 +63,12 @@ pub(crate) use agent_tools::{
     agent_usage_cost_for_attempt, AgentUsageCost, wait_for_next_agent_completions,
     agent_worker_generation_is_live, cancel_and_salvage_agent_attempt,
     build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
+    claude_login_read_again, renew_claude_login,
     goes_the_sessions_way, agent_permission_policy, allowed_tools_for_subagent, apply_helper_model_to_agent_input,
     custom_agent_declares_model, inspection_shell_for_subagent, cancel_and_salvage_agent,
     execute_agent_with_parent_model_and_hooks, execute_agent_with_spawn,
     execute_agent_with_spawn_and_parent_model_and_hooks, final_assistant_text,
-    normalize_subagent_type, persist_agent_terminal_state, push_output_block,
+    normalize_subagent_type, persist_agent_terminal_state, push_output_block, run_on_the_named_model,
     wait_for_agent_completions_cancellable, workflow_concurrency_limit,
     agent_activity_snapshot_by_id, AgentActivitySnapshot, AgentInput, AgentJob, AgentOutput,
     SubagentToolExecutor, AGENT_MODEL_ENV,
@@ -94,10 +95,9 @@ pub(crate) use retrieve_output::{run_retrieve_tool_output, RetrieveToolOutputInp
 pub(crate) use session_recall::{run_session_recall, SessionRecallInput};
 #[cfg(test)]
 pub(crate) use skill_tools::execute_skill;
-pub use skill_tools::{stranded_proposed_skills, ProposedSkill};
 pub(crate) use skill_tools::{
     normalize_skill_slug, parse_skill_frontmatter_field, render_proposed_skill, write_atomic_new,
-    write_atomic_replace, SkillDistillInput, SkillInput, SkillLoadInput, SkillReviewInput,
+    write_atomic_replace, SkillDistillInput, SkillInput, SkillReviewInput,
     SkillSearchInput,
 };
 
@@ -110,11 +110,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    epoch_seconds_now, mvp_tool_specs, to_pretty_json, GlobalToolRegistry, SearchableToolSpec,
+    epoch_seconds_now, mvp_tool_specs, to_pretty_json, GlobalToolRegistry, HandedOn, SearchableToolSpec,
     ToolContext, ToolError, ToolSpec,
 };
 use runtime::subagent_panes::{AgeRule, SteerReceipt};
-use runtime::{McpDegradedReport, RuntimeHookConfig};
 
 use super::{execute_tool_with_context, from_value, maybe_enforce_permission_check};
 
@@ -684,10 +683,10 @@ pub struct ToolSearchOutput {
     pub normalized_query: String,
     #[serde(rename = "total_deferred_tools")]
     pub total_deferred_tools: usize,
-    #[serde(rename = "pending_mcp_servers")]
-    pub pending_mcp_servers: Option<Vec<String>>,
-    #[serde(rename = "mcp_degraded", skip_serializing_if = "Option::is_none")]
-    pub mcp_degraded: Option<McpDegradedReport>,
+    /// The configured MCP servers whose tools are not here, a line for each
+    /// with the reason. Absent when every server answered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_mcp_servers: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -705,7 +704,7 @@ struct StructuredOutputResult {
 // --- run_* entry points ---
 
 pub(crate) fn run_skill(input: SkillInput, ctx: &ToolContext) -> Result<String, ToolError> {
-    let output = skill_tools::execute_skill(input)?;
+    let output = skill_tools::execute_skill_at(input, &tool_cwd(ctx))?;
     let text = to_pretty_json(&output)?;
     ctx.note_artifact_skill_read(std::path::Path::new(&output.path));
     if let Some(cwd) = graded_turn(ctx) {
@@ -770,20 +769,6 @@ pub(crate) fn run_jev(input: &JevInput, ctx: &ToolContext) -> Result<String, Too
     to_pretty_json(smart_router::jev_decide_with_media(&cwd, JevCaller::Tool, &question, &attachments))
 }
 
-pub(crate) fn run_skill_load(
-    input: &SkillLoadInput,
-    ctx: &ToolContext,
-) -> Result<String, ToolError> {
-    let output = skill_tools::execute_skill_load(input, &tool_cwd(ctx))?;
-    for skill in &output.skills {
-        ctx.note_artifact_skill_read(std::path::Path::new(&skill.path));
-    }
-    if let (Some(cwd), Some(first)) = (graded_turn(ctx), output.skills.first()) {
-        note_loaded_skill(&cwd, &first.skill);
-    }
-    to_pretty_json(&output)
-}
-
 pub(crate) fn run_skill_distill(input: &SkillDistillInput) -> Result<String, ToolError> {
     to_pretty_json(skill_tools::execute_skill_distill(input)?)
 }
@@ -801,6 +786,11 @@ const BACKGROUND_AGENT_NOTE: &str = "Agent is running in the background; you wil
     {to, message}, its name as `to`. If it stops being worth its remaining cost, end \
     it with StopAgent and this agentId rather than leaving it running unwatched.";
 
+/// [`BACKGROUND_AGENT_NOTE`] where no host brings the result back.
+const UNDELIVERED_AGENT_NOTE: &str = "Agent is running in the background, and no message will bring \
+    you its result: it writes it to `outputFile`, under the last `## Result`. Read it there before \
+    you finish.";
+
 /// Why an agent the model did not start in the background goes on there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockingHandoff {
@@ -815,13 +805,18 @@ fn running_background_agent_result(
     handoff: Option<BlockingHandoff>,
 ) -> Result<String, ToolError> {
     agent_tools::hand_agent_to_background(&manifest.agent_id);
+    let running = if agent_tools::host_brings_results_back() {
+        BACKGROUND_AGENT_NOTE
+    } else {
+        UNDELIVERED_AGENT_NOTE
+    };
     let note = match handoff {
-        None => BACKGROUND_AGENT_NOTE.to_string(),
+        None => running.to_string(),
         Some(BlockingHandoff::WaitTimedOut) => format!(
-            "{BACKGROUND_AGENT_NOTE} The blocking wait timed out, but the agent keeps running."
+            "{running} The blocking wait timed out, but the agent keeps running."
         ),
         Some(BlockingHandoff::TurnStopped) => format!(
-            "{BACKGROUND_AGENT_NOTE} The turn that was waiting for it stopped, but the agent keeps running."
+            "{running} The turn that was waiting for it stopped, but the agent keeps running."
         ),
     };
     let mut result = json!({
@@ -914,7 +909,7 @@ fn finish_blocking_agent_call(
 pub(crate) fn run_agent(
     input: AgentInput,
     parent_model: Option<&str>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<String, ToolError> {
     // Background mode: detach and return AT spawn time so the main model can
@@ -931,7 +926,7 @@ pub(crate) fn run_agent(
         let manifest = agent_tools::execute_agent_with_parent_model_and_hooks(
             input,
             parent_model,
-            hook_config,
+            handed_on,
         )?;
         return running_background_agent_result(&manifest, None);
     }
@@ -944,7 +939,7 @@ pub(crate) fn run_agent(
     let (manifest, completion) = agent_tools::execute_agent_blocking(
         input,
         parent_model,
-        hook_config,
+        handed_on,
         turn_stop,
     )?;
     finish_blocking_agent_call(&manifest, completion, turn_stop)
@@ -1092,7 +1087,9 @@ fn push_title(ctx: &ToolContext) -> String {
 pub(crate) fn run_spawn_multi_agent(
     input: &SpawnMultiAgentInput,
     parent_model: Option<&str>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
+    turn_stop: Option<&runtime::HookAbortSignal>,
+    named_model: Option<&'static str>,
 ) -> Result<String, ToolError> {
     if input.agents.is_empty() {
         return Err(ToolError::InvalidInput(
@@ -1167,6 +1164,7 @@ pub(crate) fn run_spawn_multi_agent(
     // any limit somebody named on a member — never the age of the call. A cut
     // leaves the window elapsed, which is what stops further spawns.
     let mut collect = CollectWindow::new(SPAWN_MULTI_AGENT_WAIT_TIMEOUT);
+    collect.stop = turn_stop.cloned();
     {
         for (idx, agent_val) in input.agents.iter().enumerate() {
             // Never spawn a fresh worker once the collection window has run out:
@@ -1215,7 +1213,7 @@ pub(crate) fn run_spawn_multi_agent(
                 // and, if either still bars a spawn, record an ordered timeout
                 // error for this input instead of spawning — preserving input
                 // order and result cardinality (aggregation keys by `index`).
-                if spawn_barred_after_reclaim(&in_flight, window, collect.deadline) {
+                if !collect.stopped() && spawn_barred_after_reclaim(&in_flight, window, collect.deadline) {
                     errors.push(serde_json::json!({
                         "index": idx,
                         "error": format!(
@@ -1225,6 +1223,10 @@ pub(crate) fn run_spawn_multi_agent(
                     }));
                     continue;
                 }
+            }
+            if collect.stopped() {
+                errors.push(json!({"index": idx, "error": "the turn stopped before this agent was spawned"}));
+                continue;
             }
             let prompt = agent_val
                 .get("prompt")
@@ -1427,13 +1429,14 @@ pub(crate) fn run_spawn_multi_agent(
                 sees,
                 sidekick,
             };
+            agent_tools::run_on_the_named_model(&mut agent_input, named_model);
             // Per-agent isolated worktree, when auto-isolation engaged and the
             // agent runs here: the ledger gives its workers their own. A failed
             // `create` degrades just this agent to the shared cwd (counted for an
             // honest note), never aborting the fan-out.
             let guard_slot = worktree_provider
                 .as_ref()
-                .filter(|_| !agent_tools::takes_the_ledger(&agent_input))
+                .filter(|_| !agent_tools::takes_the_ledger(&agent_input, handed_on))
                 .and_then(|provider| {
                     use crate::workflow_tools::worktree::WorktreeProvider as _;
                     provider.create(agent_input.name.as_deref().unwrap_or("agent")).ok()
@@ -1449,7 +1452,7 @@ pub(crate) fn run_spawn_multi_agent(
             match agent_tools::execute_agent_with_parent_model_and_hooks(
                 agent_input,
                 parent_model,
-                hook_config,
+                handed_on,
             ) {
                 Ok(output) => {
                     let display_name = output.label.as_deref().unwrap_or(&output.name).to_string();
@@ -1486,28 +1489,37 @@ pub(crate) fn run_spawn_multi_agent(
         // cancelled+salvaged here (not merely observed as `still_running`), so no
         // worktree merge-back/drop can race a live editor and tear a patch.
         drain_or_cancel_remaining_agents(&registry, &mut in_flight, &mut completions, &mut collect);
+        // The drain leaves members running only when the turn stopped. One in a
+        // worktree of this call cannot outlive it: nobody would merge its work back.
+        for (agent_id, _) in &all_guards {
+            if in_flight.contains(agent_id) {
+                reclaim_cancel_and_collect(&registry, agent_id, "the turn that waited for this fan-out stopped", &mut completions);
+            }
+        }
         // Merge each isolated agent's change-set back into the main tree in spawn
         // order (same 3-way apply the workflow engine uses), then drop the guards
         // to tear down every worktree at once — but ONLY for workers that have
         // physically exited. A cooperative cancel writes a terminal `stopped`
         // manifest immediately while the worker keeps running until it observes
-        // the abort (see `cancel_and_salvage_agent`), so the *generation-bound*
-        // `agent_worker_generation_is_live` (backed by the still-registered cancel
-        // signal for this exact run generation) is the real exit ack. Collecting
+        // the abort (see `cancel_and_salvage_agent`), so [`may_still_write`] asks
+        // for the real exit ack. Collecting
         // or dropping a still-live worker's worktree here would race a live editor
         // and remove a live worktree; those are handed to a background owner that
         // tears them down only after that exact worker generation actually exits,
         // and never merges their late change-set back (quarantine, not apply).
+        // The owner's teardown leaves a worktree with changes, which is named here.
         if let Some(provider) = worktree_provider.as_ref() {
             let mut ready: Vec<(String, Box<dyn crate::workflow_tools::worktree::WorktreeGuard>)> =
                 Vec::new();
             for (agent_id, guard) in std::mem::take(&mut all_guards) {
-                if !agent_id.is_empty()
-                    && agent_tools::agent_worker_generation_is_live(
-                        &agent_id,
-                        agent_tools::AGENT_INITIAL_RUN_GENERATION,
-                    )
-                {
+                if !agent_id.is_empty() && may_still_write(&agent_id, &completions) {
+                    errors.push(json!({
+                        "agentId": agent_id,
+                        "error": format!(
+                            "stopped while it worked, so its changes were not merged; if it made any, they are in {}",
+                            guard.path().display()
+                        ),
+                    }));
                     spawn_deferred_worktree_cleanup(
                         agent_id,
                         agent_tools::AGENT_INITIAL_RUN_GENERATION,
@@ -1521,6 +1533,22 @@ pub(crate) fn run_spawn_multi_agent(
             merge_back_fanout_worktrees(provider, &ready, &mut errors);
         }
         drop(all_guards);
+    }
+
+    // The runtime drops the result of a call whose turn stopped, so every
+    // member goes the background road, the ones that already ended too.
+    if collect.stopped() {
+        for agent_id in name_by_id.keys() {
+            agent_tools::hand_agent_to_background(agent_id);
+        }
+        return to_pretty_json(json!({
+            "status": "running",
+            "background": true,
+            "agents": spawned,
+            "errors": errors,
+            "note": "The turn that was waiting for these agents stopped, but they keep running. \
+                     Each one's result reaches you as its own task notification.",
+        }));
     }
 
     // 결과 합치기 — index 순서 유지를 위해 spawn 시 받은 idx 와 매칭.
@@ -1628,17 +1656,6 @@ pub(crate) fn run_spawn_multi_agent(
     to_pretty_json(summary)
 }
 
-fn wait_for_spawned_agent_completions(
-    agent_ids: &[String],
-    wait_timeout: Duration,
-) -> Vec<AgentCompletion> {
-    if agent_ids.is_empty() {
-        Vec::new()
-    } else {
-        agent_tools::wait_for_agent_completions(agent_ids, wait_timeout)
-    }
-}
-
 /// Final drain for the live fan-out scheduler: bring **every** still-in-flight
 /// agent to a terminal/cancelled state before the caller collects or drops any
 /// worktree.
@@ -1658,6 +1675,9 @@ fn wait_for_spawned_agent_completions(
 /// the subsequent per-agent worktree `collect_patch`/`drop` cannot race a writer
 /// and tear a patch. Result cardinality/order is unaffected: aggregation iterates
 /// the spawned set, and each agent now carries a real terminal completion.
+///
+/// When the turn that waits stops, it returns at once and leaves the members it
+/// was waiting for running, in `in_flight`.
 fn drain_or_cancel_remaining_agents(
     registry: &agent_tools::AgentRegistry,
     in_flight: &mut Vec<String>,
@@ -1672,7 +1692,11 @@ fn drain_or_cancel_remaining_agents(
             .deadline
             .saturating_duration_since(std::time::Instant::now())
             .max(Duration::ZERO);
-        let observed = wait_for_spawned_agent_completions(in_flight, remaining);
+        let observed = agent_tools::wait_for_agent_completions_cancellable(
+            in_flight,
+            remaining,
+            window.stop.as_ref().map(runtime::HookAbortSignal::flag),
+        );
         let terminal: std::collections::HashSet<String> = observed
             .iter()
             .filter(|c| agent_tools::agent_output_status_is_terminal(&c.status))
@@ -1686,7 +1710,7 @@ fn drain_or_cancel_remaining_agents(
             );
             in_flight.retain(|id| !terminal.contains(id));
         }
-        if in_flight.is_empty() {
+        if in_flight.is_empty() || window.stopped() {
             return;
         }
         // The deadline elapsed with live stragglers. A straggler that is still
@@ -1733,7 +1757,7 @@ const SPAWN_DEADLINE_EXTENSION_STEP: Duration = Duration::from_secs(10 * 60);
 /// `quiet` is the window the collection was given. Each time `deadline`
 /// passes, the members are looked at: one that is working pushes the clock on
 /// by `step`, and only the ones that are not are cut (t-12076).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct CollectWindow {
     /// When the members are next looked at.
     deadline: std::time::Instant,
@@ -1741,6 +1765,9 @@ struct CollectWindow {
     quiet: Duration,
     /// How far a look that finds a member working pushes the next look.
     step: Duration,
+    /// The stop of the turn that waits, where the host brings a background
+    /// member's result back (`ToolContext::turn_stop`).
+    stop: Option<runtime::HookAbortSignal>,
     /// How many looks found a member working — what a test reads; nothing in
     /// the collection depends on it, because nothing caps it (t-12076).
     #[cfg(test)]
@@ -1759,6 +1786,7 @@ impl CollectWindow {
             deadline: from + quiet,
             quiet,
             step,
+            stop: None,
             #[cfg(test)]
             extended: 0,
         }
@@ -1772,8 +1800,14 @@ impl CollectWindow {
             deadline,
             quiet: SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
             step: SPAWN_DEADLINE_EXTENSION_STEP,
+            stop: None,
             extended: 0,
         }
+    }
+
+    /// Whether the turn that waits for this collection stopped.
+    fn stopped(&self) -> bool {
+        self.stop.as_ref().is_some_and(runtime::HookAbortSignal::is_aborted)
     }
 
     /// A look found a member working: the next look is a step from now.
@@ -1908,8 +1942,9 @@ fn spawn_barred_after_reclaim(
 /// Reclaim at least one in-flight slot for the live fan-out scheduler.
 ///
 /// Blocks until *one or more* of the `in_flight` agents reaches a terminal
-/// completion (unlike [`wait_for_spawned_agent_completions`], which drains the
-/// whole set): the finished completions are moved into `completions` and their
+/// completion (unlike [`drain_or_cancel_remaining_agents`], which drains the
+/// whole set), or until the turn that waits stops, which frees nothing: the
+/// finished completions are moved into `completions` and their
 /// ids are removed from `in_flight`, freeing the slot(s) so the caller can start
 /// the next pending agent immediately. This is what turns the old chunk barrier
 /// into a rolling window — a slow sibling no longer blocks the next agent's start
@@ -1950,7 +1985,7 @@ fn reclaim_spawn_slots(
     if in_flight.is_empty() {
         return;
     }
-    loop {
+    while !window.stopped() {
         let slice = SPAWN_SLOT_RECLAIM_POLL.min(
             window
                 .deadline
@@ -2067,6 +2102,41 @@ fn drive_fanout_schedule(
         order.push(id);
     }
     order
+}
+
+/// Whether a fan-out member may still write in its worktree. A member that
+/// ended by itself publishes its completion before its worker leaves the
+/// registry, so only one that was stopped is asked for there.
+fn may_still_write(agent_id: &str, completions: &[AgentCompletion]) -> bool {
+    let ended_by_itself = completions
+        .iter()
+        .any(|completion| completion.agent_id == agent_id && completion.status != "stopped");
+    !ended_by_itself
+        && agent_tools::agent_worker_generation_is_live(agent_id, agent_tools::AGENT_INITIAL_RUN_GENERATION)
+}
+
+#[test]
+fn a_member_that_ended_by_itself_is_merged_while_its_worker_still_records() {
+    let (done, cut) = ("fan-out-member-done", "fan-out-member-cut");
+    let completion = |agent_id: &str, status: &str| AgentCompletion {
+        agent_id: agent_id.to_string(),
+        name: agent_id.to_string(),
+        status: status.to_string(),
+        result: None,
+        structured: None,
+        error: None,
+        run: core_types::helper_run::HelperRun::default(),
+    };
+    let completions = [completion(done, "completed"), completion(cut, "stopped")];
+    for id in [done, cut] {
+        agent_tools::register_agent_cancel_signal_for_tests(id, agent_tools::AGENT_INITIAL_RUN_GENERATION);
+    }
+    assert!(!may_still_write(done, &completions));
+    assert!(may_still_write(cut, &completions));
+    for id in [done, cut] {
+        agent_tools::unregister_agent_cancel_signal_for_tests(id, agent_tools::AGENT_INITIAL_RUN_GENERATION);
+    }
+    assert!(!may_still_write(cut, &completions));
 }
 
 /// Poll slice for the background worktree-cleanup owner while it waits for a
@@ -2272,9 +2342,10 @@ fn spawn_deferred_worktree_cleanup(
 /// tree (tracks 3-3 + 4-3), in spawn order, using the same collect-patch →
 /// 3-way-apply path the workflow engine uses. Best-effort: a clean worktree
 /// contributes nothing, and a patch that fails to collect or apply is recorded
-/// as a per-agent error note (left for manual resolution) rather than aborting
-/// — sibling change-sets still merge. Guards with no agent id (spawn failed
-/// after the worktree was created) are skipped.
+/// as a per-agent error note that names the worktree, which stays, rather than
+/// aborting — sibling change-sets still merge. Guards with no agent id (spawn
+/// failed after the worktree was created) are skipped. A merged worktree stays
+/// as well: in an unattended run a verifier of the member works in it next.
 fn merge_back_fanout_worktrees(
     provider: &dyn crate::workflow_tools::worktree::WorktreeProvider,
     guards: &[(
@@ -2287,21 +2358,19 @@ fn merge_back_fanout_worktrees(
         if agent_id.is_empty() {
             continue;
         }
-        match guard.collect_patch() {
-            Ok(None) => {}
-            Ok(Some(patch)) => {
-                if let Err(err) = provider.apply_patch(&patch) {
-                    errors.push(json!({
-                        "agentId": agent_id,
-                        "error": format!("worktree merge-back failed: {err}"),
-                    }));
-                }
-            }
-            Err(err) => errors.push(json!({
-                "agentId": agent_id,
-                "error": format!("collecting worktree changes failed: {err}"),
-            })),
-        }
+        let failure = match guard.collect_patch() {
+            Ok(None) => continue,
+            Ok(Some(patch)) => match provider.apply_patch(&patch) {
+                Ok(()) => continue,
+                Err(err) => format!("worktree merge-back failed: {err}"),
+            },
+            Err(err) => format!("collecting worktree changes failed: {err}"),
+        };
+        guard.settle(false);
+        errors.push(json!({
+            "agentId": agent_id,
+            "error": format!("{failure} (the work is in {})", guard.path().display()),
+        }));
     }
 }
 #[cfg(test)]
@@ -2891,7 +2960,7 @@ pub(crate) fn run_send_message(
     registry: Option<std::sync::Arc<agent_tools::AgentRegistry>>,
     input: &SendMessageInput,
     caller: Option<&crate::context::SubagentIdentity>,
-    hook_config: Option<&RuntimeHookConfig>,
+    handed_on: Option<&HandedOn>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
     parent_permission_mode: Option<runtime::PermissionMode>,
 ) -> Result<String, ToolError> {
@@ -2964,7 +3033,7 @@ pub(crate) fn run_send_message(
         registry,
         &manifest,
         &outgoing_message,
-        hook_config,
+        handed_on,
         mcp_passthrough,
         parent_permission_mode,
         input.refresh_harness,
@@ -2980,6 +3049,14 @@ pub(crate) fn run_send_message(
                 .last_receipt
                 .as_ref()
                 .map_or(SteerReceipt::Queued, |record| record.receipt);
+            let info = if agent_tools::host_brings_results_back() {
+                "Agent resumed in the background with its prior context intact; its \
+                 reply will be delivered to you in a later message. Do NOT poll its \
+                 output file."
+                    .to_string()
+            } else {
+                format!("{UNDELIVERED_AGENT_NOTE} outputFile: {}", resumed.manifest.output_file)
+            };
             to_pretty_json(json!({
                 "to": input.to,
                 "agentId": resumed.manifest.agent_id,
@@ -2987,9 +3064,7 @@ pub(crate) fn run_send_message(
                 "mode": "resume",
                 "delivered": true,
                 "sentAt": epoch_seconds_now(),
-                "info": "Agent resumed in the background with its prior context intact; its \
-                         reply will be delivered to you in a later message. Do NOT poll its \
-                         output file.",
+                "info": info,
                 "receipt": receipt.as_str(),
                 "execution": resumed.manifest.lifecycle.execution,
                 "harness": resumed.harness.as_str(),
@@ -3068,9 +3143,9 @@ pub enum AgentSendOutcome {
 
 /// Deliver `message` to the agent named/ided `target` on behalf of the USER —
 /// the Alt+A viewer's message box. Same steer/resume semantics as the
-/// model-facing `SendMessage` tool, minus session-context inheritance
-/// (MCP passthrough/hooks), which a user-initiated send has no handle on;
-/// the resumed agent's builtin toolset does not depend on it.
+/// model-facing `SendMessage` tool: a resumed agent keeps to what the session
+/// hands on now ([`AgentRegistry::handed_on`]). Only the session's MCP route
+/// is missing, so its MCP tools do not run in an agent resumed from here.
 /// `parent_permission_mode` is the host session's active mode — a resume
 /// re-clamps to it, so the fresh-spawn clamp is not escapable via the viewer.
 ///
@@ -3133,7 +3208,7 @@ pub fn send_agent_message_for_session(
         Some(std::sync::Arc::clone(registry)),
         &manifest,
         message,
-        None,
+        Some(&registry.handed_on()),
         None,
         parent_permission_mode,
         false,
@@ -3352,16 +3427,19 @@ fn wakeup_scheduler_status(session_id: Option<&str>) -> (&'static str, &'static 
     } else {
         (
             "unowned",
-            "no session is attached to this tool context, so nothing fires this wakeup; the record is kept for a headless reader",
+            "no session is attached to this tool context, so nothing fires this wakeup",
         )
     }
 }
 
+/// The record is written under `home`, the folder of the session, which is where
+/// the session looks for it: `EnterWorktree` takes the process to another one.
 pub(crate) fn run_schedule_wakeup(
     input: &ScheduleWakeupInput,
     session_id: Option<&str>,
+    home: Option<&std::path::Path>,
 ) -> Result<String, ToolError> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let home = home.map_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()), Into::into);
     let (scheduler, scheduler_note) = wakeup_scheduler_status(session_id);
     let reason = input
         .reason
@@ -3379,7 +3457,7 @@ pub(crate) fn run_schedule_wakeup(
             noop: input.noop,
             stop: true,
         };
-        let written = crate::wakeup_store::write(&cwd, &record)
+        let written = crate::wakeup_store::write(&home, &record)
             .map_err(|error| ToolError::Execution(error.to_string()))?;
         return to_pretty_json(json!({
             "wakeupId": written.id,
@@ -3417,7 +3495,7 @@ pub(crate) fn run_schedule_wakeup(
         noop: input.noop,
         stop: false,
     };
-    let written = crate::wakeup_store::write(&cwd, &record)
+    let written = crate::wakeup_store::write(&home, &record)
         .map_err(|error| ToolError::Execution(error.to_string()))?;
 
     to_pretty_json(json!({
@@ -3483,7 +3561,7 @@ fn execute_tool_search(input: &ToolSearchInput, ctx: &ToolContext) -> ToolSearch
     if let Some(passthrough) = ctx.mcp_passthrough() {
         let _ = registry.set_runtime_tools(passthrough.definitions_snapshot());
     }
-    registry.search(&input.query, input.max_results.unwrap_or(5), None, None)
+    registry.search(&input.query, input.max_results.unwrap_or(5))
 }
 
 pub(crate) fn search_tool_specs(

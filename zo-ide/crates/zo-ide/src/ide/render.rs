@@ -16,7 +16,7 @@
 //!
 //! ```text
 //! {C36}user{R}                  ESC[36m user  ESC[0m
-//! {C35}{I}codex{R}{R}           ESC[35m ESC[3m codex ESC[0m ESC[0m   ← 리셋이 둘
+//! {C35}{I}codex{R}{R}           ESC[35m ESC[3m codex ESC[0m ESC[0m   ← 리셋이 둘, 여기서는 `zo`
 //! {C35}{I}exec{R}{R}
 //! {B}<cmd>{R} in <cwd>          ESC[1m …  ESC[0m
 //! {C32} succeeded in 0ms:{R}    앞 공백까지 색 안쪽 — 캡처 그대로
@@ -42,7 +42,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::time::Instant;
 
 use runtime::message_stream::{
@@ -65,16 +65,13 @@ const BOLD: &str = "\u{1b}[1m";
 const DIM: &str = "\u{1b}[2m";
 /// fg 36 — `user` 라벨.
 const USER_FG: &str = "\u{1b}[36m";
-/// fg 35 + SGR 3 — 어시스턴트 계열 라벨(`codex`/`exec`/`tool`).
+/// fg 35 + SGR 3 — 어시스턴트 계열 라벨(`zo`/`exec`/`tool`).
 const AGENT_FG_ITALIC: &str = "\u{1b}[35m\u{1b}[3m";
 /// fg 32 — 성공한 툴 결과 헤더.
 const OK_FG: &str = "\u{1b}[32m";
 /// fg 31 — 실패한 툴 결과 헤더.
 const ERR_FG: &str = "\u{1b}[31m";
 
-/// 어시스턴트 텍스트 라벨. 철자는 문법표가 정한다 — 브랜딩으로 갈아끼우면
-/// 캡처와의 골든 비교가 끊긴다.
-const LABEL_AGENT: &str = "codex";
 /// Bash 계열 툴콜 라벨.
 const LABEL_EXEC: &str = "exec";
 /// 비-Bash 툴콜 라벨. 캡처에 없는 확장이지만 문법은 `exec` 와 같다.
@@ -102,7 +99,7 @@ const IDLE_MARKER: &str = "❯ ";
 /// * `reasoning` — `--show-thinking` 일 때만.
 /// * `tool_call` / `tool_result` — `id` 로 이어진다. 본문은 접지 않은 원문.
 /// * `agent_result` — 하위 에이전트 한 판의 보고.
-/// * `system` / `notice` / `card` — 호스트가 내는 알림.
+/// * `system` / `notice` — 호스트가 내는 알림.
 /// * `usage` — 누적 토큰: 합계와 그 네 몫(입력·출력·캐시 쓰기·캐시 읽기).
 /// * `stream_phase` — 모델 요청의 자리: 보냈고 아직 첫 이벤트가 없다
 ///   (`request_sent`), 또는 재시도를 기다린다(`retrying`). 자동화가 "멈췄나"를
@@ -124,7 +121,6 @@ pub const JSON_EVENT_TYPES: &[&str] = &[
     "system",
     "notice",
     "notify",
-    "card",
     "usage",
     "stream_phase",
     "wire_model",
@@ -162,7 +158,7 @@ pub struct RenderOptions {
     /// `codex exec` 는 reasoning summaries 를 끄고 돈다.
     pub show_thinking: bool,
     /// SGR 방출 여부. `false` 면 출력에서 이스케이프가 **한 바이트도** 나가지
-    /// 않는다(`NO_COLOR`).
+    /// 않는다.
     pub color: bool,
     /// `exec` 명령줄의 `in <cwd>` 꼬리. 비면 꼬리를 통째로 뺀다.
     pub cwd: String,
@@ -206,12 +202,13 @@ impl Default for RenderOptions {
 }
 
 impl RenderOptions {
-    /// 환경에서 읽는 기본값 — `NO_COLOR` 만 본다. 나머지 노브는 CLI 플래그의
-    /// 몫이라 여기서 건드리지 않는다.
+    /// 환경에서 읽는 기본값 — 색은 stdout 이 터미널이고 `NO_COLOR` 가 없을
+    /// 때만 낸다. 파일이나 파이프로 가는 답에는 이스케이프가 없다. 나머지
+    /// 노브는 CLI 플래그의 몫이라 여기서 건드리지 않는다.
     #[must_use]
     pub fn from_env(cwd: impl Into<String>) -> Self {
         Self {
-            color: !no_color_env(),
+            color: !no_color_env() && std::io::stdout().is_terminal(),
             cwd: cwd.into(),
             ..Self::default()
         }
@@ -321,7 +318,7 @@ pub struct Renderer<W: Write> {
     /// 이름과 시작 시각을 돌려준다.
     announced: HashMap<String, AnnouncedCall>,
     /// 지금 열려 있는 어시스턴트 텍스트 세그먼트의 블록 id. 세그먼트가 바뀔
-    /// 때마다 `codex` 라벨을 새로 찍는다.
+    /// 때마다 `zo` 라벨을 새로 찍는다.
     open_text: Option<u64>,
     /// An escape sequence may cross multiple answer deltas.
     text_filter: AnsiFilter,
@@ -460,7 +457,6 @@ impl<W: Write> Renderer<W> {
                     self.emit(&crate::tui::bell::terminal_notification(&title, &body));
                 }
             }
-            RenderBlock::Card { card, .. } => self.verbatim_block(&card.plain_text()),
             RenderBlock::Usage { cumulative, .. } => {
                 self.usage_total = Some(cumulative.total_tokens_u64());
             }
@@ -482,10 +478,9 @@ impl<W: Write> Renderer<W> {
                 self.question_options(&prompt.options);
                 return Some(PendingPrompt::Question(prompt));
             }
-            // 패인에 자리가 없는 것들: 이미지·레이트리밋·압축 진행률은 라이브
+            // 패인에 자리가 없는 것들: 레이트리밋·압축 진행률은 라이브
             // 원장(TUI)의 재료지 트랜스크립트의 재료가 아니다.
-            RenderBlock::Image { .. }
-            | RenderBlock::RateLimit(_)
+            RenderBlock::RateLimit(_)
             | RenderBlock::StreamPhase(_)
             | RenderBlock::WireModel(_)
             | RenderBlock::CompactionProgress { .. } => {}
@@ -547,9 +542,6 @@ impl<W: Write> Renderer<W> {
                     "road": road.as_str(),
                 }));
             }
-            RenderBlock::Card { card, .. } => {
-                self.json_line(&serde_json::json!({"type": "card", "text": card.plain_text()}));
-            }
             RenderBlock::Usage { cumulative, .. } => {
                 let total = cumulative.total_tokens_u64();
                 self.usage_total = Some(total);
@@ -587,9 +579,7 @@ impl<W: Write> Renderer<W> {
                     "type": "wire_model", "model": wire.model, "source": wire.source.as_tag()
                 }));
             }
-            RenderBlock::Image { .. }
-            | RenderBlock::RateLimit(_)
-            | RenderBlock::CompactionProgress { .. } => {}
+            RenderBlock::RateLimit(_) | RenderBlock::CompactionProgress { .. } => {}
         }
         None
     }
@@ -751,7 +741,7 @@ impl<W: Write> Renderer<W> {
         if self.open_text != Some(id) {
             if text.is_empty() { return; }
             self.close_segments();
-            self.label(AGENT_FG_ITALIC, LABEL_AGENT, true);
+            self.label(AGENT_FG_ITALIC, crate::status_format::PRODUCT, true);
             self.open_text = Some(id);
         }
         self.emit(text);
@@ -1143,7 +1133,7 @@ mod tests {
             let _ = r.push(RenderBlock::TextDelta { id: BlockId(2), text: text.into(), done: false });
         }
         let _ = r.push(RenderBlock::TextDelta { id: BlockId(2), text: String::new(), done: true });
-        assert_eq!(String::from_utf8(out).unwrap(), "note.\ncodex\n한글link\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "note.\nzo\n한글link\n");
     }
 
     #[test]

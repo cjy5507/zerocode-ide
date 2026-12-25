@@ -199,26 +199,7 @@ pub(crate) fn build_responses_body(
         // Use the user's requested reasoning tier as-is on GPT's scale. `/fast`
         // is a serving-priority signal (service_tier), not a reasoning-effort
         // ceiling, so explicit top-tier requests must remain top-tier.
-        //
-        // `effort_band_ceiling` marks a DYNAMIC band rather than a static pin
-        // (Smart mode): `level` is the band floor (Xhigh), and the shared
-        // resolver picks the concrete per-request rung — from this request's
-        // own difficulty signals — BEFORE the per-model `gpt_for_model`
-        // projection, so the rest of this function (and `explicit_top_effort`
-        // above, keyed off the still-Xhigh `reasoning_request`) treats the
-        // result exactly as if it had been the named effort all along.
-        ReasoningRequest::Effort(level) => {
-            let level = match request.effort_band_ceiling {
-                Some(ceiling) => super::resolve_effort_band(
-                    level,
-                    ceiling,
-                    &request.model,
-                    super::band_difficulty_for_request(request),
-                ),
-                None => level,
-            };
-            Some(level.gpt_for_model(&request.model))
-        }
+        ReasoningRequest::Effort(level) => Some(level.gpt_for_model(&request.model)),
         ReasoningRequest::BudgetTokens(budget) => {
             Some(super::effort_level_for_budget(budget).gpt_for_model(&request.model))
         }
@@ -252,13 +233,12 @@ pub(crate) fn build_responses_body(
     // reconstruct it from months of transcripts.
     let effort = empty_retry_deescalation(request, effort, explicit_top_effort);
     // gpt-5.6-luna effort contract (user-set, 2026-07-13): luna runs at
-    // `xhigh` or above. Applied LAST — after band resolution, dynamic effort,
-    // and the empty-retry de-escalation — so nothing steps a luna request
-    // back below the floor. `ultra` clamps to `max`: luna's endpoint tops out
-    // at `max` (its models-cache entry lists no `ultra` level, unlike
-    // sol/terra). The floor deliberately overrides the de-escalation above
-    // for luna; the fast-tier model is cheap enough that a top-effort retry
-    // beats a below-contract one.
+    // `xhigh` or above. Applied LAST — after the empty-retry de-escalation —
+    // so nothing steps a luna request back below the floor. `ultra` clamps to
+    // `max`: luna's endpoint tops out at `max` (its models-cache entry lists
+    // no `ultra` level, unlike sol/terra). The floor deliberately overrides the
+    // de-escalation above for luna; the fast-tier model is cheap enough that a
+    // top-effort retry beats a below-contract one.
     let effort = if crate::types::model_id_matches_family(&model_id, "gpt-5.6-luna") {
         // A floor applies to the absent case too. Now that an unspecified tier
         // sends no effort at all, `map` alone would let luna run at whatever its
@@ -430,10 +410,9 @@ const EMPTY_RETRY_AUTO_EFFORT: &str = "medium";
 /// `medium`, and `medium` drops to `low`. Never escalates.
 ///
 /// The `"ultra"` arm closes a wildcard cliff: without it, `"ultra"` fell
-/// through to the `_ => "low"` catch-all — a 5-rung drop. It is reachable
-/// through an explicit or budget-derived `ultra` whenever that request is not
-/// `explicit_top_effort` (band picks are still protected today, so this arm is
-/// defense in depth rather than currently load-bearing).
+/// through to the `_ => "low"` catch-all — a 5-rung drop. No level is sent as
+/// `ultra` today ([`crate::types::EffortLevel::gpt_for_model`]), so this arm is
+/// defense in depth rather than currently load-bearing.
 fn de_escalated_effort(effort: &'static str) -> &'static str {
     match effort {
         "ultra" => "max",
@@ -916,8 +895,8 @@ pub(crate) struct ResponsesStreamState {
     /// Codex runs with `store: false` and its terminal frame carries
     /// `"output": []`, so the "authoritative snapshot" the replay fold reads
     /// is empty on every live turn. This is the same gap
-    /// [`completed_response_from_sse`] fills for the answer TEXT, at the layer
-    /// where the reasoning items actually arrive: `response.output_item.done`.
+    /// [`completed_response_from_sse`] fills for a one-shot answer, out of these
+    /// same items: they arrive in `response.output_item.done`.
     streamed_output: Vec<Value>,
     /// Whether this turn streamed any assistant text. A turn-final reasoning
     /// group is only legal in `input` immediately before the message it
@@ -1993,9 +1972,7 @@ impl ChatGptBackendClient {
             .map_err(ApiError::from)?;
         let response = expect_success(response).await?;
         let body = response.text().await.map_err(ApiError::from)?;
-        let value = completed_response_from_sse(&body).ok_or(ApiError::InvalidSseFrame(
-            "Codex stream ended without a response.completed event",
-        ))?;
+        let value = completed_response_from_sse(&body)?;
         Ok(parse_responses_response(&value, &request.model))
     }
 }
@@ -2140,36 +2117,40 @@ fn image_generation_failure(event: &Value) -> ApiError {
 }
 
 /// Fold a drained Responses SSE body back into the single response object the
-/// one-shot endpoint would have returned.
+/// one-shot endpoint would have returned. The parser and the state are the
+/// streamed turn's, so a failure the server names comes back as itself.
 ///
 /// Two things have to happen here, and the second is the non-obvious one:
 ///
 /// 1. Take the terminal frame's `response` — `response.completed` for a
 ///    finished turn, `response.incomplete` for one cut short by a token cap.
 ///    A truncated answer is still an answer, so the last of either wins.
-/// 2. **Rebuild `output` from the text deltas.** Codex runs with `store:
-///    false`, and its terminal frame carries `"output": []` — the answer exists
-///    only in the `response.output_text.delta` events. Returning the terminal
+/// 2. **Rebuild `output` from what was streamed.** Codex runs with `store:
+///    false`, and its terminal frame carries `"output": []` — the answer and its
+///    tool calls exist only in the events before it. Returning the terminal
 ///    frame verbatim therefore yields a well-formed response whose content is
 ///    empty, which a caller reads as a malformed reply.
 ///
 /// A terminal frame that *does* carry `output` is left untouched, so this only
 /// fills a gap and never overwrites a real payload. Non-JSON frames,
 /// keep-alives, and `[DONE]` are skipped.
-fn completed_response_from_sse(body: &str) -> Option<Value> {
+fn completed_response_from_sse(body: &str) -> Result<Value, ApiError> {
+    let mut parser = ResponsesSseParser::new();
+    let mut events = Vec::new();
+    // In pieces, as a stream brings them: the parser caps what it holds for one
+    // event, not a whole answer, and moves all it holds with every event it takes.
+    for piece in body.as_bytes().chunks(16 * 1024) {
+        events.extend(parser.push(piece)?);
+    }
+    events.extend(parser.flush());
+    let mut state = ResponsesStreamState::new(String::new());
     let mut latest: Option<Value> = None;
     let mut streamed_text = String::new();
-    for line in body.lines() {
-        let Some(data) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
+    for event in &events {
+        state.ingest(event);
+        if let Some(failure) = state.take_failure() {
+            return Err(failure);
         }
-        let Ok(event) = serde_json::from_str::<Value>(data) else {
-            continue;
-        };
         match event.get("type").and_then(Value::as_str) {
             Some("response.output_text.delta") => {
                 if let Some(delta) = event.get("delta").and_then(Value::as_str) {
@@ -2184,19 +2165,28 @@ fn completed_response_from_sse(body: &str) -> Option<Value> {
             _ => {}
         }
     }
-    let mut response = latest?;
+    let mut response = latest.ok_or(ApiError::InvalidSseFrame(
+        "Codex stream ended without a response.completed event",
+    ))?;
     let output_missing = response
         .get("output")
         .and_then(Value::as_array)
         .is_none_or(Vec::is_empty);
-    if output_missing && !streamed_text.is_empty() {
-        response["output"] = serde_json::json!([{
-            "type": "message",
-            "role": "assistant",
-            "content": [{ "type": "output_text", "text": streamed_text }],
-        }]);
+    if output_missing {
+        let mut output = state.streamed_output;
+        // Text that no closing `message` item repeats.
+        if !streamed_text.is_empty() && !output.iter().any(|item| item["type"] == "message") {
+            output.push(json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": streamed_text }],
+            }));
+        }
+        if !output.is_empty() {
+            response["output"] = Value::Array(output);
+        }
     }
-    Some(response)
+    Ok(response)
 }
 
 /// Streamed Responses turn: pulls chunks, feeds the SSE parser, and yields
@@ -3596,11 +3586,7 @@ fn is_terminal_stream_failure(error: &ApiError) -> bool {
 /// for no more than that already, or leaves the effort to the model.
 fn deescalated_recovery_request(request: &MessageRequest) -> Option<MessageRequest> {
     let asked = match request.reasoning_request() {
-        // What a band asks for is the rung it picks for this request, not its top.
-        ReasoningRequest::Effort(level) => request.effort_band_ceiling.map_or(level, |ceiling| {
-            let difficulty = super::band_difficulty_for_request(request);
-            super::resolve_effort_band(level, ceiling, &request.model, difficulty)
-        }),
+        ReasoningRequest::Effort(level) => level,
         ReasoningRequest::BudgetTokens(budget) => super::effort_level_for_budget(budget),
         ReasoningRequest::Auto => return None,
     };
@@ -3616,12 +3602,6 @@ fn deescalated_recovery_request(request: &MessageRequest) -> Option<MessageReque
     }
     let mut next = request.clone();
     next.effort = Some(lower);
-    // A banded request's floor (Xhigh) just got forced down to a static High
-    // above — clear the ceiling too, or the leftover band would let the wire
-    // seam's `resolve_effort_band` re-escalate this deliberately-deescalated
-    // recovery attempt right back past High on a heavy-intent/large-context
-    // signal, undoing the point of this function.
-    next.effort_band_ceiling = None;
     next.thinking = None;
     next.output_config = None;
     Some(next)

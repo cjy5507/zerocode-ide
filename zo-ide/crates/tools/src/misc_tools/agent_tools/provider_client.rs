@@ -92,6 +92,9 @@ pub(crate) struct ProviderRuntimeClient {
     /// timed-out agent. `None` on paths that never register a cancel signal
     /// (tests).
     cancel_signal: Option<runtime::HookAbortSignal>,
+    /// When the agent's own time budget ends; a wait for the network ends
+    /// there too. `None` without a budget.
+    deadline: Option<std::time::Instant>,
     /// Manifest to stamp with live wait-phase (`currentPhase`) and streamed
     /// output tail (`outputTail`) so the parent HUD / agent viewer shows what
     /// this agent is actually doing — including the invisible waits (governor
@@ -150,6 +153,19 @@ fn record_transient_failure(
     } else {
         TransientRecoveryStage::RetrySameProvider
     }
+}
+
+/// The variables that send requests by a proxy, as the HTTP client reads them.
+const PROXY_VARIABLES: [&str; 6] =
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+
+/// Whether the environment sends requests by a proxy. The probe of a lost
+/// network opens a connection of its own, straight to the provider. Behind a
+/// proxy that one may never come about, whatever the network carries.
+fn behind_a_proxy() -> bool {
+    PROXY_VARIABLES
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|address| !address.is_empty()))
 }
 
 /// Maximum number of token samples kept per agent. 64 samples covers the
@@ -343,6 +359,7 @@ impl ProviderRuntimeClient {
             api_concurrency,
             rate_limit_fallback_models: rate_limit_fallback_models.into(),
             cancel_signal,
+            deadline: None,
             manifest_path: None,
             run_generation: None,
             agent_identity: None,
@@ -371,6 +388,12 @@ impl ProviderRuntimeClient {
 
     pub(super) fn with_manifest_path(mut self, path: std::path::PathBuf) -> Self {
         self.manifest_path = Some(path);
+        self
+    }
+
+    /// The agent's time budget, counted from now.
+    pub(super) fn with_time_budget(mut self, budget: Option<std::time::Duration>) -> Self {
+        self.deadline = budget.and_then(|budget| std::time::Instant::now().checked_add(budget));
         self
     }
 
@@ -577,6 +600,50 @@ impl ProviderRuntimeClient {
         }
     }
 
+    /// Wait for a lost network to come back, as the main conversation does, so
+    /// that an outage spends neither the transient budget nor a fallback
+    /// model. `true`: the network was gone and is back, send again. `false`:
+    /// treat `error` as any other failure, because the network carries
+    /// connections, a proxy hides whether it does, the wait is off or over, or
+    /// the agent was cancelled.
+    /// `ends` is where the waits of one request end, set by the first.
+    async fn outlast_a_network_outage(
+        &self,
+        error: &api::ApiError,
+        ends: &mut Option<std::time::Instant>,
+    ) -> bool {
+        let Some((host, port)) =
+            core_types::retry_signal::network_outage_address(&error.to_string())
+        else {
+            return false;
+        };
+        if runtime::network_wait_is_off()
+            || behind_a_proxy()
+            || runtime::network_reaches(&host, port).await
+        {
+            return false;
+        }
+        let ends = *ends.get_or_insert_with(|| {
+            let ceiling = std::time::Instant::now() + runtime::NETWORK_WAIT_CEILING;
+            self.deadline.map_or(ceiling, |deadline| deadline.min(ceiling))
+        });
+        let mut pause = runtime::NETWORK_WAIT_INITIAL_BACKOFF;
+        while std::time::Instant::now() < ends {
+            stamp_phase(
+                self.manifest_path.as_deref(),
+                Some("network unreachable · waiting for the connection"),
+            );
+            if !sleep_cancellable(pause, self.cancel_flag()).await {
+                return false;
+            }
+            if runtime::network_reaches(&host, port).await {
+                return true;
+            }
+            pause = (pause * 2).min(runtime::NETWORK_WAIT_MAX_BACKOFF);
+        }
+        false
+    }
+
     /// W9-1 starvation fallback: after [`STARVATION_DEMOTE_AFTER_429S`]
     /// consecutive absorbed 429s on this turn, switch to one provider-local
     /// fallback tier and retry there instead of cycling the throttled tier
@@ -674,31 +741,7 @@ impl ProviderRuntimeClient {
     /// could not refresh on its behalf. Returns whether a fresh credential was
     /// installed and the failed call should be retried.
     async fn try_recover_unauthorized(&mut self) -> bool {
-        let ProviderClient::Anthropic(client) = &self.client else {
-            return false;
-        };
-        // Only an OAuth bearer can be refreshed; an env-pinned API key that
-        // 401s is simply a bad key — re-resolving would hand the same key back
-        // and burn a doomed retry.
-        let Some(stale) = client.auth().bearer_token().map(str::to_string) else {
-            return false;
-        };
-        // The resolve chain does blocking keychain + token-endpoint round
-        // trips; hop off the async task so they cannot stall the shared agent
-        // runtime's cooperative scheduling.
-        let fresh = tokio::task::spawn_blocking(move || {
-            api::refresh_claude_auth_after_unauthorized(Some(&stale))
-        })
-        .await
-        .ok()
-        .flatten();
-        match (fresh, &mut self.client) {
-            (Some(fresh), ProviderClient::Anthropic(client)) => {
-                client.set_auth(fresh);
-                true
-            }
-            _ => false,
-        }
+        renew_claude_login(&mut self.client, claude_login_read_again).await
     }
 
     /// A request refused for its Claude login (t-11045): one recovery — a
@@ -735,19 +778,7 @@ impl ProviderRuntimeClient {
             refused.as_deref(),
             self.cancel_flag(),
             api::CLAUDE_LOGIN_LOOK_EVERY,
-            || {
-                let stale = refused.clone();
-                async move {
-                    // The shared recovery: a login the parent already found
-                    // is adopted; otherwise the stores are read again.
-                    tokio::task::spawn_blocking(move || {
-                        api::refresh_claude_auth_after_unauthorized(stale.as_deref())
-                    })
-                    .await
-                    .ok()
-                    .flatten()
-                }
-            },
+            || claude_login_read_again(refused.clone()),
         )
         .await;
         match (found, &mut self.client) {
@@ -759,6 +790,44 @@ impl ProviderRuntimeClient {
             (None, _) => LoginRecovery::Cancelled,
         }
     }
+}
+
+/// Put the Claude login `renewed` finds on `client`, which was refused with
+/// the one it has. Only an OAuth bearer can be renewed; an env-pinned API key
+/// that 401s is simply a bad key — re-resolving would hand the same key back
+/// and burn a doomed retry. Returns whether the refused call is worth sending
+/// again.
+pub(crate) async fn renew_claude_login<F>(
+    client: &mut ProviderClient,
+    renewed: impl FnOnce(Option<String>) -> F,
+) -> bool
+where
+    F: std::future::Future<Output = Option<api::AuthSource>>,
+{
+    let ProviderClient::Anthropic(client) = client else {
+        return false;
+    };
+    let Some(refused) = client.auth().bearer_token().map(str::to_string) else {
+        return false;
+    };
+    let Some(fresh) = renewed(Some(refused)).await else {
+        return false;
+    };
+    client.set_auth(fresh);
+    true
+}
+
+/// A Claude login other than `refused`, by the shared recovery: one another
+/// agent already renewed is adopted, otherwise the stores are read again. That
+/// does blocking keychain + token-endpoint round trips; hop off the async task
+/// so they cannot stall the shared agent runtime's cooperative scheduling.
+pub(crate) async fn claude_login_read_again(refused: Option<String>) -> Option<api::AuthSource> {
+    tokio::task::spawn_blocking(move || {
+        api::refresh_claude_auth_after_unauthorized(refused.as_deref())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// What a request refused for its Claude login comes to (t-11045).
@@ -822,10 +891,7 @@ fn record_output_sample_into(
 /// ships with a tiny default thinking allowance. Above `Max`'s `24_000` preset
 /// so a budget-derived comparison — which can never itself reach `Ultra`,
 /// `api::effort_level_for_budget` has no such arm — still never outranks the
-/// named tier in [`merge_route_effort`]. Mirrors the CLI's
-/// `Effort::Smart::budget()` preset (`28_000`, unchanged by the P9
-/// `Ultracode` → `Smart` rename), the codebase's existing convention for
-/// this exact number.
+/// named tier in [`merge_route_effort`].
 const ROUTE_EFFORT_MIN_BUDGET_TOKENS: u32 = 28_000;
 
 /// The reasoning floor a route-recommended named effort implies: that tier's
@@ -1135,7 +1201,6 @@ impl ProviderRuntimeClient {
             // by RANK, never displaced by a budget-derived level that ranks
             // lower — see `merge_route_effort`.
             effort: merge_route_effort(route_effort, effort_budget.map(api::effort_level_for_budget)),
-            effort_band_ceiling: None,
         };
 
         let effective_effort_label = message_request
@@ -1174,6 +1239,7 @@ impl ProviderRuntimeClient {
             let mut starvation_warned = false;
             let mut transient_failures: u32 = 0;
             let mut transient_fallback_attempted = false;
+            let mut network_wait_ends: Option<std::time::Instant> = None;
             // One recovery attempt per turn for an expired/invalid bearer
             // (HTTP 401): refresh the credential chain and retry, like the
             // foreground client. One-shot so genuinely revoked credentials
@@ -1349,6 +1415,11 @@ impl ProviderRuntimeClient {
                         }
                         if error.is_retryable() {
                             drop(permit);
+                            // A stream cut by the outage comes here too, when
+                            // it is opened again.
+                            if self.outlast_a_network_outage(&error, &mut network_wait_ends).await {
+                                continue 'retry;
+                            }
                             let previous_model = self.model.clone();
                             if self.prepare_transient_retry(
                                 &mut message_request,
@@ -2006,6 +2077,7 @@ impl ProviderRuntimeClient {
             api_concurrency: None,
             rate_limit_fallback_models: std::collections::VecDeque::new(),
             cancel_signal: None,
+            deadline: None,
             manifest_path: None,
             agent_identity: None,
         }
@@ -2323,6 +2395,90 @@ mod tests {
             )),
             "a turn's request takes the answer whenever it comes: {events:?}"
         );
+    }
+
+    /// A helper whose network is gone stands in its wait, says so on its
+    /// record, and leaves the wait when it is cancelled. It does not fail with
+    /// the lost connection. The provider's host is a name that never resolves.
+    #[test]
+    fn a_helper_waits_for_a_lost_network_until_it_is_cancelled() {
+        use runtime::ApiClient as _;
+
+        let env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _wait = crate::tests::Var::unset(&env, "ZO_DISABLE_NETWORK_WAIT");
+        let _proxies = super::PROXY_VARIABLES.map(|name| crate::tests::Var::unset(&env, name));
+        let _quota = crate::tests::isolated_quota();
+        let (dir, manifest_path) = temp_tail_manifest("network");
+        let driver = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let cancel = runtime::HookAbortSignal::new();
+        let mut agent = super::ProviderRuntimeClient::for_tests(
+            api::ProviderClient::Anthropic(
+                api::AnthropicClient::from_auth(api::AuthSource::ApiKey(
+                    "synthetic-key".to_string(),
+                ))
+                .with_base_url("http://nonexistent.invalid")
+                .with_retry_policy(0, Duration::ZERO, Duration::ZERO),
+            ),
+            "claude-opus-5-5",
+            std::collections::BTreeSet::new(),
+            driver.handle().clone(),
+        )
+        .with_manifest_path(manifest_path.clone());
+        agent.cancel_signal = Some(cancel.clone());
+        let request = std::thread::spawn(move || agent.stream(one_question()));
+        let mut said = false;
+        while !said && !request.is_finished() {
+            said = std::fs::read_to_string(&manifest_path)
+                .is_ok_and(|record| record.contains("network unreachable"));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel.abort();
+        let answer = request.join().expect("the request ends");
+        let _ = std::fs::remove_dir_all(dir);
+
+        let error = answer.expect_err("nobody answered").to_string();
+        assert!(said, "the helper did not wait for the network: {error}");
+        assert!(error.contains("agent cancelled"), "{error}");
+    }
+
+    /// Behind a proxy a helper takes a lost connection as any other failure, as
+    /// the probe cannot tell it when the network is back.
+    #[test]
+    fn a_helper_behind_a_proxy_waits_for_no_network() {
+        let env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _wait = crate::tests::Var::unset(&env, "ZO_DISABLE_NETWORK_WAIT");
+        let _proxies = super::PROXY_VARIABLES.map(|name| crate::tests::Var::unset(&env, name));
+        let driver = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let mut agent = super::ProviderRuntimeClient::for_tests(
+            api::ProviderClient::Anthropic(api::AnthropicClient::from_auth(
+                api::AuthSource::ApiKey("synthetic-key".to_string()),
+            )),
+            "claude-opus-5-5",
+            std::collections::BTreeSet::new(),
+            driver.handle().clone(),
+        );
+        // Whatever wait begins is over at once.
+        agent.deadline = Some(std::time::Instant::now());
+        let lost = api::ApiError::Io(std::io::Error::other(
+            "error sending request for url (http://nonexistent.invalid/v1/messages)",
+        ));
+        let waits = || {
+            let mut ends = None;
+            driver.block_on(agent.outlast_a_network_outage(&lost, &mut ends));
+            ends.is_some()
+        };
+        assert!(waits(), "a lost network is waited for");
+        for name in super::PROXY_VARIABLES {
+            let _proxy = crate::tests::Var::set(&env, name, "http://127.0.0.1:9");
+            assert!(!waits(), "{name}");
+        }
     }
 
     #[test]

@@ -25,12 +25,14 @@ use super::{
     JevInput, MemoryWriteInput, NotebookEditInput, RemoteTriggerInput,
     ListAgentsInput, PushNotificationInput, RetrieveToolOutputInput, ScheduleWakeupInput, SendMessageInput, SendToUserInput,
     SessionRecallInput,
-    SkillDistillInput, SkillInput, SkillLoadInput, SkillReviewInput, SkillSearchInput,
+    SkillDistillInput, SkillInput, SkillReviewInput, SkillSearchInput,
     SleepInput, SpawnMultiAgentInput,
     StopAgentInput,
     StructuredOutputInput, ToolContext, ToolError,
     ToolSearchInput, MAIN_CONVERSATION_TARGET,
 };
+use crate::context::disabled_tool_error;
+use crate::dispatch::enforce_permission_check;
 
 /// Owning `tool_use` id the runtime dispatcher smuggles into Spawn-family
 /// execution input (`spawn_tool_execution_input` in `runtime::conversation`),
@@ -108,33 +110,7 @@ fn prepare_agent_input_routing(
         inp.route_risk = Some(choice.decision_meta.risk);
         inp.route_source = Some(choice.decision_meta.route_source);
     }
-    // The person's own words are the strongest pin. A model they named in this
-    // turn ("fable 검토 받아") is the model that runs — over the router's
-    // choice, over the session helper model, and over the call's `model` alike
-    // (2026-09-09: a Gemini parent read Fable as a persona and asked for the
-    // default Opus; zo obeyed the call). It rides the trusted-route road, so
-    // the family gate does not re-judge what the person chose; the call's own
-    // ask stays on the manifest as `requestedModel`. A fork keeps its
-    // contract: it runs on the parent, unrouted.
-    if !forking && !external_agent {
-        if let Some(pin) =
-            super::agent_tools::person_named_model(turn_named_model, inp.model.as_deref())
-        {
-            inp.route_model = Some(pin.model.to_string());
-            inp.route_effort = None;
-            inp.route_fallback_models.clear();
-            inp.route_source = Some(
-                super::smart_router::route_source_label(runtime::RouteDecisionSource::Pinned)
-                    .to_string(),
-            );
-            inp.route_reason = Some(match pin.corrected_from {
-                Some(asked) => {
-                    format!("named by the person in this turn (the call asked for {asked})")
-                }
-                None => "named by the person in this turn".to_string(),
-            });
-        }
-    }
+    super::agent_tools::run_on_the_named_model(inp, turn_named_model);
 }
 
 /// A model cannot route its own spawn: any `__zo_route_*` key it wrote into a
@@ -236,9 +212,6 @@ pub(crate) fn dispatch(
         "skill_search" => Some(from_value::<SkillSearchInput>(input).and_then(|input| {
             super::run_skill_search(&input, ctx)
         })),
-        "skill_load" => Some(
-            from_value::<SkillLoadInput>(input).and_then(|input| super::run_skill_load(&input, ctx)),
-        ),
         "SkillDistill" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 from_value::<SkillDistillInput>(input).and_then(|inp| run_skill_distill(&inp))
@@ -314,16 +287,17 @@ pub(crate) fn dispatch(
                     // publishes one, so a fork from anywhere else is refused
                     // by the spawn with the reason.
                     inp.fork_source = forking.then(|| ctx.fork_source()).flatten();
-                    // An omitted `background` defers to the host: detached in
-                    // the interactive main session (its REPL re-injects the
-                    // completion), blocking anywhere the result would be lost.
-                    if inp.background.is_none() {
-                        inp.background = Some(ctx.background_agent_default());
-                    }
+                    // Detached in the interactive main session (its REPL
+                    // re-injects the completion) unless the call says
+                    // otherwise. Anywhere else the call blocks even when it
+                    // asks to detach: nothing there would bring the result.
+                    inp.background = Some(
+                        ctx.background_agent_default() && inp.background.unwrap_or(true),
+                    );
                     run_agent(
                         inp,
                         parent.as_deref(),
-                        Some(ctx.hook_config()),
+                        Some(&ctx.handed_on()),
                         ctx.turn_stop().as_ref(),
                     )
                 })
@@ -403,7 +377,9 @@ pub(crate) fn dispatch(
                     run_spawn_multi_agent(
                         &inp,
                         parent.as_deref(),
-                        Some(ctx.hook_config()),
+                        Some(&ctx.handed_on()),
+                        ctx.turn_stop().as_ref(),
+                        ctx.turn_agent_policy().and_then(|policy| policy.user_named_model),
                     )
                 })
             }),
@@ -452,7 +428,7 @@ pub(crate) fn dispatch(
                 ctx.registry_handle(),
                 &inp,
                 caller,
-                Some(ctx.hook_config()),
+                Some(&ctx.handed_on()),
                 ctx.mcp_passthrough(),
                 active_parent_mode(ctx, enforcer),
             )
@@ -460,7 +436,7 @@ pub(crate) fn dispatch(
         "ScheduleWakeup" => Some(
             from_value::<ScheduleWakeupInput>(input).and_then(|input| {
                 let session_id = ctx.session_id();
-                run_schedule_wakeup(&input, session_id.as_deref())
+                run_schedule_wakeup(&input, session_id.as_deref(), ctx.workspace_root.as_deref())
             }),
         ),
         _ => None,
@@ -472,8 +448,8 @@ pub(crate) fn dispatch(
 /// Host servicing for kernel-side `zo.spawn`/`zo.result`, backed by THIS
 /// dispatcher. Carrying the same `ctx`/`enforcer` the REPL call ran under is
 /// the whole security story: a kernel spawn IS an `Agent` tool call with
-/// `background: true` — permission-checked, routed, capped, and
-/// manifest-tracked identically — never a private side door.
+/// `background: true` — permission-checked ([`refused_in_a_cell`]), routed,
+/// capped, and manifest-tracked identically — never a private side door.
 pub(crate) struct DispatchKernelBridge<'a> {
     pub(crate) ctx: &'a ToolContext,
     pub(crate) enforcer: Option<&'a PermissionEnforcer>,
@@ -494,7 +470,7 @@ fn kernel_bridge_call(
     match op {
         "spawn" => kernel_bridge_spawn(ctx, enforcer, args),
         "result" => kernel_bridge_result(&ctx.registry(), args),
-        "skill" => kernel_bridge_skill(args),
+        "skill" => kernel_bridge_skill(ctx, args),
         "history" => kernel_bridge_history(ctx, args),
         other => serde_json::json!({
             "error": format!(
@@ -502,6 +478,15 @@ fn kernel_bridge_call(
             )
         }),
     }
+}
+
+/// Why a cell may not make this call of `tool`: the tool is turned off, or a rule
+/// refuses the call. The conversation judged the `REPL` call, not what its code does.
+fn refused_in_a_cell(ctx: &ToolContext, tool: &str, input: &Value) -> Option<ToolError> {
+    if ctx.is_tool_disabled(tool) {
+        return Some(disabled_tool_error(tool));
+    }
+    enforce_permission_check(&PermissionEnforcer::new(ctx.handed_on().rules()), tool, input).err()
 }
 
 /// `zo.history(...)`: the session's own persisted transcript as data. Reads
@@ -635,7 +620,7 @@ fn message_text(message: &Value) -> String {
 /// directory. Goes through [`super::skill_tools::execute_skill`] — the same
 /// loader the `Skill` tool uses — so the proposed-state review gate holds
 /// identically for kernel code.
-fn kernel_bridge_skill(args: &Value) -> Value {
+fn kernel_bridge_skill(ctx: &ToolContext, args: &Value) -> Value {
     let Some(name) = args
         .get("name")
         .and_then(Value::as_str)
@@ -643,6 +628,9 @@ fn kernel_bridge_skill(args: &Value) -> Value {
     else {
         return serde_json::json!({"error": "zo.skill requires a skill name"});
     };
+    if let Some(error) = refused_in_a_cell(ctx, "Skill", &serde_json::json!({ "skill": name })) {
+        return serde_json::json!({"error": format!("zo.skill failed: {error}")});
+    }
     match super::skill_tools::execute_skill(super::skill_tools::SkillInput {
         skill: name.to_string(),
         args: None,
@@ -693,11 +681,17 @@ fn kernel_bridge_spawn(
             }
         }
     }
-    // Detach at spawn: the kernel gets a handle back immediately and collects
-    // the report in a LATER cell via `zo.result`, so a cell never blocks for
-    // agent-length time inside its own exec deadline.
-    agent_input.insert("background".to_string(), Value::Bool(true));
-    match dispatch(ctx, enforcer, "Agent", &Value::Object(agent_input)) {
+    let agent_input = Value::Object(agent_input);
+    if let Some(error) = refused_in_a_cell(ctx, "Agent", &agent_input) {
+        return serde_json::json!({"error": format!("zo.spawn failed: {error}")});
+    }
+    // Detach at spawn, on every host: the kernel gets a handle back
+    // immediately and collects the report itself in a LATER cell via
+    // `zo.result`, so a cell never blocks for agent-length time inside its own
+    // exec deadline.
+    let mut collects = ctx.clone();
+    collects.background_agent_default = std::sync::Arc::new(std::sync::Mutex::new(true));
+    match dispatch(&collects, enforcer, "Agent", &agent_input) {
         Some(Ok(text)) => {
             let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text));
             serde_json::json!({"result": parsed})
@@ -813,9 +807,32 @@ mod kernel_bridge_tests {
         );
     }
 
+    /// What a Python cell calls is held to the rules and the toggles that hold for the
+    /// tool: neither the skill nor the helper is reached.
+    #[test]
+    fn a_cell_calls_nothing_that_is_refused_or_turned_off() {
+        let rules = |rule: &str| {
+            let rules = runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec![rule.to_string()], Vec::new());
+            crate::HandedOn { permission_rules: vec![(std::path::PathBuf::from("."), rules)], ..Default::default() }
+        };
+        let off = |tool: &str| crate::HandedOn { disabled_tools: [tool.to_string()].into(), ..Default::default() };
+        let helper = json!({ "prompt": "look at a.rs", "subagent_type": "Explore" });
+        let skill = json!({ "name": "deploy" });
+        for (op, args, handed_on, why) in [
+            ("spawn", &helper, rules("Agent(Explore)"), "Agent(Explore)"),
+            ("spawn", &helper, off("Agent"), "tool-toggles.json"),
+            ("skill", &skill, rules("Skill(deploy)"), "Skill(deploy)"),
+            ("skill", &skill, off("Skill"), "tool-toggles.json"),
+        ] {
+            let answer = kernel_bridge_call(&ToolContext::new().with_handed_on(handed_on), None, op, args);
+            let error = answer["error"].as_str().unwrap_or_default();
+            assert!(error.contains(why), "{op}, {why}: {answer}");
+        }
+    }
+
     #[test]
     fn bridge_skill_op_validates_and_reports_loader_errors() {
-        let missing_name = kernel_bridge_skill(&serde_json::json!({}));
+        let missing_name = kernel_bridge_skill(&ToolContext::new(), &serde_json::json!({}));
         assert!(
             missing_name
                 .get("error")
@@ -825,7 +842,7 @@ mod kernel_bridge_tests {
         );
         // A name no catalog can resolve surfaces the loader's own error —
         // the bridge adds transport, never a second resolution path.
-        let unknown = kernel_bridge_skill(&serde_json::json!({
+        let unknown = kernel_bridge_skill(&ToolContext::new(), &serde_json::json!({
             "name": format!("zo-test-nonexistent-skill-{}", std::process::id()),
         }));
         assert!(
@@ -1014,8 +1031,7 @@ mod tests {
         let _home = EnvGuard::set("ZO_HOME", config_dir.path());
 
         // An unset helper follows the existing Smart router, including its
-        // parent fallback. Disable optional network probes for a deterministic catalog.
-        std::fs::write(config_dir.path().join("settings.json"), r#"{"smart":{"autoClassifier":"off"}}"#).unwrap();
+        // parent fallback.
         let ctx_unset = ToolContext::new();
         ctx_unset.set_active_model("claude-opus-4-8");
         let mut unset_inp: AgentInput = serde_json::from_value(json!({

@@ -206,7 +206,7 @@ impl PermissionEnforcer {
 /// before the prefix comparison. Without this, a traversal such as
 /// `/workspace/../etc/passwd` string-starts-with `/workspace/` and would be
 /// wrongly accepted. Mirrors the filesystem-touching check in
-/// `tools::file_tools::resolve_for_boundary_check`, keeping the policy layer
+/// `core_types::paths::resolve_for_boundary_check`, keeping the policy layer
 /// consistent with the tool layer.
 fn is_within_workspace(path: &str, workspace_root: &str) -> bool {
     if is_within_root(path, workspace_root) {
@@ -226,6 +226,7 @@ fn is_within_workspace(path: &str, workspace_root: &str) -> bool {
 /// was denied there. Components also keep `/workspacex` outside `/workspace`
 /// and make a trailing slash on the root irrelevant.
 fn is_within_root(path: &str, workspace_root: &str) -> bool {
+    use core_types::paths::normalize_path_components;
     use std::path::Path;
 
     let path = Path::new(path);
@@ -234,27 +235,7 @@ fn is_within_root(path: &str, workspace_root: &str) -> bool {
     } else {
         Path::new(workspace_root).join(path)
     };
-    lexically_normalize(&joined).starts_with(lexically_normalize(Path::new(workspace_root)))
-}
-
-/// Collapse `.` and `..` segments without touching the filesystem. A `..` that
-/// would escape the path's anchor is clamped at the root rather than allowed to
-/// climb above it, so the result can never reach outside the rooted prefix.
-fn lexically_normalize(path: &std::path::Path) -> std::path::PathBuf {
-    use std::path::{Component, PathBuf};
-
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            // `pop` returns false at the root — clamp instead of escaping.
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    normalize_path_components(&joined).starts_with(normalize_path_components(Path::new(workspace_root)))
 }
 
 #[cfg(test)]

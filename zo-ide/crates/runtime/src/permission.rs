@@ -16,8 +16,8 @@
 //!   ([`PermissionError`]). No `anyhow` leaks into public API.
 //! * **Async trait** — hand-rolled
 //!   `fn decide(..) -> Pin<Box<dyn Future<Output = ..> + Send + '_>>`,
-//!   matching `message_stream::provider::ProviderStream`. We do **not**
-//!   pull in the `async-trait` crate.
+//!   matching `message_stream::anthropic::source::EventSource`. We do
+//!   **not** pull in the `async-trait` crate.
 //! * **Provider neutral** (code-rules R1) — [`PermissionRequest`] uses
 //!   tool-agnostic field names (`tool`, `reasoning`, `choices`,
 //!   `risk_level`); no Anthropic-specific fields leak across the seam.
@@ -209,7 +209,7 @@ pub enum PermissionError {
 /// Implementors receive a neutral [`PermissionRequest`] and return a
 /// [`PermissionDecision`] (or [`PermissionError`]) asynchronously. The
 /// hand-rolled `Pin<Box<dyn Future + Send>>` return matches the
-/// `message_stream::provider::ProviderStream` living standard — no
+/// `message_stream::anthropic::source::EventSource` — no
 /// `async-trait` crate.
 pub trait PermissionPrompter: Send + Sync {
     /// Decide a single permission request.

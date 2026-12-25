@@ -56,17 +56,16 @@ pub struct ApiRequest {
     pub tool_choice: Option<::api::ToolChoice>,
     /// The step effort governor's effort for THIS request
     /// (`conversation/step_effort.rs`), or `None` for the client's own. When
-    /// set, a client puts it on the wire request as `effort` and
-    /// `effort_band_ceiling` in place of the turn's — the same two fields
-    /// every backend already reads — and sizes any legacy thinking budget
-    /// from the same level. It may LOWER effort: a routine step spends less on
-    /// purpose.
+    /// set, a client puts it on the wire request as `effort` in place of the
+    /// turn's — the same field every backend already reads — and sizes any
+    /// legacy thinking budget from the same level. It may LOWER effort: a
+    /// routine step spends less on purpose.
     pub effort_step: Option<super::EffortStep>,
     /// Per-request reasoning-effort **ceiling**, or `None` for no upper bound.
-    /// Unlike `effort_step`, a ceiling never raises an already-lower level,
-    /// never enables thinking when the client has none configured, and never
-    /// widens a pinned effort into a band. Set while recovering from empty
-    /// streams on providers whose prompt cache does not key on effort.
+    /// Unlike `effort_step`, a ceiling never raises an already-lower level
+    /// and never enables thinking when the client has none configured. Set
+    /// while recovering from empty streams on providers whose prompt cache does
+    /// not key on effort.
     pub effort_ceiling: Option<::api::EffortLevel>,
     /// Per-turn wire-model override, or `None` for the client's bound model.
     /// The runtime sets it VERBATIM when an Anthropic safety classifier declines
@@ -502,7 +501,7 @@ pub trait ApiClient {
 
 /// Asynchronous streaming API seam used by
 /// [`super::ConversationRuntime::run_turn_streaming`] when a live provider
-/// stack (`AnthropicStream` / SSE `EventSource`) is wired in.
+/// stack (an SSE `EventSource`) is wired in.
 ///
 /// The seam exists so that a single HTTP turn can produce **both**:
 ///
@@ -907,7 +906,6 @@ mod helper_tests {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         };
         let warnings = |session_id: &str, model: &str, cache_read_input_tokens: u32| {
             let request = ::api::MessageRequest { model: model.to_string(), ..request.clone() };

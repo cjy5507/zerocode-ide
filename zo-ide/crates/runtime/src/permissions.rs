@@ -1,13 +1,26 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use core_types::tool_names::{handler_call, tool_key, wire_tool_name, CoreTool, CAPABILITY_INVOKE};
+use core_types::tool_input::{parse_sent_json, parse_tool_arguments};
+use core_types::tool_names::{
+    handler_call, input_from_wire, tool_key, wire_tool_name, CoreTool, APPLY_PATCH, CAPABILITY_INVOKE,
+};
 use serde_json::Value;
 use zerocode_core::shell_rule::kill::KillVerdict;
 
+use crate::apply_patch::{parse_patch, PatchOperation};
 use crate::config::RuntimePermissionRuleConfig;
+use crate::file_ops::glob_roots;
+use crate::skill_rank::normalise_skill_name;
+use crate::{BuiltinSubagentProfile, SkillRange};
 
 pub use core_types::PermissionMode;
+
+mod files;
+mod shell;
 
 /// Hook-provided override applied before standard permission evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,12 +290,13 @@ pub struct PermissionPolicy {
     /// rules (see [`Self::begin_phase_tool_block`]).
     phase_blocked_tools: Vec<String>,
     tool_requirements: BTreeMap<String, PermissionMode>,
-    allow_rules: Vec<PermissionRule>,
-    deny_rules: Vec<PermissionRule>,
-    ask_rules: Vec<PermissionRule>,
-    /// OpenCode-compatible ordered rules. When non-empty, the last rule that
-    /// matches a request wins and supersedes the category vectors above.
-    ordered_rules: Vec<PermissionDecisionRule>,
+    /// The rules of the settings, or of the file of the agent that works here.
+    rules: RuleSet,
+    /// The rules of those the agent works for, each set with the folder its paths
+    /// are read from ([`Self::with_rules_above`]).
+    rules_above: Vec<(PathBuf, RuleSet)>,
+    /// The folder the file tools read a path from ([`Self::folder`]).
+    folder: Option<PathBuf>,
     /// Allow rules granted live this session via [`Self::grant_always`] that
     /// have not yet been persisted to a settings file. Drained by the host.
     newly_granted: Vec<String>,
@@ -292,38 +306,52 @@ pub struct PermissionPolicy {
 }
 
 impl PermissionPolicy {
+    /// A policy for tools that read a path from the folder the process stands in.
     #[must_use]
     pub fn new(active_mode: PermissionMode) -> Self {
+        Self::in_folder(active_mode, None)
+    }
+
+    /// A policy for tools that read a path from `folder`, or from the one the
+    /// process stands in when they are given none. Its rules read theirs from
+    /// there as well.
+    #[must_use]
+    pub fn in_folder(active_mode: PermissionMode, folder: Option<&Path>) -> Self {
         Self {
             active_mode,
             phase_clamp_base: None,
             read_only_hold: None,
             phase_blocked_tools: Vec::new(),
             tool_requirements: BTreeMap::new(),
-            allow_rules: Vec::new(),
-            deny_rules: Vec::new(),
-            ask_rules: Vec::new(),
-            ordered_rules: Vec::new(),
+            rules: RuleSet::default(),
+            rules_above: Vec::new(),
+            folder: folder.map(as_on_disk),
             newly_granted: Vec::new(),
             schedule_workspace: None,
         }
     }
 
+    /// The folder the file tools read a path from.
+    fn folder(&self) -> Cow<'_, Path> {
+        let here = || std::env::current_dir().and_then(|folder| folder.canonicalize()).unwrap_or_default();
+        self.folder.as_deref().map_or_else(|| Cow::Owned(here()), Cow::Borrowed)
+    }
+
     /// Grant a durable "always allow" for `tool_name`, scoped to the request's
-    /// subject (the exact command / path / url) when one is present, else the
-    /// whole tool. The rule takes effect immediately for the rest of the
-    /// session and is queued in [`Self::take_newly_granted`] for the host to
-    /// persist to a settings file. Idempotent — duplicates are not re-added.
+    /// subject (the exact command / path / url, else the whole input); only a
+    /// call with no input at all grants the whole tool. The rule takes effect
+    /// immediately for the rest of the session and is queued in
+    /// [`Self::take_newly_granted`] for the host to persist to a settings file.
+    /// Idempotent — duplicates are not re-added.
     pub fn grant_always(&mut self, tool_name: &str, input: &str) {
-        let rule_str = match extract_permission_subject(input) {
-            Some(subject) if !subject.trim().is_empty() => {
-                format!("{tool_name}({})", escape_rule_subject(&literal_rule_content(subject.trim())))
-            }
-            _ => tool_name.to_string(),
+        let arguments = arguments_as_read(tool_name, input).unwrap_or_default();
+        let rule_str = match subjects(&tool_key(tool_name), &arguments, input).named.first() {
+            Some(subject) => format!("{tool_name}({})", escape_rule_subject(&literal_rule_content(subject))),
+            None => tool_name.to_string(),
         };
-        let rule = PermissionRule::parse(&rule_str);
-        if !self.allow_rules.contains(&rule) {
-            self.allow_rules.push(rule);
+        let rule = PermissionRule::parse(&rule_str).read_from(&self.folder());
+        if !self.rules.allow.contains(&rule) {
+            self.rules.allow.push(rule);
         }
         if !self.newly_granted.contains(&rule_str) {
             self.newly_granted.push(rule_str);
@@ -347,9 +375,9 @@ impl PermissionPolicy {
     pub fn add_temporary_allow_rules(&mut self, specs: &[&str]) -> TemporaryAllowGrant {
         let mut added = Vec::new();
         for spec in specs {
-            let rule = PermissionRule::parse(spec);
-            if !self.allow_rules.contains(&rule) {
-                self.allow_rules.push(rule.clone());
+            let rule = PermissionRule::parse(spec).read_from(&self.folder());
+            if !self.rules.allow.contains(&rule) {
+                self.rules.allow.push(rule.clone());
                 added.push(rule);
             }
         }
@@ -363,7 +391,8 @@ impl PermissionPolicy {
         // Consume the grant by value so a token cannot be removed twice; destructure
         // to take ownership of the recorded rules for the retain check.
         let TemporaryAllowGrant(rules) = grant;
-        self.allow_rules
+        self.rules
+            .allow
             .retain(|existing| !rules.contains(existing));
     }
 
@@ -424,28 +453,27 @@ impl PermissionPolicy {
 
     #[must_use]
     pub fn with_permission_rules(mut self, config: &RuntimePermissionRuleConfig) -> Self {
-        self.allow_rules = config
-            .allow()
-            .iter()
-            .map(|rule| PermissionRule::parse(rule))
-            .collect();
-        self.deny_rules = config
-            .deny()
-            .iter()
-            .map(|rule| PermissionRule::parse(rule))
-            .collect();
-        self.ask_rules = config
-            .ask()
-            .iter()
-            .map(|rule| PermissionRule::parse(rule))
-            .collect();
-        // Ordered specs are validated at config load (see config parsers), so a
-        // parse failure here should not happen; skip rather than panic if it does.
-        self.ordered_rules = config
-            .rules()
-            .iter()
-            .filter_map(|spec| parse_decision_rule(spec).ok())
-            .collect();
+        let rules = RuleSet::read(config, &self.folder());
+        self.rules = rules;
+        self
+    }
+
+    /// The policy of an agent that works for others, with their rules: each set with
+    /// the folder its paths are read from. What one of them refuses is refused here,
+    /// and what it asks about is asked, whatever the agent's own rules say. What they
+    /// allow is not handed on: how much an agent may do unasked is for its own file to
+    /// say.
+    ///
+    /// An agent may work in a worktree of the project. To these rules a file in there
+    /// is the project's own.
+    #[must_use]
+    pub fn with_rules_above(mut self, above: &[(PathBuf, RuntimePermissionRuleConfig)]) -> Self {
+        let sets = above.iter().map(|(folder, config)| {
+            let folder = as_on_disk(folder);
+            let rules = RuleSet::read(config, &folder);
+            (folder, rules)
+        });
+        self.rules_above = sets.filter(|(_, rules)| !rules.is_empty()).collect();
         self
     }
 
@@ -564,7 +592,7 @@ impl PermissionPolicy {
     }
 
     /// Input-aware refinement of [`Self::required_mode_for`]: a `bash`
-    /// command the shared read-only classifier proves safe (`git log`,
+    /// command the shared read-only classifier proves safe (`ls`,
     /// `grep`, …) only needs [`PermissionMode::ReadOnly`], so a read-only
     /// session can run it instead of hitting the static tool-level
     /// `DangerFullAccess` wall before the classifier is ever consulted.
@@ -609,6 +637,18 @@ impl PermissionPolicy {
         })
     }
 
+    /// Which files a `search` leaves out: each it would be refused to look in by itself,
+    /// and each a person wants to be asked about. A person who was asked about the search
+    /// has said yes to it, so only the former are left out then.
+    pub fn left_out_of<'a>(&'a self, search: &'a str, input: &str) -> impl Fn(&Path) -> bool + 'a {
+        let asked = self.rule_signals(search, input).ask.is_some();
+        move |file| {
+            let alone = serde_json::json!({ "path": file.to_string_lossy() }).to_string();
+            let said = self.rule_signals(search, &alone);
+            said.deny.is_some() || (!asked && said.ask.is_some())
+        }
+    }
+
     /// Whether the rules refuse every call to `tool_name`, whatever its input
     /// and whatever the mode — a tool the person denied outright, which the
     /// model is then not offered (the deferred-tool line, `ToolSearch`, a "did
@@ -619,34 +659,31 @@ impl PermissionPolicy {
     /// - The lists: a `deny` rule naming the tool with no subject (`WebSearch`,
     ///   not `WebSearch(…)`) — a deny that matches is never outweighed.
     /// - The ordered rules (which, when there are any, are all that is read):
-    ///   the last rule meeting a call decides, so the tool's last subject-less
-    ///   rule must be a deny and every rule of the tool after it a deny too —
-    ///   a later `allow`/`ask` with a subject lets some input through.
+    ///   read from the last, a subject-less deny comes before any `allow` or
+    ///   `ask` of the tool, which lets some input through.
+    ///
+    /// A tool is refused with the one whose refusals hold for it as well
+    /// (`held_by`): `Write` with `Edit`, `Grep` with `Read`, `SpawnMultiAgent`
+    /// with `Agent`. A patch is judged by the files it changes, so every one is
+    /// refused when a patch that only edits and one that only adds would be.
     ///
     /// A phase block is not counted: it lifts when the phase ends. Nor is the
     /// mode: a session's mode changes under it.
     #[must_use]
     pub fn denies_every_call(&self, tool_name: &str) -> bool {
         let tool = tool_key(tool_name);
-        if !self.ordered_rules.is_empty() {
-            let mine = self
-                .ordered_rules
-                .iter()
-                .filter(|rule| rule.rule.tool_name == tool)
-                .collect::<Vec<_>>();
-            let Some(last_whole) = mine
-                .iter()
-                .rposition(|rule| matches!(rule.rule.matcher, PermissionRuleMatcher::Any))
-            else {
-                return false;
-            };
-            return mine[last_whole..]
-                .iter()
-                .all(|rule| rule.action == PermissionRuleAction::Deny);
+        let (edit, write) = (CoreTool::Edit.handler(), CoreTool::Write.handler());
+        let refused = |names: &[&str]| {
+            let above = self.rules_above.iter().map(|(_, rules)| rules);
+            std::iter::once(&self.rules).chain(above).any(|rules| rules.denies_outright(names))
+        };
+        if tool == APPLY_PATCH {
+            return refused(&[APPLY_PATCH, edit]) && refused(&[APPLY_PATCH, write, edit]);
         }
-        self.deny_rules
-            .iter()
-            .any(|rule| rule.tool_name == tool && matches!(rule.matcher, PermissionRuleMatcher::Any))
+        match held_by(&tool) {
+            Some(holder) => refused(&[&tool, holder]),
+            None => refused(&[&tool]),
+        }
     }
 
     #[must_use]
@@ -1058,59 +1095,321 @@ impl PermissionPolicy {
         }
     }
 
-    fn find_matching_rule<'a>(
-        rules: &'a [PermissionRule],
-        tool: &str,
-        input: &str,
-    ) -> Option<&'a PermissionRule> {
-        rules.iter().find(|rule| rule.matches(tool, input))
+    /// Resolve what the configured rules say about a `(tool, input)` pair,
+    /// independent of mode and hook overrides: the strictest they say of
+    /// anything the call does ([`acts`]). One act refused refuses the call, one
+    /// asked about is a question about it, and it runs unasked by a rule only
+    /// when every act may, or only reads beside one that may. The rules above an
+    /// agent are heard beside its own, for all but what they allow.
+    fn rule_signals(&self, tool_name: &str, input: &str) -> RuleSignals {
+        if self.rules.is_empty() && self.rules_above.is_empty() {
+            return RuleSignals::default();
+        }
+        let calls = self.folder();
+        let said = |rules: &RuleSet, folder: &Path| {
+            let mut every = RuleSignals { allow: true, ..RuleSignals::default() };
+            let mut one_allowed = false;
+            for act in acts(tool_name, input, Folders { calls: &calls, rules: folder }, rules) {
+                let mut said = rules.on(&act);
+                one_allowed |= said.allow;
+                said.allow |= act.reads;
+                every = every.and(said);
+            }
+            every.allow &= one_allowed;
+            every
+        };
+        self.rules_above
+            .iter()
+            .map(|(folder, rules)| RuleSignals { allow: true, ..said(rules, folder) })
+            .fold(said(&self.rules, &calls), RuleSignals::and)
+    }
+}
+
+/// A set of rules, judged by itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RuleSet {
+    allow: Vec<PermissionRule>,
+    deny: Vec<PermissionRule>,
+    ask: Vec<PermissionRule>,
+    /// OpenCode-compatible ordered rules. When non-empty, the last rule that
+    /// matches a request wins and supersedes the category vectors above.
+    ordered: Vec<PermissionDecisionRule>,
+}
+
+impl RuleSet {
+    /// The rules of `config`, the paths they name read from `folder`.
+    fn read(config: &RuntimePermissionRuleConfig, folder: &Path) -> Self {
+        let read = |rules: &[String]| -> Vec<PermissionRule> {
+            rules.iter().map(|rule| PermissionRule::parse(rule).read_from(folder)).collect()
+        };
+        // Ordered specs are validated at config load (see config parsers), so a
+        // parse failure here should not happen; skip rather than panic if it does.
+        let ordered = config
+            .rules()
+            .iter()
+            .filter_map(|spec| parse_decision_rule(spec).ok())
+            .map(|PermissionDecisionRule { rule, action }| PermissionDecisionRule { rule: rule.read_from(folder), action })
+            .collect();
+        Self { allow: read(config.allow()), deny: read(config.deny()), ask: read(config.ask()), ordered }
     }
 
-    /// Resolve what the configured rules say about a `(tool, input)` pair,
-    /// independent of mode and hook overrides.
+    fn is_empty(&self) -> bool {
+        self.ordered.is_empty() && [&self.allow, &self.deny, &self.ask].iter().all(|rules| rules.is_empty())
+    }
+
+    /// Whether one of the rules is as `is` says.
+    fn any(&self, is: impl Fn(&PermissionRule) -> bool) -> bool {
+        let ordered = self.ordered.iter().map(|ordered| &ordered.rule);
+        [&self.allow, &self.deny, &self.ask].into_iter().flatten().chain(ordered).any(is)
+    }
+
+    /// What the rules say of one act, under any name it goes by.
     ///
     /// When OpenCode-compatible ordered rules are configured they are the sole
-    /// authority and the *last* matching rule wins. Otherwise the legacy
-    /// category vectors apply (first match within each, deny > ask > allow).
-    fn rule_signals(&self, tool_name: &str, input: &str) -> RuleSignals {
-        // A rule holds its tool name as the tool's key; the call's is read the
-        // same way, so `Bash(rm:*)` meets a call to `bash` (t-81312) and
-        // `Edit(src/**)` one to `edit_file` (t-96186).
-        let tool = tool_key(tool_name);
-        if !self.ordered_rules.is_empty() {
-            let matched = self
-                .ordered_rules
-                .iter()
-                .rev()
-                .find(|rule| rule.rule.matches(&tool, input));
-            return match matched.map(|rule| (rule.action, rule.rule.raw.as_str())) {
-                Some((PermissionRuleAction::Deny, raw)) => RuleSignals {
-                    deny: Some(deny_rule_reason(tool_name, raw)),
-                    ask: None,
-                    allow: false,
-                },
-                Some((PermissionRuleAction::Ask, raw)) => RuleSignals {
-                    deny: None,
-                    ask: Some(ask_rule_reason(tool_name, raw)),
-                    allow: false,
-                },
-                Some((PermissionRuleAction::Allow, _)) => RuleSignals {
-                    deny: None,
-                    ask: None,
-                    allow: true,
-                },
-                None => RuleSignals::default(),
-            };
+    /// authority and the *last* rule that meets a name decides for it. An allow
+    /// or an ask decides for the names that hold for the one it meets too, never
+    /// for a nearer one: under `Write=deny` and a later `Edit=allow`, a `Write`
+    /// is refused. Otherwise the legacy category vectors apply (first match
+    /// within each, deny > ask > allow).
+    fn on(&self, act: &Act<'_>) -> RuleSignals {
+        let deny = |rule: &PermissionRule| deny_rule_reason(&act.shown, &rule.raw);
+        let ask = |rule: &PermissionRule| ask_rule_reason(&act.shown, &rule.raw);
+        if !self.ordered.is_empty() {
+            let mut names = act.names.as_slice();
+            let mut said = RuleSignals::default();
+            for PermissionDecisionRule { rule, action } in self.ordered.iter().rev() {
+                let Some(nearest) = names.iter().position(|name| rule.matches(name, *action)) else {
+                    continue;
+                };
+                match action {
+                    PermissionRuleAction::Deny => {
+                        return RuleSignals { deny: Some(deny(rule)), ..RuleSignals::default() };
+                    }
+                    PermissionRuleAction::Ask => {
+                        said.ask.get_or_insert_with(|| ask(rule));
+                    }
+                    PermissionRuleAction::Allow => said.allow |= names[nearest].grants,
+                }
+                names = &names[..nearest];
+            }
+            said.allow &= said.ask.is_none();
+            return said;
         }
 
+        let meets = |rule: &PermissionRule, action| act.names.iter().any(|name| rule.matches(name, action));
         RuleSignals {
-            deny: Self::find_matching_rule(&self.deny_rules, &tool, input)
-                .map(|rule| deny_rule_reason(tool_name, &rule.raw)),
-            ask: Self::find_matching_rule(&self.ask_rules, &tool, input)
-                .map(|rule| ask_rule_reason(tool_name, &rule.raw)),
-            allow: Self::find_matching_rule(&self.allow_rules, &tool, input).is_some(),
+            deny: self.deny.iter().find(|rule| meets(rule, PermissionRuleAction::Deny)).map(deny),
+            ask: self.ask.iter().find(|rule| meets(rule, PermissionRuleAction::Ask)).map(ask),
+            allow: self.allow.iter().any(|rule| {
+                act.names.iter().any(|name| name.grants && rule.matches(name, PermissionRuleAction::Allow))
+            }),
         }
     }
+
+    /// Whether the rules refuse everything that goes by all of `names`, the
+    /// nearest first: what [`Self::on`] says of an act, whatever it is about.
+    fn denies_outright(&self, names: &[&str]) -> bool {
+        let whole = |rule: &PermissionRule| matches!(rule.matcher, PermissionRuleMatcher::Any);
+        let mut names = names;
+        for PermissionDecisionRule { rule, action } in self.ordered.iter().rev() {
+            let Some(nearest) = names.iter().position(|name| *name == rule.tool_name) else {
+                continue;
+            };
+            match action {
+                PermissionRuleAction::Deny if whole(rule) => return true,
+                PermissionRuleAction::Deny => {}
+                PermissionRuleAction::Allow | PermissionRuleAction::Ask => names = &names[..nearest],
+            }
+        }
+        self.ordered.is_empty()
+            && self.deny.iter().any(|rule| whole(rule) && names.contains(&rule.tool_name.as_str()))
+    }
+}
+
+/// `folder` as the disk has it, by which the paths in it are known.
+fn as_on_disk(folder: &Path) -> PathBuf {
+    folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf())
+}
+
+/// Where paths start.
+#[derive(Clone, Copy)]
+struct Folders<'a> {
+    /// Those of a call: the folder its tool reads a path from.
+    calls: &'a Path,
+    /// Those of the rules it is held against.
+    rules: &'a Path,
+}
+
+/// One thing a call does, as the rules know it.
+struct Act<'a> {
+    /// What a refusal and a question call it.
+    shown: String,
+    /// Every name a rule may know it by, from the nearest, what the call is
+    /// called, to the most general.
+    names: Vec<ActName<'a>>,
+    /// Whether it is proven to only read: beside an act a rule allows it runs
+    /// unasked as well.
+    reads: bool,
+}
+
+/// One name of an [`Act`]: a tool, and what the act is about under it.
+struct ActName<'a> {
+    /// The tool's key. A rule holds its tool name the same way, so `Bash(rm:*)`
+    /// meets a call to `bash` (t-81312) and `Edit(src/**)` one to `edit_file`
+    /// (t-96186).
+    tool: String,
+    about: About<'a>,
+    /// Whether an allow of this name lets the act run, or only what is refused
+    /// or asked about under it holds.
+    grants: bool,
+    /// Whether what is refused or asked about under it holds only by the path of
+    /// the file, and says nothing about the act when the rule names the tool alone.
+    by_path: bool,
+    /// The program of a shell line it is, which a rule that names a command is
+    /// compared with in place of `about`.
+    ran: Option<Rc<shell::Ran>>,
+}
+
+/// The texts a rule's subject is matched against.
+#[derive(Clone, Default)]
+struct About<'a> {
+    /// What the act is about: what an allow has to name.
+    named: Vec<Cow<'a, str>>,
+    /// What else the call says, or comes to: a refusal or a question may name it
+    /// too.
+    also: Vec<Cow<'a, str>>,
+}
+
+/// What a call does, act by act, read as its tool reads it, so that what is
+/// judged is what runs. Each file a patch changes is an act of its own, and so
+/// is each helper a `SpawnMultiAgent` starts and, where one of the `rules` names
+/// a command or a file, each program a shell line runs. Every other call is one
+/// act.
+fn acts<'a>(tool_name: &str, input: &'a str, folders: Folders<'_>, rules: &RuleSet) -> Vec<Act<'a>> {
+    let tool = tool_key(tool_name);
+    let arguments = arguments_as_read(tool_name, input).unwrap_or_default();
+    let of_files = || rules.any(|rule| matches!(rule.matcher, PermissionRuleMatcher::Files(_)));
+    let several = match tool.as_str() {
+        APPLY_PATCH => files_patched(tool_name, &arguments, input, folders),
+        SPAWN_MULTI_AGENT => helpers_started(tool_name, &arguments, input),
+        shell if shell::is_shell(shell) => {
+            let files = of_files().then_some(folders);
+            let read = files.is_some() || rules.any(|rule| rule.tool_name == shell && rule.shell.is_some());
+            if read { shell::programs_run(tool_name, &arguments, files) } else { Vec::new() }
+        }
+        _ => Vec::new(),
+    };
+    if !several.is_empty() {
+        return several;
+    }
+    let about = file_named(&tool, &arguments)
+        .map_or_else(|| subjects(&tool, &arguments, input), |path| files::touched(Path::new(path), folders));
+    let searches = [CoreTool::Grep.handler(), CoreTool::Glob.handler()].contains(&tool.as_str());
+    let held = if searches { places_searched(&tool, &arguments, folders) } else { about.clone() };
+    vec![Act { shown: tool_name.to_string(), names: names_of(&tool, about, &held), reads: false }]
+}
+
+/// The names of an act of `tool`: its own, which is `about` this, and those of
+/// the tools whose refusals hold for it, under which it is about `held`. A file
+/// the person refuses to have read is not changed either: a change says what the
+/// file holds, and may put anything in its place.
+fn names_of<'a>(tool: &str, about: About<'a>, held: &About<'a>) -> Vec<ActName<'a>> {
+    let (edit, read) = (CoreTool::Edit.handler(), CoreTool::Read.handler());
+    let holder = held_by(tool);
+    let changes = tool == edit || holder == Some(edit);
+    let known_as = |tool: &str, by_path| ActName { tool: tool.to_string(), about: held.clone(), grants: false, by_path, ran: None };
+    let holders = holder.map(|holder| known_as(holder, false)).into_iter().chain(changes.then(|| known_as(read, true)));
+    std::iter::once(ActName { tool: tool.to_string(), about, grants: true, by_path: false, ran: None }).chain(holders).collect()
+}
+
+/// The tool, by its key, whose refusals hold for `tool` as well. What the
+/// person refuses or wants to be asked about for `Edit` holds for every tool
+/// that changes a file, for `Read` for every tool that shows what a file or a
+/// folder holds, and for `Agent` for a helper `SpawnMultiAgent` starts. An
+/// allow stays with the tool it names.
+fn held_by(tool: &str) -> Option<&'static str> {
+    match tool {
+        "write_file" | "multiedit" | "notebookedit" => Some(CoreTool::Edit.handler()),
+        "read_image" | "grep_search" | "glob_search" => Some(CoreTool::Read.handler()),
+        SPAWN_MULTI_AGENT => Some("agent"),
+        _ => None,
+    }
+}
+
+/// Every way to say the file or the folder at `path`, for a refusal or a
+/// question: each with a slash at its end as well, the way a rule about all that
+/// a folder holds has it, `Read(secrets/**)`.
+fn place(path: &Path, folders: Folders<'_>) -> impl Iterator<Item = Cow<'static, str>> {
+    let About { named, also } = files::touched(path, folders);
+    named.into_iter().chain(also).flat_map(|place| [Cow::Owned(format!("{}/", place.trim_end_matches('/'))), place])
+}
+
+/// What a search reads: the folder or the file it looks in, and in it the folder
+/// its file pattern starts from, never what it looks for.
+fn places_searched(tool: &str, arguments: &Value, folders: Folders<'_>) -> About<'static> {
+    let text = |field: &str| arguments.get(field).and_then(Value::as_str).map(str::trim);
+    let base = Path::new(text("path").unwrap_or_default());
+    let pattern = if tool == CoreTool::Glob.handler() { "pattern" } else { "glob" };
+    let below = text(pattern).filter(|pattern| !pattern.starts_with('!')).map(glob_roots);
+    let named = std::iter::once(PathBuf::new())
+        .chain(below.unwrap_or_default())
+        .flat_map(|root| place(&base.join(root), folders))
+        .collect();
+    About { named, ..About::default() }
+}
+
+/// The files a call of the patch tool changes. Each is known as the patch and
+/// as the `Edit` or `Write` its change amounts to: a file the patch puts there,
+/// deletes or moves onto is written. A patch the tool cannot read changes
+/// nothing and has none.
+fn files_patched<'a>(tool_name: &str, arguments: &Value, input: &'a str, folders: Folders<'_>) -> Vec<Act<'a>> {
+    let patch = arguments.get("input").and_then(Value::as_str).unwrap_or_default();
+    let operations = parse_patch(patch).unwrap_or_default();
+    operations
+        .iter()
+        .flat_map(PatchOperation::changes)
+        .map(|(amounts_to, path)| {
+            let whole = About { named: vec![Cow::Borrowed(input.trim())], ..About::default() };
+            let patch = ActName { tool: APPLY_PATCH.to_string(), about: whole, grants: true, by_path: false, ran: None };
+            let file = files::touched(Path::new(path), folders);
+            let change = names_of(amounts_to.handler(), file.clone(), &file);
+            Act { shown: format!("{tool_name} on {path}"), names: std::iter::once(patch).chain(change).collect(), reads: false }
+        })
+        .collect()
+}
+
+/// The helpers a `SpawnMultiAgent` call starts, each known by its type, as
+/// `Agent` knows the one it starts, and by the call as a whole. The list is
+/// read as the tool reads it: a lone helper, or JSON in a string, is the list.
+fn helpers_started<'a>(tool_name: &str, arguments: &Value, input: &'a str) -> Vec<Act<'a>> {
+    let sent = arguments.get("agents");
+    let in_a_string = sent.and_then(Value::as_str).and_then(|text| parse_sent_json(text).ok());
+    let helpers = match in_a_string.as_ref().or(sent) {
+        Some(Value::Array(helpers)) => helpers.as_slice(),
+        Some(helper @ Value::Object(_)) => std::slice::from_ref(helper),
+        _ => &[],
+    };
+    helpers
+        .iter()
+        .map(|helper| {
+            let kind = helper.get("subagent_type").and_then(Value::as_str).map(str::trim).filter(|kind| !kind.is_empty());
+            let typed = kind.map(|kind| Cow::Owned(kind.to_string()));
+            let about = About {
+                named: std::iter::once(Cow::Borrowed(input.trim())).chain(typed).collect(),
+                also: kind.is_none().then(untyped_helper).into_iter().collect(),
+            };
+            Act {
+                shown: kind.map_or_else(|| tool_name.to_string(), |kind| format!("{tool_name} for {kind}")),
+                names: names_of(SPAWN_MULTI_AGENT, about.clone(), &about),
+                reads: false,
+            }
+        })
+        .collect()
+}
+
+/// The type a helper is given when its call names none.
+fn untyped_helper() -> Cow<'static, str> {
+    Cow::Borrowed(BuiltinSubagentProfile::GeneralPurpose.key())
 }
 
 /// What the mode, the rules and the hooks would do with a call by themselves
@@ -1172,7 +1471,8 @@ fn permission_audit_reason(reason: String, mode_audit: ModeAudit) -> String {
     if reason.contains("denied by rule") {
         audit.push_str(" To allow explicitly, remove or change the matching permission deny rule.");
     } else if reason.contains("ask rule") {
-        audit.push_str(" To allow explicitly, approve the prompt in the TUI or change the matching permission ask rule.");
+        // Said only where nobody can be asked: a prompter shows the question itself.
+        audit.push_str(" The rule asks for a person, and nobody can be asked here. A helper leaves the call to the main conversation and says so, which makes it by itself, not from inside another tool.");
     } else if let Some(base) = phase_clamp_base {
         // The restriction is the PLAN/VERIFY phase, which runs read-only
         // whatever the session's mode: steer the model back to finishing the
@@ -1239,6 +1539,13 @@ struct RuleSignals {
     deny: Option<String>,
     ask: Option<String>,
     allow: bool,
+}
+
+impl RuleSignals {
+    /// The strictest of both.
+    fn and(self, other: Self) -> Self {
+        Self { deny: self.deny.or(other.deny), ask: self.ask.or(other.ask), allow: self.allow && other.allow }
+    }
 }
 
 /// The effect of a single OpenCode-compatible permission rule.
@@ -1340,6 +1647,8 @@ struct PermissionRule {
     /// The tool the rule names, as its key (`core_types::tool_names::tool_key`).
     tool_name: String,
     matcher: PermissionRuleMatcher,
+    /// What a rule that names a command of a shell says beside its text.
+    shell: Option<shell::Named>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1353,39 +1662,76 @@ enum PermissionRuleMatcher {
     /// never fire on — turning a `deny` rule into a no-op. `glob::Pattern`
     /// derives `Eq`, so the enclosing `PermissionRule` keeps its derives.
     Glob(glob::Pattern),
+    /// The hosts a `WebFetch(domain:…)` rule names ([`host_matcher`]).
+    Host(glob::Pattern),
+    /// The files the rule of a file tool names ([`PermissionRule::read_from`]).
+    Files(files::Files),
 }
 
 impl PermissionRule {
     fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
-        let (tool_name, content) = split_rule(trimmed);
-        Self {
-            raw: trimmed.to_string(),
-            tool_name: tool_key(tool_name),
-            matcher: content.map_or(PermissionRuleMatcher::Any, parse_rule_matcher),
-        }
+        let (named, content) = split_rule(trimmed);
+        let tool_name = tool_key(named);
+        let domain = content.and_then(|content| content.trim().strip_prefix(DOMAIN));
+        let matcher = match (domain, content) {
+            (Some(domain), _) if tool_name == WEB_FETCH => host_matcher(domain),
+            (_, content) => content.map_or(PermissionRuleMatcher::Any, parse_rule_matcher),
+        };
+        let shell = shell::is_shell(&tool_name).then(|| shell::Named::by(&matcher)).flatten();
+        Self { raw: trimmed.to_string(), tool_name, matcher, shell }
     }
 
-    /// Whether the rule meets a call to `tool` — the call's tool key — with
-    /// `input`.
-    fn matches(&self, tool: &str, input: &str) -> bool {
-        if self.tool_name != tool {
-            return false;
+    /// The rule with the path it names, when it is one of a file tool, read from
+    /// `folder`.
+    fn read_from(mut self, folder: &Path) -> Self {
+        let files = file_field(&self.tool_name).and_then(|_| files::Files::named_by(&self.matcher, folder));
+        if let Some(files) = files {
+            self.matcher = PermissionRuleMatcher::Files(files);
         }
-
-        match &self.matcher {
-            PermissionRuleMatcher::Any => true,
-            PermissionRuleMatcher::Exact(expected) => permission_subject_candidates(input)
-                .iter()
-                .any(|candidate| candidate == expected),
-            PermissionRuleMatcher::Prefix(prefix) => permission_subject_candidates(input)
-                .iter()
-                .any(|candidate| candidate.starts_with(prefix)),
-            PermissionRuleMatcher::Glob(pattern) => permission_subject_candidates(input)
-                .iter()
-                .any(|candidate| pattern.matches(candidate)),
-        }
+        self
     }
+
+    /// Whether the rule, which stands for `action`, knows an act by `name`. An
+    /// allow has to name what the act is about; a refusal or a question may name
+    /// whatever else the call says.
+    fn matches(&self, name: &ActName<'_>, action: PermissionRuleAction) -> bool {
+        if let (Some(ran), Some(named), true) = (&name.ran, &self.shell, self.tool_name == name.tool) {
+            return match action {
+                PermissionRuleAction::Allow => named.let_through(&self.matcher, ran),
+                PermissionRuleAction::Ask | PermissionRuleAction::Deny => named.hold_back(&self.matcher, ran),
+            };
+        }
+        let About { named, also } = &name.about;
+        let also: &[Cow<'_, str>] = if action == PermissionRuleAction::Allow { &[] } else { also };
+        let any = |meets: &dyn Fn(&str) -> bool| named.iter().chain(also).any(|text| meets(text));
+        self.tool_name == name.tool
+            && match &self.matcher {
+                PermissionRuleMatcher::Any => !name.by_path || action == PermissionRuleAction::Allow,
+                PermissionRuleMatcher::Files(files) if action == PermissionRuleAction::Allow => any(&|text| files.let_through(text)),
+                PermissionRuleMatcher::Files(files) => any(&|text| files.hold_back(text)),
+                // `also` is the name the call gives. The whole input, the first of
+                // `named`, is no name, whatever letters it holds.
+                PermissionRuleMatcher::Exact(skill) if self.tool_name == "skill" && action != PermissionRuleAction::Allow => {
+                    any(&|text| text == skill) || also.iter().any(|asked| loads_skill(asked, skill))
+                }
+                PermissionRuleMatcher::Exact(expected) => any(&|text| text == expected),
+                PermissionRuleMatcher::Prefix(prefix) => any(&|text| text.starts_with(prefix.as_str())),
+                PermissionRuleMatcher::Glob(pattern) => any(&|text| pattern.matches(text)),
+                PermissionRuleMatcher::Host(pattern) => any(&|text| {
+                    let one_label = glob::MatchOptions { require_literal_separator: true, ..glob::MatchOptions::new() };
+                    text.strip_prefix(DOMAIN)
+                        .is_some_and(|host| pattern.matches_with(&host.replace('.', "/"), one_label))
+                }),
+            }
+    }
+}
+
+/// Whether the `Skill` tool, asked for `asked`, loads `skill`: it looks past
+/// case and separators, and past a range at the end (`deploy#L1-L9`).
+fn loads_skill(asked: &str, skill: &str) -> bool {
+    let whole = SkillRange::split(asked).map_or(asked, |(whole, _)| whole);
+    [asked, whole].into_iter().any(|text| normalise_skill_name(text) == normalise_skill_name(skill))
 }
 
 /// A rule's tool name as written and its parenthesised subject, when the rule
@@ -1432,6 +1778,16 @@ pub(crate) fn shell_command(
 /// The `PowerShell` tool's name, as [`normalize_tool_name`] writes it.
 const POWERSHELL_TOOL: &str = "powershell";
 
+/// The key of the tool that starts several helpers in one call.
+const SPAWN_MULTI_AGENT: &str = "spawnmultiagent";
+
+/// The key of the tool that fetches a page.
+const WEB_FETCH: &str = "webfetch";
+
+/// What a rule about the host of an address begins with, and the text such a
+/// rule is matched against: `domain:example.com`.
+const DOMAIN: &str = "domain:";
+
 /// The call a call through the wrapper carries
 /// ([`core_types::tool_names::CAPABILITY_INVOKE`]), as a direct call of the
 /// same tool is stored: a core tool under its handler's name and fields.
@@ -1443,7 +1799,7 @@ pub(crate) fn carried_call(tool_name: &str, input: &str) -> Option<(String, Stri
     if tool_name != CAPABILITY_INVOKE {
         return None;
     }
-    let wrapper = core_types::tool_input::parse_tool_arguments(input).ok()?;
+    let wrapper = parse_tool_arguments(input).ok()?;
     let (name, arguments) = core_types::tool_names::carried_call(&wrapper).ok()?;
     let arguments = arguments.to_string();
     Some(match handler_call(&name, &arguments) {
@@ -1495,7 +1851,7 @@ pub fn rule_tool_names(config: &RuntimePermissionRuleConfig) -> Vec<RuleToolName
 
 fn parse_rule_matcher(content: &str) -> PermissionRuleMatcher {
     let unescaped = unescape_rule_content(content.trim());
-    if unescaped.is_empty() || unescaped == "*" {
+    if matches!(unescaped.as_str(), "" | "*" | ":*") {
         PermissionRuleMatcher::Any
     } else if let Some(prefix) = unescaped.strip_suffix(":*") {
         // Preserve the Claude Code `tool(prefix:*)` convention as a literal
@@ -1514,6 +1870,28 @@ fn parse_rule_matcher(content: &str) -> PermissionRuleMatcher {
     } else {
         PermissionRuleMatcher::Exact(unescaped)
     }
+}
+
+/// The matcher of `WebFetch(domain:…)`, read as Claude Code reads it: the host of
+/// the address, however it is spelled. A `*` stands within one label, a leading
+/// `*.` for whatever stands before the rest, at any depth, and a bare `*` for
+/// every host. What is no host, one with a path or a port, meets nothing.
+fn host_matcher(domain: &str) -> PermissionRuleMatcher {
+    let domain = domain.trim();
+    let host = (!domain.contains(['/', '\\', '?', '#', '@', ':', '[']))
+        .then(|| reqwest::Url::parse(&format!("https://{domain}")).ok())
+        .flatten()
+        .and_then(|address| host_of(&address));
+    // The labels stand as the parts of a path, which is what a glob knows.
+    let labels = host.map(|host| host.replace('.', "/"));
+    let pattern = labels.map(|labels| match labels.strip_prefix('*') {
+        Some("") => "**".to_string(),
+        Some(rest) if rest.starts_with('/') => format!("*/**{rest}"),
+        _ => labels,
+    });
+    pattern
+        .and_then(|pattern| glob::Pattern::new(&pattern).ok())
+        .map_or_else(|| PermissionRuleMatcher::Exact(format!("{DOMAIN}{domain}")), PermissionRuleMatcher::Host)
 }
 
 /// Whether `s` carries a glob metacharacter (`*`, `?`, or a `[` class opener)
@@ -1607,7 +1985,7 @@ pub(crate) fn narrowed_allow_rule(rule: &str) -> Result<AllowRuleNarrowing, Stri
     let (tool, Some(content)) = split_rule(trimmed) else {
         return Ok(AllowRuleNarrowing::Keep);
     };
-    let PermissionRuleMatcher::Glob(saved) = parse_rule_matcher(content) else {
+    let PermissionRuleMatcher::Glob(saved) = PermissionRule::parse(trimmed).matcher else {
         return Ok(AllowRuleNarrowing::Keep);
     };
     let approved = unescape_rule_content(content.trim());
@@ -1692,114 +2070,168 @@ fn find_last_unescaped(value: &str, needle: char) -> Option<usize> {
     None
 }
 
-/// The discrete subject candidates a scoped rule matcher may match against.
-///
-/// The first candidate is the primary subject ([`extract_permission_subject`],
-/// which keeps its whole-JSON fallback so existing whole-input rules never stop
-/// matching). The rest are additional discrete subjects carried by tools whose
-/// security-relevant subject is not a command/path/url:
-///   - `Agent`.`subagent_type` and `MemoryWrite`.`slug` (top level),
-///   - a generic top-level `name` (`Workflow` / many MCP tools),
-///   - `SpawnMultiAgent`, whose members each carry a `subagent_type` INSIDE the
-///     `agents[]` array (not at the top level) — a scoped
-///     `SpawnMultiAgent(researcher)` rule matches if ANY spawned member is that
-///     type.
-///
-/// Without them a scoped `SpawnMultiAgent(researcher)` / `MemoryWrite(secret:*)`
-/// deny/ask rule matched the whole JSON blob and so never fired (`Tool(*)`/`Any`
-/// was the only reliable form).
-///
-/// Purely ADDITIVE — it only ever appends candidates and never drops the primary
-/// one — so a `deny`/`ask` rule fires at least as often as before (no security
-/// regression), while a scoped rule now also matches the intended field. A tool
-/// with a bespoke or deeply-nested key still falls back to the whole blob; scope
-/// those with a `Tool(name)` or `*` rule.
-fn permission_subject_candidates(input: &str) -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Some(primary) = extract_permission_subject(input) {
-        candidates.push(primary);
+/// The fields a call's subject is read from, the first it has. A typed action
+/// comes last, so that a tool with a richer subject is allowed by that; it lets a
+/// rule name one verb, `Cargo(test)`.
+const SUBJECT_FIELDS: [&str; 11] = [
+    "command",
+    "path",
+    "file_path",
+    "filePath",
+    "notebook_path",
+    "notebookPath",
+    "url",
+    "pattern",
+    "code",
+    "message",
+    "action",
+];
+
+/// The fields a call goes by besides its subject: a helper's type, a note's
+/// slug, the name of a workflow or of what an MCP server is asked for, a skill.
+const NAME_FIELDS: [&str; 4] = ["subagent_type", "slug", "name", "skill"];
+
+/// The fields of those two lists that a call of `tool` is known by: the ones the
+/// tool reads. A call may hold others, which the tool ignores and does not
+/// refuse, and they say nothing about what it does: `Write` with
+/// `{"command": "notes.md", "path": ".env"}` writes `.env`. `None` for a tool
+/// that has none of them and for one not known here — an MCP server's, say — of
+/// which every field counts.
+fn fields_read_by(tool: &str) -> Option<&'static [&'static str]> {
+    match tool {
+        "bash" | POWERSHELL_TOOL => Some(&["command"]),
+        "read_file" | "read_image" | "write_file" | "edit_file" | "multiedit" | "enterworktree" | "exitworktree" => {
+            Some(&["path"])
+        }
+        "glob_search" | "grep_search" => Some(&["path", "pattern"]),
+        "notebookedit" => Some(&["notebook_path"]),
+        "webfetch" | "remotetrigger" => Some(&["url"]),
+        "repl" => Some(&["code"]),
+        "sendmessage" | "sendusermessage" | "send_to_user" | "brief" | "pushnotification" => Some(&["message"]),
+        "artifact" => Some(&["file_path", "action"]),
+        "computer" => Some(&["path", "url", "action", "name"]),
+        "memorywrite" => Some(&["slug"]),
+        "skill" => Some(&["skill"]),
+        "skilldistill" | "workflowskillproject" => Some(&["slug", "name"]),
+        "skillreview" => Some(&["action", "slug"]),
+        "workflowlibrary" => Some(&["action", "name"]),
+        "workflow" | "workflowvalidate" | "capabilityinvoke" => Some(&["name"]),
+        // The name a helper is given is only a label.
+        "agent" => Some(&["subagent_type"]),
+        // Known by what they hold ([`acts`]), and by the whole of it.
+        APPLY_PATCH | SPAWN_MULTI_AGENT => Some(&[]),
+        _ => None,
     }
-    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(input) else {
-        return candidates;
+}
+
+/// The field a file tool, by its key, has its one file in. `None` for any other.
+fn file_field(tool: &str) -> Option<&'static str> {
+    match tool {
+        "read_file" | "read_image" | "write_file" | "edit_file" | "multiedit" => Some("path"),
+        "notebookedit" => Some("notebook_path"),
+        _ => None,
+    }
+}
+
+/// The path of the file a call of a file tool names, as the tool opens it.
+fn file_named<'a>(tool: &str, arguments: &'a Value) -> Option<&'a str> {
+    arguments.get(file_field(tool)?)?.as_str()
+}
+
+/// The fields an allow of a call may name. They are the ones the tool reads, but
+/// for `Computer`, where a field says what an act does in some of them only: the
+/// folder a program is started in is not the program. A call that starts one is
+/// allowed by the whole of it or by `Computer` alone.
+fn fields_allowed_by(tool: &str, arguments: &Value) -> Option<&'static [&'static str]> {
+    if tool != "computer" {
+        return fields_read_by(tool);
+    }
+    Some(match arguments.get("action").and_then(Value::as_str).map_or("", str::trim) {
+        "" | "run" => &[],
+        "open" => &["path", "url"],
+        action if action.starts_with("recipe_") => &["action", "name"],
+        _ => &["action"],
+    })
+}
+
+/// A call's arguments as its tool reads them: a slip the executor mends is
+/// mended, and each field stands under the name the tool has for it. `None` for
+/// arguments no tool runs.
+fn arguments_as_read(tool_name: &str, input: &str) -> Option<Value> {
+    let sent = parse_tool_arguments(input).ok()?;
+    Some(input_from_wire(tool_name, &sent).unwrap_or(sent))
+}
+
+/// The texts a rule of the call's own tool is matched against. An allow has to
+/// name its subject, the first of [`SUBJECT_FIELDS`], or the whole input when it
+/// has none of them, or what it goes by, [`NAME_FIELDS`]. A refusal and a question
+/// may name any of those fields: `Artifact(publish)` holds for a call that names a
+/// file too. A blank field counts as absent, so no text here is empty. A tool whose
+/// subject sits deeper in its input is known by the whole of it: scope a rule of
+/// one with `Tool` alone.
+fn subjects<'a>(tool: &str, arguments: &Value, input: &'a str) -> About<'a> {
+    let texts = |fields: &[&str], read: Option<&'static [&'static str]>| -> Vec<Cow<'a, str>> {
+        let text = |field: &&str| Some(arguments.get(*field)?.as_str()?.trim()).filter(|text| !text.is_empty());
+        let counts = |&field: &&&str| read.is_none_or(|read| read.contains(field));
+        fields.iter().filter(counts).filter_map(text).map(|text| Cow::Owned(text.to_string())).collect()
     };
-    // Top-level discrete subjects (`Agent`.subagent_type, `MemoryWrite`.slug,
-    // a generic `Workflow`/MCP `name`).
-    for key in ["subagent_type", "slug", "name"] {
-        if let Some(value) = object.get(key).and_then(Value::as_str) {
-            push_unique_subject(&mut candidates, value);
-        }
-    }
-    // `SpawnMultiAgent` nests each spawn's `subagent_type` inside `agents[]`, so
-    // pull every member's type out as a candidate.
-    if let Some(agents) = object.get("agents").and_then(Value::as_array) {
-        for agent in agents {
-            if let Some(value) = agent.get("subagent_type").and_then(Value::as_str) {
-                push_unique_subject(&mut candidates, value);
+    let (allowed_by, read) = (fields_allowed_by(tool, arguments), fields_read_by(tool));
+    let whole = Some(input.trim()).filter(|input| !input.is_empty()).map(Cow::Borrowed);
+    let subject = texts(&SUBJECT_FIELDS, allowed_by).into_iter().next().or(whole);
+    let mut named: Vec<Cow<'a, str>> = subject.into_iter().chain(texts(&NAME_FIELDS, allowed_by)).collect();
+    let mut also = [texts(&SUBJECT_FIELDS, read), texts(&NAME_FIELDS, read)].concat();
+    match tool {
+        "agent" if also.is_empty() => also.push(untyped_helper()),
+        // The address as it is opened, and its host.
+        WEB_FETCH => {
+            if let Some(address) = named.first().and_then(|typed| address_fetched(typed).ok()) {
+                named.extend(host_of(&address).map(|host| Cow::Owned(format!("{DOMAIN}{host}"))));
+                named.push(Cow::Owned(address.to_string()));
             }
         }
+        _ => {}
     }
-    candidates
+    About { named, also }
 }
 
-/// Append `value` as a subject candidate unless it is empty or already present.
-fn push_unique_subject(candidates: &mut Vec<String>, value: &str) {
-    if !value.is_empty() && !candidates.iter().any(|existing| existing == value) {
-        candidates.push(value.to_string());
+/// The address `WebFetch` opens for `url`: by `https`, except on this machine.
+///
+/// # Errors
+///
+/// Why `url` is no address.
+pub fn address_fetched(url: &str) -> Result<reqwest::Url, String> {
+    let mut address = reqwest::Url::parse(url).map_err(|error| error.to_string())?;
+    let here = matches!(address.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if address.scheme() == "http" && !here {
+        address.set_scheme("https").map_err(|()| "failed to upgrade URL to https".to_string())?;
     }
+    Ok(address)
 }
 
-/// The `command` string of a bash tool input. Accepts both the serialized
-/// JSON object the dispatch layer authorizes (`{"command": "…"}`) and a bare
-/// command string (rule-matching callers may pass the subject directly).
-/// Returns `None` when neither shape yields a command, so the caller falls
-/// back to the static tool requirement.
+/// The host of `address` as a rule names it, without the dot a full name may end
+/// with.
+fn host_of(address: &reqwest::Url) -> Option<String> {
+    address.host_str().map(|host| host.trim_end_matches('.').to_string())
+}
+
+/// The command a bash tool input holds, read as the tool reads it. Accepts both
+/// the serialized JSON object the dispatch layer authorizes (`{"command": "…"}`)
+/// and a bare command string (rule-matching callers may pass the subject
+/// directly). Returns `None` when neither shape yields a command, so the caller
+/// falls back to the static tool requirement.
 fn extract_bash_command(input: &str) -> Option<String> {
-    match serde_json::from_str::<Value>(input) {
-        Ok(Value::Object(object)) => object
-            .get("command")
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-        Ok(_) => None,
-        Err(_) => (!input.trim().is_empty()).then(|| input.to_owned()),
+    match arguments_as_read(CoreTool::Bash.handler(), input) {
+        Some(arguments) => arguments.get("command").and_then(Value::as_str).map(str::to_owned),
+        None => (!input.trim().is_empty()).then(|| input.to_owned()),
     }
-}
-
-fn extract_permission_subject(input: &str) -> Option<String> {
-    let parsed = serde_json::from_str::<Value>(input).ok();
-    if let Some(Value::Object(object)) = parsed {
-        for key in [
-            "command",
-            "path",
-            "file_path",
-            "filePath",
-            "notebook_path",
-            "notebookPath",
-            "url",
-            "pattern",
-            "code",
-            "message",
-            // Typed actions (`Cargo`/`Git`) carry no free-text command; their
-            // subject is the discrete subcommand verb. Kept last so a tool that
-            // has both a richer subject and an `action` (none today) still
-            // prefers the specific one. Lets a scoped allow rule target a single
-            // verb — e.g. `Cargo(test)` — instead of the whole JSON blob.
-            "action",
-        ] {
-            if let Some(value) = object.get(key).and_then(Value::as_str) {
-                return Some(value.to_string());
-            }
-        }
-    }
-
-    (!input.trim().is_empty()).then(|| input.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        narrowed_allow_rule, narrowed_ordered_allow_rule, AllowRuleNarrowing, PermissionContext,
+        address_fetched, narrowed_allow_rule, narrowed_ordered_allow_rule, AllowRuleNarrowing, PermissionContext,
         PermissionMode, PermissionOutcome, PermissionOverride, PermissionPolicy,
-        PermissionPromptDecision, PermissionPrompter, PermissionRequest, ReadOnlyHold,
+        PermissionPromptDecision, PermissionPrompter, PermissionRequest, ReadOnlyHold, RuleSignals,
     };
     use crate::config::RuntimePermissionRuleConfig;
 
@@ -2700,10 +3132,24 @@ mod tests {
             vec![r"bash(echo \(hi\))".to_string()]
         );
 
-        // No subject in the input → grant the whole tool by name.
+        // No input at all → grant the whole tool by name.
         let mut whole = PermissionPolicy::new(PermissionMode::WorkspaceWrite);
         whole.grant_always("some_tool", "");
         assert_eq!(whole.take_newly_granted(), vec!["some_tool".to_string()]);
+    }
+
+    /// Approving a call allows that call again, blanks around its command or
+    /// none in it, and no other: a blank command was read as no subject, which
+    /// allowed every command.
+    #[test]
+    fn grant_always_on_a_blank_command_allows_no_other() {
+        for command in ["", " ", "cargo build\n"] {
+            let mut policy = PermissionPolicy::new(PermissionMode::WorkspaceWrite);
+            let call = |command: &str| serde_json::json!({ "command": command }).to_string();
+            policy.grant_always("bash", &call(command));
+            assert_eq!(rules_say(&policy, "bash", &call(command)), "allow", "{command:?}");
+            assert_eq!(rules_say(&policy, "bash", &call("cargo publish")), "nothing", "{command:?}");
+        }
     }
 
     /// "Always allow" on a command that carries a glob character allows that
@@ -2822,7 +3268,7 @@ mod tests {
     }
 
     /// The narrowed rule allows the command approved and asks for the wider
-    /// one the glob let through (`cargo test build/x && cargo publish`).
+    /// one the glob lets through (`cargo test build/x --release`).
     #[test]
     fn a_narrowed_allow_rule_allows_the_approved_command_only() {
         let AllowRuleNarrowing::Narrow(narrowed) =
@@ -2840,7 +3286,7 @@ mod tests {
                 ))
         };
         let approved = serde_json::json!({ "command": "cargo test build/*" }).to_string();
-        let wider = serde_json::json!({ "command": "cargo test build/x && cargo publish" }).to_string();
+        let wider = serde_json::json!({ "command": "cargo test build/x --release" }).to_string();
         assert_eq!(policy("bash(cargo test build/*)").authorize("bash", &wider, None), PermissionOutcome::Allow);
         assert_eq!(policy(&narrowed).authorize("bash", &approved, None), PermissionOutcome::Allow);
         assert!(matches!(
@@ -2884,7 +3330,7 @@ mod tests {
         assert!(refused(decide(&after, "rm [ab]")), "rm [ab] after");
         // What the old globs let through is refused now; nothing is allowed
         // after that was refused before.
-        for command in ["rm a", "rm build/x && rm -rf ~"] {
+        for command in ["rm a", "rm build/x -rf ~"] {
             assert_eq!(decide(&before, command), PermissionOutcome::Allow, "{command} before");
             assert!(refused(decide(&after, command)), "{command} after");
         }
@@ -2930,6 +3376,497 @@ mod tests {
         );
     }
 
+    /// What the rules alone say of a call, in a word.
+    fn rules_say(policy: &PermissionPolicy, tool: &str, input: &str) -> &'static str {
+        match policy.rule_signals(tool, input) {
+            RuleSignals { deny: Some(_), .. } => "deny",
+            RuleSignals { ask: Some(_), .. } => "ask",
+            RuleSignals { allow: true, .. } => "allow",
+            RuleSignals { .. } => "nothing",
+        }
+    }
+
+    /// A policy that holds one ordered rule and lets everything else run.
+    fn under(rule: &str) -> PermissionPolicy {
+        let rules = RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), Vec::new())
+            .with_rules(vec![rule.to_string()]);
+        PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&rules)
+    }
+
+    /// What a session refuses or asks about holds for its helper, whatever the
+    /// helper's own file says. What it allows is not handed on.
+    #[test]
+    fn the_rules_above_an_agent_are_heard_beside_its_own() {
+        let push = r#"{"command":"git push"}"#;
+        let above = |sets: &[RuntimePermissionRuleConfig]| -> Vec<_> {
+            sets.iter().map(|rules| (std::path::PathBuf::from("/work"), rules.clone())).collect()
+        };
+        let set = |action: &str, ordered: bool| {
+            let rule = "Bash(git push)";
+            let list = |name: &str| if name == action { vec![rule.to_string()] } else { Vec::new() };
+            match (action, ordered) {
+                ("nothing", _) => RuntimePermissionRuleConfig::default(),
+                (_, true) => RuntimePermissionRuleConfig::default().with_rules(vec![format!("{rule}={action}")]),
+                (_, false) => RuntimePermissionRuleConfig::new(list("allow"), list("deny"), list("ask")),
+            }
+        };
+        let policy = |own: &RuntimePermissionRuleConfig| PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(own);
+        for (own, session, said) in [
+            ("nothing", "deny", "deny"),
+            ("allow", "deny", "deny"),
+            ("ask", "deny", "deny"),
+            ("nothing", "ask", "ask"),
+            ("allow", "ask", "ask"),
+            ("deny", "ask", "deny"),
+            ("nothing", "allow", "nothing"),
+            ("allow", "allow", "allow"),
+            ("ask", "allow", "ask"),
+            ("deny", "allow", "deny"),
+            ("allow", "nothing", "allow"),
+        ] {
+            for (own_ordered, session_ordered) in [(false, false), (false, true), (true, false), (true, true)] {
+                let own_alone = policy(&set(own, own_ordered));
+                let both = own_alone.clone().with_rules_above(&above(&[set(session, session_ordered)]));
+                assert_eq!(rules_say(&both, "bash", push), said, "{own} beside {session}");
+                assert_eq!(both == own_alone, session == "nothing", "no rules change nothing");
+            }
+        }
+
+        // Each set goes by its own order, and there may be several.
+        let ordered = |rules: &[&str]| RuntimePermissionRuleConfig::default().with_rules(rules.iter().map(|rule| (*rule).to_string()).collect());
+        let sets = [ordered(&["Bash=deny", "Bash(git *)=ask", "Bash(git log)=allow"]), ordered(&["WebFetch=deny", "Edit=deny"])];
+        let helper = policy(&ordered(&["Bash=allow"])).with_rules_above(&above(&sets));
+        for (command, said) in [("rm a", "deny"), ("git push", "ask"), ("git log", "allow")] {
+            assert_eq!(rules_say(&helper, "bash", &serde_json::json!({ "command": command }).to_string()), said, "{command}");
+        }
+        for (tool, refused) in [("WebFetch", true), ("apply_patch", true), ("write_file", true), ("bash", false), ("read_file", false)] {
+            assert_eq!(helper.denies_every_call(tool), refused, "{tool}");
+        }
+    }
+
+    /// Where nobody can be asked, the refusal says what to do with the call. A
+    /// person who is asked reads the rule alone.
+    #[test]
+    fn a_question_nobody_can_answer_says_so() {
+        let policy = under("Bash(git push)=ask");
+        let push = r#"{"command":"git push"}"#;
+        let PermissionOutcome::Deny { reason } = policy.authorize("bash", push, None) else { panic!("it is refused") };
+        assert!(reason.contains("ask rule 'Bash(git push)'") && reason.contains("nobody can be asked here"), "{reason}");
+        let mut person = RecordingPrompter { seen: Vec::new(), allow: true };
+        assert_eq!(policy.authorize("bash", push, Some(&mut person)), PermissionOutcome::Allow);
+        assert_eq!(person.seen[0].reason.as_deref(), Some("tool 'Bash' requires approval due to ask rule 'Bash(git push)'"));
+    }
+
+    /// A rule reads the field its tool reads. A field the tool ignores hides
+    /// nothing from a deny, and lends no call what another is allowed: a write
+    /// of `.env` that also held a `command` was judged by the command.
+    #[test]
+    fn a_field_the_tool_ignores_says_nothing_about_a_call() {
+        use serde_json::json;
+        for (rule, tool, input, said) in [
+            ("Write(*.env)=deny", "write_file", json!({ "command": "notes.md", "path": ".env" }), "deny"),
+            ("Write(src/**)=allow", "write_file", json!({ "command": "src/a.rs", "path": ".env" }), "nothing"),
+            ("Bash(git push:*)=deny", "bash", json!({ "command": "git push", "name": "git log" }), "deny"),
+            ("Bash(git log:*)=allow", "bash", json!({ "command": "git push", "name": "git log" }), "nothing"),
+            ("NotebookEdit(*.ipynb)=ask", "NotebookEdit", json!({ "path": "a.md", "notebook_path": "a.ipynb" }), "ask"),
+            ("WebFetch(https://a.test/*)=allow", "WebFetch", json!({ "path": "https://a.test/x", "url": "https://b.test/" }), "nothing"),
+            ("Agent(Explore)=allow", "Agent", json!({ "subagent_type": "general-purpose", "name": "Explore" }), "nothing"),
+            // The field under another of its names is the field.
+            ("Read(*.png)=deny", "Read", json!({ "file_path": "a.png" }), "deny"),
+            ("MemoryWrite(secret:*)=deny", "MemoryWrite", json!({ "title": "secret-key", "body": "b" }), "deny"),
+            // A search with no folder is known by its pattern, and a skill by
+            // its name.
+            ("Grep(TODO)=allow", "grep_search", json!({ "pattern": "TODO" }), "allow"),
+            ("Skill(deploy)=deny", "Skill", json!({ "skill": "deploy", "args": "now" }), "deny"),
+            // The fields of an MCP server's tool are not known: each counts.
+            ("mcp__notes__open(diary)=ask", "mcp__notes__open", json!({ "name": "diary" }), "ask"),
+        ] {
+            assert_eq!(rules_say(&under(rule), tool, &input.to_string()), said, "{rule} on {tool} {input}");
+        }
+    }
+
+    /// `Skill` loads one skill for many spellings of its name. A refusal or a
+    /// question of it holds for each of them, an allow for the name as it stands.
+    #[test]
+    fn a_refusal_of_a_skill_holds_for_every_spelling_that_loads_it() {
+        let asked = |skill: &str| serde_json::json!({ "skill": skill }).to_string();
+        for spelling in ["deploy_prod", "Deploy Prod", "DEPLOY-PROD", "/deploy-prod", "$deploy-prod", "deployprod", "deploy-prod#L1-L99"] {
+            assert_eq!(rules_say(&under("Skill(deploy-prod)=deny"), "Skill", &asked(spelling)), "deny", "{spelling}");
+            assert_eq!(rules_say(&under("Skill(deploy-prod)=ask"), "Skill", &asked(spelling)), "ask", "{spelling}");
+            assert_eq!(rules_say(&under("Skill(deploy-prod)=allow"), "Skill", &asked(spelling)), "nothing", "{spelling}");
+        }
+        assert_eq!(rules_say(&under("Skill(deploy-prod)=deny"), "Skill", &asked("deploy-prod-2")), "nothing");
+        assert_eq!(rules_say(&under("Skill(deploy-prod)=allow"), "Skill", &asked("deploy-prod")), "allow");
+        // The letters of the whole input, `{"skill":"review"}`, are no name of a
+        // skill; the letters of what stands in the field are, as the loader reads them.
+        assert_eq!(rules_say(&under("Skill(skill-review)=deny"), "Skill", &asked("review")), "nothing");
+        assert_eq!(rules_say(&under("Skill(skill-review)=deny"), "Skill", &asked("skill_review")), "deny");
+        assert_eq!(rules_say(&under("Skill(deploy-prod)=deny"), "Skill", &asked("{deploy-prod}")), "deny");
+        // A skill may have a name that ends like a range, and no other tool looks
+        // past the letters.
+        assert_eq!(rules_say(&under("Skill(odd#L2)=deny"), "Skill", &asked("Odd#L2")), "deny");
+        assert_eq!(rules_say(&under("mcp__ops__run(deploy-prod)=deny"), "mcp__ops__run", &asked("deploy_prod")), "nothing");
+    }
+
+    /// A refusal or a question may name anything a call says. An allow has to name
+    /// what the call is about, and a program `Computer` starts is allowed by no
+    /// other of its fields.
+    #[test]
+    fn a_refusal_may_name_any_field_and_an_allow_what_the_call_is_about() {
+        use serde_json::json;
+        let run = json!({ "action": "run", "program": "make", "path": "/repo" });
+        let open = json!({ "action": "open", "path": "/repo/a.html" });
+        let recipe = json!({ "action": "recipe_run", "name": "deploy" });
+        for (rule, tool, input, said) in [
+            ("Artifact(publish)=deny", "Artifact", json!({ "action": "publish", "file_path": "a.html" }), "deny"),
+            ("Artifact(publish)=allow", "Artifact", json!({ "action": "publish", "file_path": "a.html" }), "nothing"),
+            ("Grep(TODO)=deny", "Grep", json!({ "pattern": "TODO", "path": "src" }), "deny"),
+            ("Grep(TODO)=allow", "Grep", json!({ "pattern": "TODO", "path": "src" }), "nothing"),
+            ("mcp__web__get(https://b.test)=deny", "mcp__web__get", json!({ "path": "a", "url": "https://b.test" }), "deny"),
+            ("mcp__web__get(https://b.test)=allow", "mcp__web__get", json!({ "path": "a", "url": "https://b.test" }), "nothing"),
+            ("Computer(run)=deny", "computer", run.clone(), "deny"),
+            ("Computer(/repo)=ask", "computer", run.clone(), "ask"),
+            ("Computer(run)=allow", "computer", run.clone(), "nothing"),
+            ("Computer(/repo)=allow", "computer", run.clone(), "nothing"),
+            ("Computer=allow", "computer", run.clone(), "allow"),
+            ("Computer(/repo/**)=allow", "computer", open.clone(), "allow"),
+            ("Computer(open)=deny", "computer", open, "deny"),
+            ("Computer(deploy)=allow", "computer", recipe, "allow"),
+            ("Computer(deploy)=allow", "computer", json!({ "action": "left_click", "name": "deploy" }), "nothing"),
+            ("Computer(left_click)=allow", "computer", json!({ "action": "left_click" }), "allow"),
+            // A helper without a type is a general-purpose one.
+            ("Agent(general-purpose)=deny", "Agent", json!({ "prompt": "a" }), "deny"),
+            ("Agent(general-purpose)=allow", "Agent", json!({ "prompt": "a" }), "nothing"),
+            ("Agent(general-purpose)=deny", "Agent", json!({ "prompt": "a", "subagent_type": "Explore" }), "nothing"),
+            ("Agent(general-purpose)=ask", "SpawnMultiAgent", json!({ "agents": [{ "prompt": "a" }] }), "ask"),
+        ] {
+            assert_eq!(rules_say(&under(rule), tool, &input.to_string()), said, "{rule} on {tool} {input}");
+        }
+
+        // "Always allow" of a program allows that program, not the next one in the
+        // same folder.
+        let mut policy = PermissionPolicy::new(PermissionMode::DangerFullAccess);
+        policy.grant_always("computer", &run.to_string());
+        assert_eq!(rules_say(&policy, "computer", &run.to_string()), "allow");
+        let other = json!({ "action": "run", "program": "sh", "path": "/repo" });
+        assert_eq!(rules_say(&policy, "computer", &other.to_string()), "nothing");
+    }
+
+    /// A rule of `WebFetch` knows the address that is opened, however it was typed,
+    /// and its host, as `domain:` names it in Claude Code.
+    #[test]
+    fn a_web_rule_knows_the_address_that_is_opened_and_its_host() {
+        for (rule, url, said) in [
+            ("WebFetch(domain:example.com)=deny", "https://EXAMPLE.com./x", "deny"),
+            ("WebFetch(domain:example.com)=deny", "http://dev@example.com:8443/", "deny"),
+            ("WebFetch(domain:example.com)=deny", "https://api.example.com/", "nothing"),
+            ("WebFetch(domain:example.com)=deny", "https://example.com.b.test/", "nothing"),
+            ("WebFetch(domain:Example.COM.)=ask", "https://example.com/", "ask"),
+            ("WebFetch(domain:*.example.com)=deny", "https://a.b.example.com/", "deny"),
+            ("WebFetch(domain:*.example.com)=deny", "https://example.com/", "nothing"),
+            ("WebFetch(domain:*.example.com)=deny", "https://notexample.com/", "nothing"),
+            ("WebFetch(domain:example.*)=allow", "https://example.org/", "allow"),
+            ("WebFetch(domain:example.*)=allow", "https://example.b.test/", "nothing"),
+            ("WebFetch(domain:*)=ask", "https://a.test/", "ask"),
+            ("WebFetch(domain:bücher.example)=deny", "https://xn--bcher-kva.example/", "deny"),
+            // A path or a port is no part of a host.
+            ("WebFetch(domain:example.com/docs)=allow", "https://example.com/docs", "nothing"),
+            ("WebFetch(domain:example.com:8443)=allow", "https://example.com:8443/", "nothing"),
+            ("WebFetch(https://b.test/*)=deny", "HTTP://B.test/x", "deny"),
+            ("WebFetch(https://docs.test)=allow", "https://docs.test", "allow"),
+            ("WebFetch(https://docs.test/*)=allow", "https://docs.test/a", "allow"),
+        ] {
+            let call = serde_json::json!({ "url": url }).to_string();
+            assert_eq!(rules_say(&under(rule), "WebFetch", &call), said, "{rule} on {url}");
+        }
+        // A rule about hosts is not one an older zo saved as a glob.
+        assert_eq!(narrowed_allow_rule("WebFetch(domain:*.example.com)"), Ok(AllowRuleNarrowing::Keep));
+
+        for (typed, opened) in [
+            ("http://example.com/a", "https://example.com/a"),
+            ("http://localhost:3000/", "http://localhost:3000/"),
+            ("http://[::1]:3000/", "http://[::1]:3000/"),
+        ] {
+            assert_eq!(address_fetched(typed).expect("an address").as_str(), opened);
+        }
+    }
+
+    /// What is refused or asked about for `Edit` holds for every tool that changes
+    /// a file, and for `Read` for every tool that shows what a file or a folder
+    /// holds. An allow stays with the tool it names, and what a search looks for
+    /// is not where it looks.
+    #[test]
+    fn a_refused_edit_or_read_holds_for_every_tool_that_does_it() {
+        use serde_json::json;
+        for (rules, tool, input, said) in [
+            (vec!["Edit(*.env)=deny"], "Write", json!({ "file_path": "a.env" }), "deny"),
+            (vec!["Edit(*.env)=deny"], "MultiEdit", json!({ "path": "a.env" }), "deny"),
+            (vec!["Edit(nb/**)=ask"], "NotebookEdit", json!({ "notebook_path": "nb/a.ipynb" }), "ask"),
+            (vec!["Edit(*.env)=deny"], "Write", json!({ "file_path": "a.rs" }), "nothing"),
+            (vec!["Edit=allow"], "Write", json!({ "file_path": "a.rs" }), "nothing"),
+            (vec!["Edit=allow"], "MultiEdit", json!({ "path": "a.rs" }), "nothing"),
+            (vec!["Write=deny"], "Edit", json!({ "file_path": "a.rs" }), "nothing"),
+            (vec!["Write=deny"], "MultiEdit", json!({ "path": "a.rs" }), "nothing"),
+            (vec!["Read(*.png)=deny"], "read_image", json!({ "path": "a.png" }), "deny"),
+            (vec!["Read(.env)=deny"], "Grep", json!({ "pattern": "KEY", "path": ".env" }), "deny"),
+            (vec!["Read(secrets/**)=ask"], "Grep", json!({ "pattern": "KEY", "path": "secrets" }), "ask"),
+            (vec!["Read(*.env)=deny"], "Grep", json!({ "pattern": "a.env" }), "nothing"),
+            (vec!["Read=deny"], "Grep", json!({ "pattern": "KEY" }), "deny"),
+            (vec!["Read=allow"], "Grep", json!({ "pattern": "KEY" }), "nothing"),
+            (vec!["Read(secrets/**)=ask"], "Glob", json!({ "pattern": "*.key", "path": "secrets/" }), "ask"),
+            (vec!["Read(*.env)=deny"], "Glob", json!({ "pattern": "**/*.env" }), "nothing"),
+            // The folder a file pattern starts from is a place it looks in.
+            (vec!["Read(secrets/**)=deny"], "Glob", json!({ "pattern": "secrets/**" }), "deny"),
+            (vec!["Read(secrets/**)=deny"], "Glob", json!({ "pattern": "{src,secrets}/*.key" }), "deny"),
+            (vec!["Read(a/secrets/**)=deny"], "Glob", json!({ "pattern": "secrets/*", "path": "./a" }), "deny"),
+            (vec!["Read(secrets/**)=deny"], "Glob", json!({ "pattern": "src/**" }), "nothing"),
+            (vec!["Read(secrets/**)=deny"], "Grep", json!({ "pattern": "KEY", "glob": "secrets/**" }), "deny"),
+            (vec!["Read(secrets/**)=deny"], "Grep", json!({ "pattern": "KEY", "glob": "!secrets/**" }), "nothing"),
+            (vec!["Read(secrets/**)=deny"], "Grep", json!({ "pattern": "secrets/**", "glob": "*.rs" }), "nothing"),
+            // A search of the whole folder is refused by a rule about all it
+            // holds, not by one about some of its files.
+            (vec!["Read(**)=deny"], "Grep", json!({ "pattern": "KEY" }), "deny"),
+            (vec!["Read(**/*)=deny"], "Glob", json!({ "pattern": "*.rs", "path": "." }), "deny"),
+            (vec!["Read(.*)=deny"], "Grep", json!({ "pattern": "KEY" }), "nothing"),
+            (vec!["Read(**/.*)=deny"], "Glob", json!({ "pattern": "**/*.rs", "path": "./" }), "nothing"),
+            // For each name the last rule that meets it decides; a later rule
+            // about `Edit` takes back what was refused under `Edit`, grants no
+            // `Write` and loosens nothing said about `Write`.
+            (vec!["Edit=deny", "Write(src/**)=allow"], "Write", json!({ "file_path": "src/a.rs" }), "allow"),
+            (vec!["Edit=deny", "Write(src/**)=allow"], "Write", json!({ "file_path": "a.rs" }), "deny"),
+            (vec!["Edit=deny", "Edit(src/**)=allow"], "Write", json!({ "file_path": "src/a.rs" }), "nothing"),
+            (vec!["Write=deny", "Edit=allow"], "Write", json!({ "file_path": "a.rs" }), "deny"),
+            (vec!["Write=deny", "Edit=ask"], "Write", json!({ "file_path": "a.rs" }), "deny"),
+            (vec!["Write=ask", "Edit=allow"], "Write", json!({ "file_path": "a.rs" }), "ask"),
+            (vec!["Write=allow", "Edit=ask"], "Write", json!({ "file_path": "a.rs" }), "ask"),
+            (vec!["Grep=deny", "Read=allow"], "Grep", json!({ "pattern": "KEY" }), "deny"),
+        ] {
+            let ordered = RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), Vec::new())
+                .with_rules(rules.iter().map(|rule| (*rule).to_string()).collect());
+            let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&ordered);
+            assert_eq!(rules_say(&policy, tool, &input.to_string()), said, "{rules:?} on {tool} {input}");
+        }
+        for (rule, hidden) in [
+            ("Edit=deny", vec!["Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"]),
+            ("Read=deny", vec!["Read", "Grep", "Glob", "read_image"]),
+        ] {
+            let policy = under(rule);
+            for tool in ["Read", "Grep", "Glob", "read_image", "Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"] {
+                assert_eq!(policy.denies_every_call(tool), hidden.contains(&tool), "{rule} and {tool}");
+            }
+        }
+    }
+
+    /// Each helper a `SpawnMultiAgent` call starts is judged: one that is refused
+    /// refuses the call, and an allowed type lets no other start with it. What is
+    /// refused or asked about for `Agent` holds here too; an allow of it does not.
+    #[test]
+    fn every_helper_a_call_starts_is_judged() {
+        use serde_json::json;
+        let explore = json!({ "subagent_type": "Explore", "prompt": "a" });
+        let coder = json!({ "subagent_type": "coder", "prompt": "b" });
+        let untyped = json!({ "prompt": "c" });
+        let call = |agents: &serde_json::Value| json!({ "agents": agents }).to_string();
+        for (rule, agents, said) in [
+            ("SpawnMultiAgent(Explore)=allow", json!([explore]), "allow"),
+            ("SpawnMultiAgent(Explore)=allow", json!([explore, coder]), "nothing"),
+            ("SpawnMultiAgent(Explore)=allow", json!([explore, untyped]), "nothing"),
+            ("SpawnMultiAgent=allow", json!([explore, untyped]), "allow"),
+            ("SpawnMultiAgent(coder)=deny", json!([explore, coder]), "deny"),
+            ("Agent(coder)=deny", json!([explore, coder]), "deny"),
+            ("Agent(coder)=ask", json!([explore, coder]), "ask"),
+            ("Agent(coder)=deny", json!([explore]), "nothing"),
+            ("Agent(Explore)=allow", json!([explore]), "nothing"),
+            ("Agent=deny", json!([untyped]), "deny"),
+            // The tool takes a lone helper, and JSON in a string, for the list.
+            ("Agent(coder)=deny", coder.clone(), "deny"),
+            ("Agent(coder)=deny", json!(json!([explore, coder]).to_string()), "deny"),
+        ] {
+            assert_eq!(rules_say(&under(rule), "SpawnMultiAgent", &call(&agents)), said, "{rule} on {agents}");
+        }
+
+        let refused = under("Agent(coder)=deny").deny_reason("SpawnMultiAgent", &call(&json!([explore, coder])));
+        assert!(refused.is_some_and(|why| why.contains("SpawnMultiAgent for coder") && why.contains("'Agent(coder)'")));
+        for (rule, hidden) in [("Agent=deny", true), ("SpawnMultiAgent=deny", true), ("Agent(coder)=deny", false)] {
+            assert_eq!(under(rule).denies_every_call("SpawnMultiAgent"), hidden, "{rule}");
+        }
+
+        // "Always allow" allows the very call that was approved.
+        let mut policy = PermissionPolicy::new(PermissionMode::DangerFullAccess);
+        policy.grant_always("SpawnMultiAgent", &call(&json!([explore, coder])));
+        assert_eq!(rules_say(&policy, "SpawnMultiAgent", &call(&json!([explore, coder]))), "allow");
+        assert_eq!(rules_say(&policy, "SpawnMultiAgent", &call(&json!([coder, coder]))), "nothing");
+    }
+
+    /// The executor mends a trailing comma and runs the call, so a rule and the
+    /// read-only proof read the call that runs.
+    #[test]
+    fn a_call_with_a_slip_the_executor_mends_is_judged_as_it_runs() {
+        assert_eq!(rules_say(&under("Bash(rm:*)=deny"), "bash", r#"{"command": "rm -rf build",}"#), "deny");
+        assert_eq!(rules_say(&under("Write(*.env)=deny"), "write_file", r#"{"path": ".env", "content": "",}"#), "deny");
+        let policy = PermissionPolicy::new(PermissionMode::ReadOnly);
+        assert_eq!(policy.required_mode_for_input("bash", r#"{"command": "ls -la",}"#), PermissionMode::ReadOnly);
+    }
+
+    /// A call of the patch tool with `operations`.
+    fn patch_call(operations: &str) -> String {
+        serde_json::json!({ "input": format!("*** Begin Patch\n{operations}\n*** End Patch") }).to_string()
+    }
+
+    /// What the rules say of a patch is the strictest of what they say of its
+    /// files, each under the tool its change amounts to: refused or asked about
+    /// when one is, and run unasked only when every one may be. A deny or an
+    /// ask of `Edit` holds for a file the patch adds; an allow of it does not.
+    #[test]
+    fn a_patch_is_judged_by_every_file_it_changes() {
+        const EDIT_SRC: &str = "*** Update File: src/a.rs\n-x\n+y";
+        const ADD_SRC: &str = "*** Add File: src/b.rs\n+x";
+        const EDIT_DOC: &str = "*** Update File: doc/a.md\n-x\n+y";
+        const ADD_DOC: &str = "*** Add File: doc/b.md\n+x";
+        const MOVE_OUT: &str = "*** Update File: src/a.rs\n*** Move to: doc/c.md\n-x\n+y";
+
+        // The rules as ordered specs. Each case is read a second time as the
+        // three lists where its rules mean the same there (`in_lists`).
+        let in_lists = true;
+        for (rules, files, said, as_lists) in [
+            (vec![], vec![EDIT_SRC], "nothing", in_lists),
+            (vec!["Edit(src/**)=allow"], vec![EDIT_SRC], "allow", in_lists),
+            (vec!["Edit(src/**)=allow"], vec![ADD_SRC], "nothing", in_lists),
+            (vec!["Edit(src/**)=allow"], vec![EDIT_SRC, EDIT_DOC], "nothing", in_lists),
+            (vec!["Edit(src/**)=allow"], vec![MOVE_OUT], "nothing", in_lists),
+            (vec!["Edit(src/**)=allow", "Write(src/**)=allow"], vec![EDIT_SRC, ADD_SRC], "allow", in_lists),
+            (vec!["Write(src/**)=allow"], vec![EDIT_SRC], "nothing", in_lists),
+            (vec!["Write(src/**)=deny"], vec![EDIT_SRC], "nothing", in_lists),
+            (vec!["Write(doc/**)=deny"], vec![MOVE_OUT], "deny", in_lists),
+            (vec!["Edit(doc/**)=ask"], vec![EDIT_SRC, ADD_DOC], "ask", in_lists),
+            (vec!["Edit(src/**)=ask", "Edit(doc/**)=deny"], vec![EDIT_SRC, ADD_DOC], "deny", in_lists),
+            (vec!["apply_patch=allow"], vec![EDIT_SRC, ADD_DOC], "allow", in_lists),
+            (vec!["apply_patch=deny"], vec![EDIT_SRC], "deny", in_lists),
+            (vec!["apply_patch=deny", "Edit=allow"], vec![EDIT_SRC], "deny", in_lists),
+            (vec!["apply_patch=ask", "Edit(src/**)=allow"], vec![EDIT_SRC], "ask", in_lists),
+            (vec!["apply_patch=allow", "Edit(doc/**)=deny"], vec![EDIT_SRC], "allow", in_lists),
+            (vec!["apply_patch=allow", "Edit(doc/**)=deny"], vec![EDIT_SRC, ADD_DOC], "deny", in_lists),
+            // The last rule that knows a file decides, by whichever name.
+            (vec!["Edit(doc/**)=deny", "apply_patch=allow"], vec![EDIT_DOC], "allow", false),
+            (vec!["Edit=deny", "Edit(src/**)=allow"], vec![EDIT_SRC], "allow", false),
+            (vec!["Edit=deny", "Edit(src/**)=allow"], vec![EDIT_SRC, EDIT_DOC], "deny", false),
+            // For a file it adds, a later allowed `Edit` takes the refusal of
+            // `Edit` back and grants nothing, and takes no other back.
+            (vec!["Edit=deny", "Edit(src/**)=allow"], vec![ADD_SRC], "nothing", false),
+            (vec!["Write=deny", "Edit(src/**)=allow"], vec![ADD_SRC], "deny", false),
+            (vec!["Edit=deny", "Write(src/**)=allow"], vec![ADD_SRC], "allow", false),
+        ] {
+            let patch = patch_call(&files.join("\n"));
+            let of = |action: &str| {
+                rules
+                    .iter()
+                    .filter_map(|rule| rule.strip_suffix(action)?.strip_suffix('='))
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            };
+            let ordered = RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), Vec::new())
+                .with_rules(rules.iter().map(|rule| (*rule).to_string()).collect());
+            let lists = RuntimePermissionRuleConfig::new(of("allow"), of("deny"), of("ask"));
+            for config in [Some(ordered), as_lists.then_some(lists)].into_iter().flatten() {
+                let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&config);
+                assert_eq!(rules_say(&policy, "apply_patch", &patch), said, "{config:?}: {patch}");
+                // The refusal the enforcer keeps where the mode asks a person.
+                assert_eq!(policy.deny_reason("apply_patch", &patch).is_some(), said == "deny", "{config:?}: {patch}");
+            }
+        }
+    }
+
+    /// A question about a patch is one question, however many of its files are
+    /// asked about, and names the file and the rule.
+    #[test]
+    fn a_patch_with_two_files_asked_about_is_one_question() {
+        let rules = RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), vec!["Edit(doc/**)".to_string()]);
+        let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&rules);
+        let mut prompter = RecordingPrompter { seen: Vec::new(), allow: true };
+        let patch = patch_call("*** Update File: doc/a.md\n-x\n+y\n*** Add File: doc/b.md\n+x");
+        assert_eq!(policy.authorize("apply_patch", &patch, Some(&mut prompter)), PermissionOutcome::Allow);
+        let [question] = prompter.seen.as_slice() else {
+            panic!("one question: {:?}", prompter.seen);
+        };
+        assert_eq!(question.tool_name, "apply_patch");
+        assert_eq!(
+            question.reason.as_deref().map(|reason| reason.contains("apply_patch on doc/a.md") && reason.contains("'Edit(doc/**)'")),
+            Some(true),
+            "{question:?}"
+        );
+    }
+
+    /// The patch tool is left out of what a model is offered exactly when every
+    /// patch would be refused.
+    #[test]
+    fn the_patch_tool_is_not_offered_when_every_patch_is_refused() {
+        for (rules, hidden) in [
+            (vec!["Edit=deny"], true),
+            (vec!["apply_patch=deny"], true),
+            (vec!["Write=deny"], false),
+            (vec!["Edit(src/**)=deny"], false),
+            (vec!["Edit=deny", "Edit(src/**)=allow"], false),
+            (vec!["Edit=deny", "Write(src/**)=allow"], false),
+            (vec!["Edit=deny", "Write(src/**)=ask"], false),
+            (vec!["Edit=deny", "apply_patch=allow"], false),
+            (vec!["Edit(src/**)=allow", "Write=allow", "Edit=deny"], true),
+            (vec!["apply_patch=deny", "Edit=allow"], true),
+        ] {
+            let config = RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), Vec::new())
+                .with_rules(rules.iter().map(|rule| (*rule).to_string()).collect());
+            let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&config);
+            assert_eq!(policy.denies_every_call("apply_patch"), hidden, "{rules:?}");
+            let every_one_refused = [
+                "*** Update File: src/a.rs\n-x\n+y",
+                "*** Add File: src/b.rs\n+x",
+                "*** Update File: doc/a.md\n-x\n+y",
+                "*** Add File: doc/b.md\n+x",
+            ]
+            .iter()
+            .all(|operation| policy.deny_reason("apply_patch", &patch_call(operation)).is_some());
+            assert_eq!(every_one_refused, hidden, "{rules:?}");
+        }
+        for (deny, hidden) in [("Edit", true), ("apply_patch", true), ("Write", false), ("Edit(src/**)", false)] {
+            let config = RuntimePermissionRuleConfig::new(Vec::new(), vec![deny.to_string()], Vec::new());
+            let policy = PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&config);
+            assert_eq!(policy.denies_every_call("apply_patch"), hidden, "{deny}");
+        }
+    }
+
+    /// Whatever the rules and their order: a call the rules of its own tool
+    /// refuse stays refused beside those that name another, and a tool that is
+    /// not offered has no call that runs or is asked about.
+    #[test]
+    fn a_rule_about_another_tool_never_loosens_a_refusal() {
+        let mut rules = Vec::new();
+        for tool in ["apply_patch", "Write", "Edit"] {
+            let said = ["=allow", "=ask", "=deny", "(src/**)=allow", "(src/**)=deny"];
+            rules.extend(said.map(|said| format!("{tool}{said}")));
+        }
+        let policy = |rules: Vec<String>| {
+            let ordered = RuntimePermissionRuleConfig::new(Vec::new(), Vec::new(), Vec::new()).with_rules(rules);
+            PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&ordered)
+        };
+        let write = |path: &str| ("Write", serde_json::json!({ "file_path": path }).to_string());
+        let calls = [
+            write("src/a.rs"),
+            write("doc/a.md"),
+            ("apply_patch", patch_call("*** Update File: src/a.rs\n-x\n+y")),
+            ("apply_patch", patch_call("*** Add File: doc/b.md\n+x")),
+        ];
+        let count = rules.len();
+        for picked in 0..count.pow(3) {
+            let list = [picked / count / count, picked / count % count, picked % count].map(|at| rules[at].clone());
+            let all = policy(list.to_vec());
+            for (tool, input) in &calls {
+                let its_own = policy(list.iter().filter(|rule| rule.starts_with(tool)).cloned().collect());
+                if all.denies_every_call(tool) || rules_say(&its_own, tool, input) == "deny" {
+                    assert_eq!(rules_say(&all, tool, input), "deny", "{list:?} on {tool} {input}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn glob_allow_rule_with_space_separated_wildcard() {
         // `bash(git *)` — a space-bearing wildcard that both the `:*` prefix
@@ -2957,8 +3894,8 @@ mod tests {
 
     #[test]
     fn legacy_prefix_and_exact_matchers_are_unchanged() {
-        // The `:*` suffix stays a literal prefix (no glob meaning inside it),
-        // and a plain subject stays an exact match — guarding backward compat.
+        // The `:*` suffix stays a literal start (no glob meaning inside it) that
+        // ends at a word's end, and a plain subject stays an exact match.
         let rules = RuntimePermissionRuleConfig::new(
             vec![
                 "bash(npm run test:*)".to_string(),
@@ -2973,9 +3910,13 @@ mod tests {
 
         // Prefix form.
         assert_eq!(
-            policy.authorize("bash", r#"{"command":"npm run test:unit"}"#, None),
+            policy.authorize("bash", r#"{"command":"npm run test -- unit"}"#, None),
             PermissionOutcome::Allow
         );
+        assert!(matches!(
+            policy.authorize("bash", r#"{"command":"npm run test:unit"}"#, None),
+            PermissionOutcome::Deny { .. }
+        ));
         // Exact form — only the literal command matches. (The probes must not
         // be provably read-only, or the classifier allows them without rules.)
         assert_eq!(

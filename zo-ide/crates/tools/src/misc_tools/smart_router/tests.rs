@@ -627,9 +627,9 @@
     }
 
     /// The whole-turn complexity entry point (`assess_turn`) must
-    /// agree with the corpus-pinned per-agent classifier — it feeds the Smart
-    /// dynamic effort band's per-turn floor, so a drift here would silently
-    /// under- or over-think live turns.
+    /// agree with the corpus-pinned per-agent classifier — it feeds the
+    /// step effort governor's band, so a drift here would silently under- or
+    /// over-think live turns.
     #[test]
     fn assess_turn_mirrors_the_per_agent_classifier() {
         use super::super::assess_turn;
@@ -1112,6 +1112,53 @@
                 .is_some_and(|model| !model.contains("fable") && !model.contains("5.6-sol")));
         });
         let _ = fs::remove_dir_all(config_home);
+    }
+
+    /// The model the person's own agent file names runs: the router puts none
+    /// of its picks on an `Agent` call or a `SpawnMultiAgent` member of that
+    /// type. A rule of the person's own settings still stands over the file.
+    #[test]
+    fn the_router_leaves_the_model_of_the_persons_agent_file() {
+        for (tag, rules, routed) in [
+            ("file-model", json!({}), None),
+            (
+                "file-model-under-a-rule",
+                json!({"roles": {"coding": {"mode": "pinned", "model": "Verifier/Model-X"}}}),
+                Some("Verifier/Model-X"),
+            ),
+        ] {
+            let config_home = temp_config_home(tag);
+            write_settings(&config_home, &json!({"smart": {"enabled": true}, "modelRouter": rules}));
+            let definitions = config_home.join("agents");
+            fs::create_dir_all(&definitions).expect("custom definitions directory");
+            fs::write(
+                definitions.join("fixer.md"),
+                "---\nname: fixer\ndescription: Custom implementer\nmodel: claude-haiku-4-5\n---\nImplement scoped changes.",
+            )
+            .expect("custom definition");
+            let (choice, member) = with_config_home(&config_home, || {
+                let prior = std::env::var_os("ZO_AGENT_DEFS_DIR");
+                std::env::set_var("ZO_AGENT_DEFS_DIR", &definitions);
+                let mut input = agent_input(Some("fixer"));
+                input.description = "provider ticket 123".to_string();
+                input.prompt = "Handle this ticket end-to-end.".to_string();
+                let choice = smart_parent_model_for_agent(Some("claude-fable-5"), &input)
+                    .and_then(|choice| choice.model);
+                let mut batch: SpawnMultiAgentInput = serde_json::from_value(json!({
+                    "agents": [{"subagent_type": "fixer", "description": input.description, "prompt": input.prompt}]
+                }))
+                .expect("a batch");
+                apply_smart_models_to_spawn_input(Some("claude-fable-5"), &mut batch);
+                match prior {
+                    Some(value) => std::env::set_var("ZO_AGENT_DEFS_DIR", value),
+                    None => std::env::remove_var("ZO_AGENT_DEFS_DIR"),
+                }
+                (choice, batch.agents[0].get("__zo_route_model").cloned())
+            });
+            let _ = fs::remove_dir_all(config_home);
+            assert_eq!(choice.as_deref(), routed, "{tag}: Agent");
+            assert_eq!(member.as_ref().and_then(Value::as_str), routed, "{tag}: SpawnMultiAgent");
+        }
     }
 
     #[test]

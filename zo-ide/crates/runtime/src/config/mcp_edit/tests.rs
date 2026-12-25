@@ -27,6 +27,7 @@ fn http(url: &str) -> McpServerConfig {
         headers: BTreeMap::new(),
         headers_helper: None,
         oauth: None,
+        tool_call_timeout_ms: None,
     })
 }
 
@@ -62,6 +63,7 @@ fn every_transport_survives_a_write_and_a_parse() {
                     auth_server_metadata_url: Some("https://auth.test/.well-known".to_string()),
                     xaa: Some(true),
                 }),
+                tool_call_timeout_ms: Some(90_000),
             }),
         ),
         (
@@ -70,6 +72,7 @@ fn every_transport_survives_a_write_and_a_parse() {
                 url: "wss://example.test/ws".to_string(),
                 headers: BTreeMap::new(),
                 headers_helper: None,
+                tool_call_timeout_ms: Some(90_000),
             }),
         ),
         (
@@ -136,6 +139,7 @@ fn a_stdio_server_is_written_without_a_transport_tag_and_a_remote_one_with_it() 
             headers: BTreeMap::new(),
             headers_helper: None,
             oauth: None,
+            tool_call_timeout_ms: None,
         }),
     )
     .expect("write sse");

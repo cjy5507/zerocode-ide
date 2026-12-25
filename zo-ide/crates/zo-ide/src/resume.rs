@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::session::ManagedSessionSummary;
 use crate::session_registry;
 
 /// A session row suitable for a picker or a non-interactive resume listing.
@@ -28,9 +29,6 @@ pub struct ResumeSession {
     pub cwd: Option<PathBuf>,
     pub first_prompt: Option<String>,
 }
-
-/// Alias that reads naturally at call sites that refer to the rows as a list.
-pub type SessionSummary = ResumeSession;
 
 /// Every limit of the resume list, in one table (t-2947).
 pub mod limits {
@@ -54,20 +52,20 @@ pub const DEFAULT_LIST_LIMIT: usize = limits::LIST_LIMIT;
 pub fn list_recent_sessions_limited(
     limit: usize,
 ) -> Result<Vec<ResumeSession>, Box<dyn std::error::Error>> {
-    session_registry::list_managed_sessions_limited(Some(limit)).map(|sessions| {
-        sessions
-            .into_iter()
-            .map(|session| ResumeSession {
-                cwd: load_session_cwd(&session.path),
-                id: session.id,
-                name: session.name,
-                path: session.path,
-                modified_epoch_millis: session.modified_epoch_millis,
-                created_epoch_millis: session.created_epoch_millis,
-                first_prompt: Some(session.first_user_text.unwrap_or_else(|| crate::tui::strings::MCP_IMAGE_ITEM.to_string())),
-            })
-            .collect()
-    })
+    Ok(session_registry::list_managed_sessions_limited(Some(limit))?.into_iter().map(resume_session).collect())
+}
+
+/// The row of one transcript: its head, and the folder its sidecar names.
+fn resume_session(session: ManagedSessionSummary) -> ResumeSession {
+    ResumeSession {
+        cwd: load_session_cwd(&session.path),
+        id: session.id,
+        name: session.name,
+        path: session.path,
+        modified_epoch_millis: session.modified_epoch_millis,
+        created_epoch_millis: session.created_epoch_millis,
+        first_prompt: Some(session.first_user_text.unwrap_or_else(|| crate::tui::strings::MCP_IMAGE_ITEM.to_string())),
+    }
 }
 
 /// Search every eligible transcript head, then page the matching summaries.
@@ -77,11 +75,7 @@ pub fn search_sessions(query: &str, offset: usize, limit: usize) -> Result<Vec<R
 }
 
 pub(crate) fn search_sessions_cancellable(query: &str, offset: usize, limit: usize, cwd_filter: Option<&Path>, cancelled: &std::sync::atomic::AtomicBool) -> Result<Vec<ResumeSession>, Box<dyn std::error::Error>> {
-    Ok(session_registry::search_session_summaries(query, offset, limit, cwd_filter, cancelled)?.into_iter().map(|session| ResumeSession {
-        cwd: load_session_cwd(&session.path), id: session.id, name: session.name, path: session.path,
-        modified_epoch_millis: session.modified_epoch_millis, created_epoch_millis: session.created_epoch_millis,
-        first_prompt: Some(session.first_user_text.unwrap_or_else(|| crate::tui::strings::MCP_IMAGE_ITEM.to_string())),
-    }).collect())
+    Ok(session_registry::search_session_summaries(query, offset, limit, cwd_filter, cancelled)?.into_iter().map(resume_session).collect())
 }
 
 /// Render a deterministic, append-only recent-session list for `--resume`

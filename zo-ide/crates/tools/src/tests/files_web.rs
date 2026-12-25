@@ -648,7 +648,7 @@ fn skill_loads_local_skill_prompt() {
     .expect("Skill should accept $skill invocation form");
     let dollar_output: serde_json::Value =
         serde_json::from_str(&dollar_result).expect("valid json");
-    assert_eq!(dollar_output["skill"], "$help");
+    assert_eq!(dollar_output["skill"], "help");
     assert!(std::path::Path::new(dollar_output["path"].as_str().expect("path"))
         .ends_with("help/SKILL.md"));
 

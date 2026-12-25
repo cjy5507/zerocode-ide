@@ -11,7 +11,8 @@ use crate::types::{
     ImageSource, InputContentBlock, InputMessage, MessageRequest, OutputContentBlock, StreamEvent,
     ToolChoice, ToolDefinition, ToolResultContentBlock,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 #[test]
@@ -50,7 +51,6 @@ fn request_translation_uses_openai_compatible_shape() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::xai(),
     );
@@ -187,7 +187,6 @@ fn request_translation_preserves_assistant_tool_call_arguments() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::xai(),
     );
@@ -243,7 +242,6 @@ fn request_translation_preserves_mixed_assistant_text_and_multiple_tool_calls() 
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::xai(),
     );
@@ -288,7 +286,6 @@ fn request_translation_omits_tool_calls_for_text_only_assistant_message() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::from_user(
             "deepseek",
@@ -338,7 +335,6 @@ fn request_translation_keeps_an_assistant_turns_text_blocks_a_blank_line_apart()
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::from_user(
             "deepseek",
@@ -407,7 +403,6 @@ fn request_translation_splits_user_text_around_ordered_tool_results() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::xai(),
     );
@@ -440,7 +435,6 @@ fn chat_request(model: &str, messages: Vec<InputMessage>) -> MessageRequest {
         thinking: None,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 
@@ -1313,7 +1307,6 @@ fn request_translation_preserves_user_image_blocks() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::openai(),
     );
@@ -1364,7 +1357,6 @@ fn vision_less_provider_degrades_images_to_text_placeholder() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         config,
     );
@@ -1420,7 +1412,6 @@ fn vision_less_provider_degrade_is_deterministic() {
         thinking: None,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     };
 
     let first = build_chat_completion_request(&request, config);
@@ -1466,7 +1457,6 @@ fn custom_openai_base_url_degrades_images_to_text_placeholder() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         config,
     );
@@ -1521,7 +1511,6 @@ fn official_openai_base_url_keeps_image_url() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         config,
     );
@@ -1559,7 +1548,6 @@ fn vision_capable_custom_provider_keeps_image_url() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         config,
     );
@@ -1584,7 +1572,6 @@ fn openai_streaming_requests_include_usage_opt_in() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::openai(),
     );
@@ -1614,7 +1601,6 @@ fn openai_supported_gpt_models_use_cache_key_without_unverified_retention() {
                 thinking: None,
                 output_config: None,
                 effort: None,
-                effort_band_ceiling: None,
             },
             OpenAiCompatConfig::openai(),
         );
@@ -1642,7 +1628,6 @@ fn compatible_providers_skip_openai_prompt_cache_controls() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::xai(),
     );
@@ -1665,7 +1650,6 @@ fn xai_streaming_requests_skip_openai_specific_usage_opt_in() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::xai(),
     );
@@ -1686,7 +1670,6 @@ fn user_endpoint_config_controls_stream_usage_opt_in() {
         thinking: None,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     };
 
     let usage_enabled =
@@ -1720,7 +1703,6 @@ fn effort_request(model: &str, budget_tokens: Option<u32>) -> MessageRequest {
         thinking: budget_tokens.map(crate::types::ThinkingConfig::enabled),
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 
@@ -1782,8 +1764,8 @@ fn reasoning_model_zero_budget_omits_reasoning_effort() {
 fn custom_provider_opt_in_sends_reasoning_effort_for_an_unrecognized_model() {
     // A gateway-served reasoning model matches none of the OpenAI id families
     // `is_reasoning_model` knows, so without the opt-in its requests carried NO
-    // effort field at all — `/effort` (and the Smart dynamic band) were inert
-    // for it. The opt-in must add `reasoning_effort` WITHOUT switching the
+    // effort field at all — `/effort` was inert for it. The opt-in must add
+    // `reasoning_effort` WITHOUT switching the
     // token field: `max_completion_tokens` is an OpenAI-reasoning wire fact and
     // a compatible gateway may only accept `max_tokens`.
     let mut config = OpenAiCompatConfig::from_user(
@@ -1842,57 +1824,6 @@ fn custom_provider_without_opt_in_still_omits_reasoning_effort() {
     let payload = build_chat_completion_request(&effort_request("kimi-k3", Some(24_000)), config);
     assert_eq!(payload["max_tokens"], json!(1234));
     assert!(payload.get("reasoning_effort").is_none());
-}
-
-#[test]
-fn custom_provider_opt_in_resolves_the_dynamic_band_per_request() {
-    // The whole point of wiring the field through: on an unrecognized model the
-    // band stays a real range instead of collapsing onto one rung, and the
-    // per-request difficulty signals actually move the value that ships.
-    //
-    // The band is exercised at its LOW end, which is where the wire vocabulary
-    // can still tell the rungs apart: the OpenAI projection maps everything
-    // above `xhigh` (internal `Max`/`Ultra`) onto `"xhigh"`, so a heavy turn's
-    // extra rungs are invisible on the wire while a simple turn's downshift is
-    // not. That low end is exactly what the Smart complexity floor drives —
-    // `Trivial` floors at `low`, `Small` at `medium`
-    // (`smart_settings::smart_turn_effort_band_for_complexity`).
-    let mut config = OpenAiCompatConfig::from_user(
-        "agent",
-        "https://agentrouter.org/v1",
-        Some("ZO_AGENT_API_KEY"),
-        false,
-    );
-    config.supports_reasoning_effort = true;
-
-    let band = |text: &str, floor| {
-        let mut request = effort_request("kimi-k3", None);
-        request.messages = vec![InputMessage::user_text(text)];
-        request.effort = Some(floor);
-        request.effort_band_ceiling = Some(crate::types::EffortLevel::Xhigh);
-        build_chat_completion_request(&request, config)["reasoning_effort"].clone()
-    };
-
-    // A trivial turn's `low` floor with no difficulty signals ships as `low` —
-    // before the band-clamp fix every one of these shipped `high`.
-    assert_eq!(band("hi", crate::types::EffortLevel::Low), json!("low"));
-    // One signal (heavy intent) steps exactly one rung up from that floor.
-    assert_eq!(
-        band("이 아키텍처를 분석해줘", crate::types::EffortLevel::Low),
-        json!("medium")
-    );
-    // A saturated turn climbs to the requested ceiling.
-    let mut saturated = effort_request("kimi-k3", None);
-    saturated.messages = vec![InputMessage::user_text(format!(
-        "이 아키텍처를 분석해줘 {}",
-        "상세히 ".repeat(300)
-    ))];
-    saturated.effort = Some(crate::types::EffortLevel::Low);
-    saturated.effort_band_ceiling = Some(crate::types::EffortLevel::Xhigh);
-    assert_eq!(
-        build_chat_completion_request(&saturated, config)["reasoning_effort"],
-        json!("xhigh")
-    );
 }
 
 #[test]
@@ -1980,53 +1911,6 @@ fn openai_compat_projects_internal_ultra_to_the_model_top_rung() {
         req.effort = Some(crate::types::EffortLevel::Ultra);
         let payload = build_chat_completion_request(&req, OpenAiCompatConfig::openai());
         assert_eq!(payload["reasoning_effort"], json!(expected), "{model}");
-    }
-}
-
-#[test]
-fn banded_request_projects_resolved_internal_rungs_to_supported_wire_value() {
-    // The second OpenAI wire path (API-key/custom OpenAI-compatible providers)
-    // must resolve the dynamic ultra band identically to the ChatGPT-
-    // subscription path (chatgpt_backend) — no split-brain for a sol reached
-    // via a custom provider.
-    let mut trivial = effort_request("gpt-5.6-sol", None);
-    trivial.effort = Some(crate::types::EffortLevel::Xhigh);
-    trivial.effort_band_ceiling = Some(crate::types::EffortLevel::Max);
-    let payload = build_chat_completion_request(&trivial, OpenAiCompatConfig::openai());
-    assert_eq!(payload["reasoning_effort"], json!("xhigh"));
-
-    let mut heavy = effort_request("gpt-5.6-sol", None);
-    heavy.messages = vec![InputMessage::user_text("please refactor this module")];
-    heavy.effort = Some(crate::types::EffortLevel::Xhigh);
-    heavy.effort_band_ceiling = Some(crate::types::EffortLevel::Max);
-    let payload = build_chat_completion_request(&heavy, OpenAiCompatConfig::openai());
-    assert_eq!(payload["reasoning_effort"], json!("max"));
-}
-
-#[test]
-fn banded_request_resolves_the_same_rung_through_chatgpt_backend_and_openai_compat() {
-    // Cross-backend parity tripwire: an identical banded MessageRequest must
-    // resolve to the same supported wire value whether it travels the ChatGPT-
-    // subscription Responses path or the API-key/custom OpenAI-compatible
-    // Chat Completions path — both call the ONE shared resolver.
-    let cases: &[(&str, &str)] = &[("hi", "xhigh"), ("please refactor this module", "max")];
-    for (text, expected) in cases {
-        let mut request = effort_request("gpt-5.6-sol", None);
-        request.messages = vec![InputMessage::user_text(*text)];
-        request.effort = Some(crate::types::EffortLevel::Xhigh);
-        request.effort_band_ceiling = Some(crate::types::EffortLevel::Max);
-
-        let responses_body =
-            crate::providers::chatgpt_backend::build_responses_request(&request, "i", true);
-        let chat_completions_body =
-            build_chat_completion_request(&request, OpenAiCompatConfig::openai());
-
-        assert_eq!(responses_body["reasoning"]["effort"], json!(*expected));
-        assert_eq!(chat_completions_body["reasoning_effort"], json!(*expected));
-        assert_eq!(
-            responses_body["reasoning"]["effort"], chat_completions_body["reasoning_effort"],
-            "text={text:?} must resolve to the same rung on both wire paths"
-        );
     }
 }
 
@@ -2546,7 +2430,6 @@ fn request_translation_flattens_tool_results_without_dropping_order() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::xai(),
     );
@@ -2755,10 +2638,45 @@ fn streaming_request() -> MessageRequest {
         thinking: None,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 
+
+/// A rate limit that lifts long after these retries end is asked once, and its
+/// wait goes up with it — in both ways a server words it.
+#[tokio::test]
+async fn a_rate_limit_longer_than_the_retries_is_asked_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    for header in ["retry-after: 600", "retry-after-ms: 600000"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                read_http_request(&mut conn).await;
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let answer = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\n{header}\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{{}}"
+                );
+                conn.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let client = OpenAiCompatClient::new("token", OpenAiCompatConfig::openai())
+            .with_base_url(format!("http://{addr}/v1"))
+            .with_retry_policy(2, Duration::from_millis(1), Duration::from_millis(1));
+
+        let error = client.stream_message(&streaming_request()).await.expect_err("the server refuses");
+        server.abort();
+
+        assert_eq!(error.retry_after(), Some(Duration::from_secs(600)), "{header}: {error}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{header}");
+    }
+}
 
 #[allow(clippy::await_holding_lock)]
 #[tokio::test]
@@ -3366,7 +3284,6 @@ fn thinking_blocks_are_dropped_from_openai_request() {
             thinking: None,
             output_config: None,
             effort: None,
-            effort_band_ceiling: None,
         },
         OpenAiCompatConfig::xai(),
     );
@@ -3450,5 +3367,182 @@ fn a_tool_reaches_chat_completions_with_every_portable_keyword_as_written() {
     assert_eq!(
         wire["function"]["parameters"],
         crate::tool_schema::every_portable_keyword()
+    );
+}
+
+/// A step of `calls`, as the runtime hands an assistant message to this wire.
+fn calling(calls: &[&str], signature: Option<&str>) -> InputMessage {
+    InputMessage {
+        role: "assistant".to_string(),
+        content: calls
+            .iter()
+            .map(|id| InputContentBlock::ToolUse {
+                id: (*id).to_string(),
+                name: "read_file".to_string(),
+                input: json!({}),
+                cache_control: None,
+            })
+            .collect(),
+        thought_signature: signature.map(str::to_string),
+        reasoning_replay: None,
+    }
+}
+
+/// On Google's own address each step's first tool call carries the step's
+/// signature, or the documented stand-in for a call another model made. No
+/// other address is sent the field.
+#[test]
+fn a_tool_step_goes_back_to_google_with_its_signature() {
+    let mut request = effort_request("gemini-3.8-flash", None);
+    request.messages = vec![
+        InputMessage::user_text("look"),
+        calling(&["a1", "a2"], Some("SIG_A")),
+        InputMessage::user_tool_result("a1", "one", false),
+        InputMessage::user_tool_result("a2", "two", false),
+        calling(&["b1"], None),
+        InputMessage::user_tool_result("b1", "three", false),
+        // What a zo up to 1.1.226 stored for a parallel group.
+        calling(&["c1", "c2"], Some(r#"["SIG_C",null]"#)),
+        InputMessage::user_tool_result("c1", "four", false),
+        InputMessage::user_tool_result("c2", "five", false),
+    ];
+    let sent = |base_url: &str| {
+        let (_, body) = OpenAiCompatClient::new("fixture", OpenAiCompatConfig::google())
+            .with_base_url(base_url)
+            .request_body(&request, None, super::Wire::Chat, None);
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter_map(|message| message["tool_calls"].as_array())
+            .flatten()
+            .map(|call| {
+                (
+                    call["id"].as_str().unwrap_or_default().to_string(),
+                    call.pointer("/extra_content/google/thought_signature")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let step = |id: &str, signature: Option<&str>| (id.to_string(), signature.map(str::to_string));
+
+    assert_eq!(
+        sent(super::DEFAULT_GOOGLE_BASE_URL),
+        [
+            step("a1", Some("SIG_A")),
+            step("a2", None),
+            step("b1", Some("skip_thought_signature_validator")),
+            step("c1", Some("skip_thought_signature_validator")),
+            step("c2", None),
+        ]
+    );
+    assert_eq!(
+        sent("https://gateway.example.com/v1"),
+        ["a1", "a2", "b1", "c1", "c2"].map(|id| step(id, None))
+    );
+}
+
+/// Every streamed call keeps its own arguments, however the server tells the
+/// pieces of one call from those of another.
+#[test]
+fn parallel_calls_in_a_stream_stay_apart() {
+    fn calls(pieces: &[Value]) -> Vec<(String, String)> {
+        let mut state = StreamState::new("gemini-3.8-flash".to_string());
+        let mut calls = BTreeMap::<u32, (String, String)>::new();
+        for piece in pieces {
+            let chunk: ChatCompletionChunk =
+                serde_json::from_value(json!({ "id": "c1", "choices": [{ "delta": { "tool_calls": [piece] } }] }))
+                    .expect("valid chunk");
+            for event in state.ingest_chunk(chunk).expect("chunk ingests") {
+                match event {
+                    StreamEvent::ContentBlockStart(start) => {
+                        if let OutputContentBlock::ToolUse { id, .. } = start.content_block {
+                            calls.insert(start.index, (id, String::new()));
+                        }
+                    }
+                    StreamEvent::ContentBlockDelta(delta) => {
+                        if let ContentBlockDelta::InputJsonDelta { partial_json } = delta.delta {
+                            calls.get_mut(&delta.index).expect("a started call").1.push_str(&partial_json);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        calls.into_values().collect()
+    }
+    let open = |id: &str, arguments: &str| json!({ "id": id, "function": { "name": "get_weather", "arguments": arguments } });
+    let more = |arguments: &str| json!({ "function": { "arguments": arguments } });
+    let at = |index: u32, mut piece: Value| {
+        piece["index"] = json!(index);
+        piece
+    };
+    let two = [("a", r#"{"city":"Paris"}"#), ("b", r#"{"city":"Tokyo"}"#)]
+        .map(|(id, arguments)| (id.to_string(), arguments.to_string()));
+
+    // Google: whole calls without an index.
+    assert_eq!(calls(&[open("a", &two[0].1), open("b", &two[1].1)]), two);
+    // The same in pieces: one without an id goes to the call that is open.
+    let pieces = [open("a", ""), more(&two[0].1), open("b", r#"{"city":"#), more(r#""Tokyo"}"#)];
+    assert_eq!(calls(&pieces), two);
+    // Ollama: every call at the same index.
+    assert_eq!(calls(&[at(0, open("a", &two[0].1)), at(0, open("b", &two[1].1))]), two);
+    // OpenAI: by index, the pieces interleaved.
+    let pieces = [
+        at(0, open("a", "")),
+        at(1, open("b", "")),
+        at(0, more(r#"{"city":"#)),
+        at(1, more(r#"{"city":"#)),
+        at(0, more(r#""Paris"}"#)),
+        at(1, more(r#""Tokyo"}"#)),
+    ];
+    assert_eq!(calls(&pieces), two);
+    // An id made up for every piece does not cut a call in two.
+    let mut renamed = at(0, more(&two[0].1));
+    renamed["id"] = json!("other");
+    assert_eq!(calls(&[at(0, open("a", "")), renamed]), two[..1]);
+}
+
+/// The signature beside a step's first tool call is kept, whether the answer
+/// came at once or as a stream.
+#[test]
+fn the_signature_beside_a_tool_call_is_read() {
+    use super::{ChatCompletionResponse, normalize_response};
+
+    let signed = json!({ "google": { "thought_signature": "SIG_A" } });
+    let response: ChatCompletionResponse = serde_json::from_value(json!({
+        "id": "r1",
+        "model": "gemini-3.8-flash",
+        "choices": [{
+            "message": { "role": "assistant", "content": null, "tool_calls": [
+                { "id": "a1", "extra_content": signed, "function": { "name": "read_file", "arguments": "{}" } },
+                { "id": "a2", "function": { "name": "read_file", "arguments": "{}" } },
+            ]},
+            "finish_reason": "tool_calls",
+        }],
+    }))
+    .expect("valid response");
+    let at_once = normalize_response("gemini-3.8-flash", response).expect("normalizes");
+    assert_eq!(at_once.thought_signature.as_deref(), Some("SIG_A"));
+
+    let mut state = StreamState::new("gemini-3.8-flash".to_string());
+    for call in [
+        json!({ "index": 0, "id": "a1", "extra_content": signed, "function": { "name": "read_file", "arguments": "{}" } }),
+        json!({ "index": 1, "id": "a2", "extra_content": null, "function": { "name": "read_file", "arguments": "{}" } }),
+    ] {
+        let chunk: ChatCompletionChunk =
+            serde_json::from_value(json!({ "id": "c1", "choices": [{ "delta": { "tool_calls": [call] } }] }))
+                .expect("valid chunk");
+        state.ingest_chunk(chunk).expect("chunk ingests");
+    }
+    let closing = state.finish().expect("finishes");
+    assert!(
+        closing.iter().any(|event| matches!(
+            event,
+            StreamEvent::MessageDelta(delta) if delta.delta.thought_signature.as_deref() == Some("SIG_A")
+        )),
+        "{closing:?}"
     );
 }

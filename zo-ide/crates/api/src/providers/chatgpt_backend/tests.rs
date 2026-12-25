@@ -33,7 +33,6 @@ fn request(
         thinking,
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 
@@ -529,7 +528,6 @@ fn request_with_model(model: &str, budget: Option<u32>) -> MessageRequest {
         thinking: budget.map(ThinkingConfig::enabled),
         output_config: None,
         effort: None,
-        effort_band_ceiling: None,
     }
 }
 
@@ -651,14 +649,6 @@ fn gpt56_sol_projects_internal_top_efforts_to_the_supported_wire_ceiling() {
         let body = build_responses_request(&req, "i", true);
         assert_eq!(body["reasoning"]["effort"], json!("max"), "{level:?}");
     }
-
-    let long_ask = "word ".repeat(150);
-    let smart = banded_request(
-        "gpt-5.6-sol",
-        &format!("please refactor this module. {long_ask}"),
-    );
-    let body = build_responses_request(&smart, "i", true);
-    assert_eq!(body["reasoning"]["effort"], json!("max"), "Smart");
 }
 
 #[test]
@@ -889,20 +879,6 @@ fn terminal_stream_recovery_deliberately_deescalates_ultra() {
     assert!(recovered.thinking.is_none());
 }
 
-#[test]
-fn terminal_stream_recovery_clears_the_band_ceiling_so_it_cannot_re_escalate() {
-    // A banded (Smart-mode) request's floor gets forced down to a static
-    // High above; if `effort_band_ceiling` survived the clone, the wire seam
-    // would run `resolve_effort_band` again and could re-escalate a heavy
-    // turn right back past the deliberate de-escalation.
-    let req = banded_request("gpt-5.6-sol", "please refactor this module");
-    let recovered = deescalated_recovery_request(&req).expect("a band has a lower effort");
-    assert_eq!(recovered.effort, Some(crate::types::EffortLevel::High));
-    assert_eq!(recovered.effort_band_ceiling, None);
-    let body = build_responses_request(&recovered, "i", false);
-    assert_eq!(body["reasoning"]["effort"], json!("high"));
-}
-
 /// With no explicit tier, nothing is sent and the model picks its own.
 ///
 /// A host-side ladder used to fill this in from a keyword table and message
@@ -942,72 +918,6 @@ fn explicit_effort_still_reaches_the_wire() {
     request.effort = Some(EffortLevel::High);
     let body = build_responses_request(&request, "i", false);
     assert_eq!(body["reasoning"]["effort"], json!("high"));
-}
-
-fn banded_request(model: &str, text: &str) -> MessageRequest {
-    MessageRequest {
-        model: model.into(),
-        max_tokens: 1000,
-        messages: vec![InputMessage::user_text(text)],
-        system: None,
-        tools: None,
-        tool_choice: None,
-        stream: true,
-        thinking: None,
-        output_config: None,
-        effort: Some(crate::types::EffortLevel::Xhigh),
-        effort_band_ceiling: Some(crate::types::EffortLevel::Max),
-    }
-}
-
-#[test]
-fn banded_request_never_leaks_internal_top_rungs_after_gpt_projection() {
-    // Smart mode: MessageRequest.effort carries the floor (Xhigh) and
-    // effort_band_ceiling carries the ceiling (Max) — build_responses_request
-    // resolves the band BEFORE gpt_for_model. The band is what makes the wire
-    // value move: a trivial ask sits at the floor and a heavy one escalates,
-    // which is only observable now that the top rung is no longer flattened
-    // into `xhigh`.
-    let trivial = banded_request("gpt-5.6-sol", "hi");
-    let body = build_responses_request(&trivial, "i", true);
-    assert_eq!(body["reasoning"]["effort"], json!("xhigh"));
-
-    let one_signal = banded_request("gpt-5.6-sol", "please refactor this module");
-    let body = build_responses_request(&one_signal, "i", true);
-    assert_eq!(body["reasoning"]["effort"], json!("max"));
-
-    let long_ask = "word ".repeat(150);
-    let two_signal = banded_request(
-        "gpt-5.6-sol",
-        &format!("please refactor this module. {long_ask}"),
-    );
-    let body = build_responses_request(&two_signal, "i", true);
-    assert_eq!(body["reasoning"]["effort"], json!("max"));
-
-    // Luna's own ceiling is Max too, so the heavy rung lands identically.
-    let two_signal_luna = banded_request(
-        "gpt-5.6-luna",
-        &format!("please refactor this module. {long_ask}"),
-    );
-    let body = build_responses_request(&two_signal_luna, "i", true);
-    assert_eq!(body["reasoning"]["effort"], json!("max"));
-}
-
-#[test]
-fn banded_request_stays_explicit_top_effort_protected_under_empty_response_pressure() {
-    // The floor is Xhigh, so explicit_top_effort still fires for a banded
-    // request (it IS a user top-mode contract) — an empty-response retry must
-    // not de-escalate a band pick, even though it resolves per-request.
-    let mut heavy = banded_request("gpt-5.6-sol", "please refactor this module");
-    heavy.system = Some(crate::types::system_from_string(
-        "[zo:empty-response-retry] previous attempt produced no output",
-    ));
-    let body = build_responses_request(&heavy, "i", true);
-    assert_eq!(
-        body["reasoning"]["effort"],
-        json!("max"),
-        "band pick must not be de-escalated by empty-response retry pressure"
-    );
 }
 
 /// The live shape: the runtime persists its reminders as a trailing `System`
@@ -1977,14 +1887,6 @@ fn a_request_at_high_effort_or_below_has_no_lower_effort_to_ask_at() {
         request.effort = effort;
         assert!(deescalated_recovery_request(&request).is_none(), "{model} {effort:?}");
     }
-    // A band is judged by the rung that goes out, not by its top.
-    let easy = banded_request("gpt-5.6-luna", "hi");
-    assert_eq!(build_responses_request(&easy, "i", true)["reasoning"]["effort"], json!("xhigh"));
-    assert!(deescalated_recovery_request(&easy).is_none());
-    let hard = banded_request("gpt-5.6-luna", "please refactor this module");
-    let last = deescalated_recovery_request(&hard).expect("a harder ask goes out above the floor");
-    assert_eq!(build_responses_request(&hard, "i", true)["reasoning"]["effort"], json!("max"));
-    assert_eq!(build_responses_request(&last, "i", true)["reasoning"]["effort"], json!("xhigh"));
 }
 
 /// The notice of the last try names the effort that goes out, the floor of
@@ -3769,12 +3671,12 @@ fn sse_fold_rebuilds_output_from_text_deltas() {
     // is what made every `send_message` caller read a perfectly good reply as
     // malformed.
     let body = concat!(
-        "data: {\"type\":\"response.created\"}\n",
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"complexity\\\":\"}\n",
-        "data: not json\n",
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\\"medium\\\"}\"}\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[]}}\n",
-        "data: [DONE]\n",
+        "data: {\"type\":\"response.created\"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"complexity\\\":\"}\n\n",
+        "data: not json\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\\"medium\\\"}\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[]}}\n\n",
+        "data: [DONE]\n\n",
     );
 
     let folded = completed_response_from_sse(body).expect("terminal frame present");
@@ -3836,8 +3738,8 @@ async fn a_one_shot_call_streams_and_reads_the_answer_its_terminal_frame_left_ou
 fn sse_fold_keeps_a_terminal_frame_that_already_carries_output() {
     // Only fill the gap — never overwrite a real payload.
     let body = concat!(
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ignored\"}\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"real\"}]}]}}\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ignored\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"text\":\"real\"}]}]}}\n\n",
     );
 
     let folded = completed_response_from_sse(body).expect("terminal frame present");
@@ -3848,18 +3750,78 @@ fn sse_fold_keeps_a_terminal_frame_that_already_carries_output() {
 fn sse_fold_accepts_an_incomplete_terminal_frame() {
     // A turn cut short by the token cap is still an answer worth returning.
     let body = concat!(
-        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n",
-        "data: {\"type\":\"response.incomplete\",\"response\":{\"output\":[]}}\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        "data: {\"type\":\"response.incomplete\",\"response\":{\"output\":[]}}\n\n",
     );
 
     let folded = completed_response_from_sse(body).expect("incomplete is terminal too");
     assert_eq!(folded["output"][0]["content"][0]["text"], json!("partial"));
 }
 
-#[test]
-fn sse_fold_returns_none_without_a_terminal_frame() {
-    let body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"orphan\"}\n";
-    assert!(completed_response_from_sse(body).is_none());
+/// What a one-shot call makes of `frames`, sent as the server's whole answer.
+async fn one_shot(frames: &'static str) -> Result<crate::types::MessageResponse, ApiError> {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_http_request(&mut socket).await;
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n{frames}",
+            frames.len()
+        );
+        socket.write_all(answer.as_bytes()).await.unwrap();
+        socket.flush().await.unwrap();
+    });
+    let client = super::ChatGptBackendClient::new("token", None).with_base_url(format!("http://{addr}"));
+    let answer = client.send_message(&request(vec![InputMessage::user_text("hi")], None, None)).await;
+    server.await.unwrap();
+    answer
+}
+
+/// A failure the server names comes back as itself, with the reset it names,
+/// and a stream that just ends is a failure too.
+#[tokio::test]
+async fn a_one_shot_call_says_what_the_server_said_went_wrong() {
+    let refused = one_shot(concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\n",
+        "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r1\",\"error\":{",
+        "\"code\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",",
+        "\"resets_in_seconds\":60}}}\n\n",
+    ))
+    .await
+    .expect_err("the server refused");
+    assert!(refused.to_string().contains("The usage limit has been reached"), "{refused}");
+    assert_eq!(refused.retry_after(), Some(std::time::Duration::from_secs(60)), "{refused}");
+
+    let cut = one_shot("data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"orphan\"}\n\n").await;
+    assert!(cut.is_err(), "{cut:?}");
+}
+
+/// A tool call is read off the stream as the text is, when the terminal frame
+/// leaves both out.
+#[tokio::test]
+async fn a_one_shot_call_keeps_the_tool_call_its_terminal_frame_left_out() {
+    let answer = one_shot(concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"looking\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",",
+        "\"content\":[{\"type\":\"output_text\",\"text\":\"looking\"}]}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",",
+        "\"call_id\":\"c1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"output\":[]}}\n\n",
+    ))
+    .await
+    .expect("an answer");
+    assert!(
+        matches!(
+            answer.content.as_slice(),
+            [OutputContentBlock::Text { text }, OutputContentBlock::ToolUse { id, input, .. }]
+                if text == "looking" && id == "c1" && input["command"] == "ls"
+        ),
+        "{:?}",
+        answer.content
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -6034,7 +5996,6 @@ async fn user_agent_versions_compared_live() {
         thinking: None,
         output_config: None,
         effort: Some(EffortLevel::Low),
-        effort_band_ceiling: None,
     };
     let mut sink = std::fs::OpenOptions::new()
         .create(true)
@@ -6105,7 +6066,6 @@ async fn the_system_text_at_the_head_is_read_from_the_cache_live() {
         thinking: None,
         output_config: None,
         effort: Some(EffortLevel::Low),
-        effort_band_ceiling: None,
     };
     let first = measure_one(&client, &request).await;
     eprintln!("[head] first {first}");

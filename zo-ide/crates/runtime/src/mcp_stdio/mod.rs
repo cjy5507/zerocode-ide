@@ -4,18 +4,17 @@ use std::io;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use tokio::time::timeout;
 
 use crate::config::{McpTransport, RuntimeConfig, ScopedMcpServerConfig};
 use crate::mcp::mcp_tool_name;
-use crate::mcp_client::{
-    DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS, McpClientBootstrap, McpClientTransport,
-};
+use crate::mcp_client::{McpClientBootstrap, McpClientTransport};
 use crate::mcp_http::McpHttpProcess;
 use crate::mcp_sse::McpSseProcess;
 use crate::mcp_tool_listings::ToolListings;
 use crate::mcp_ws::McpWsProcess;
+use crate::tool_cancel::ToolCancelWatch;
 
 #[cfg(test)]
 const MCP_INITIALIZE_TIMEOUT_MS: u64 = 200;
@@ -38,6 +37,11 @@ const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 300;
 // out before any tools could surface.
 #[cfg(not(test))]
 const MCP_LIST_TOOLS_TIMEOUT_MS: u64 = 30_000;
+
+/// How long a server may take to end when it is stopped: a killed child to be
+/// gone, a remote one to answer the goodbye. As long for one that is told that
+/// a call was given up.
+const MCP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Hard ceiling on pages fetched for one paginated listing (`tools/list`,
 /// `resources/list`, …). A broken or hostile server can hand back a non-null
@@ -75,8 +79,9 @@ mod types;
 
 pub use error::McpServerManagerError;
 /// Shared with the network transports (SSE/HTTP/WS) so they surface the same
-/// inbound notifications (`tools/list_changed`) the stdio read loop does.
-pub(crate) use process::inbound_event_for_notification;
+/// inbound notifications (`tools/list_changed`) the stdio read loop does, and
+/// write their own the same way.
+pub(crate) use process::{inbound_event_for_notification, notification_message};
 pub use process::{McpStdioProcess, spawn_mcp_stdio_process};
 pub use types::{
     InboundEvent, JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
@@ -251,18 +256,24 @@ impl ManagedMcpProcess {
     }
 
     /// Send a JSON-RPC notification (no `id` field, no response expected).
-    async fn send_notification(&mut self, method: &str) -> io::Result<()> {
-        delegate_to_transport!(self, send_notification(method))
+    async fn send_notification(&mut self, method: &str, params: Option<JsonValue>) -> io::Result<()> {
+        delegate_to_transport!(self, send_notification(method, params))
     }
 
+    /// Stop the server. One that does not end within [`MCP_SHUTDOWN_TIMEOUT`]
+    /// is let go of: neither a call that resets it nor the end of the session
+    /// waits for it longer.
     async fn shutdown(&mut self) -> io::Result<()> {
-        // Not delegated: the SSE arm's shutdown is synchronous.
-        match self {
-            Self::Stdio(process) => process.shutdown().await,
-            Self::Sse(process) => process.shutdown(),
-            Self::Http(process) => process.shutdown().await,
-            Self::Ws(process) => process.shutdown().await,
-        }
+        let stopping = async {
+            // Not delegated: the SSE arm's shutdown is synchronous.
+            match self {
+                Self::Stdio(process) => process.shutdown().await,
+                Self::Sse(process) => process.shutdown(),
+                Self::Http(process) => process.shutdown().await,
+                Self::Ws(process) => process.shutdown().await,
+            }
+        };
+        timeout(MCP_SHUTDOWN_TIMEOUT, stopping).await.unwrap_or(Ok(()))
     }
 
     fn has_exited(&mut self) -> io::Result<bool> {
@@ -509,11 +520,19 @@ impl McpServerManager {
         self.next_request_id = self.next_request_id.max(detached.next_request_id);
     }
 
+    /// Call a tool. `cancel` is the stop of the turn that waits for it: once it
+    /// fires, the call ends, its server is told with `notifications/cancelled`
+    /// and goes on running. A server that is still starting starts to its end
+    /// first, within the limits a start has.
     pub async fn call_tool(
         &mut self,
         qualified_tool_name: &str,
         arguments: Option<JsonValue>,
+        mut cancel: Option<ToolCancelWatch>,
     ) -> Result<JsonRpcResponse<McpToolCallResult>, McpServerManagerError> {
+        if cancel.as_mut().is_some_and(ToolCancelWatch::is_cancelled) {
+            return Err(Self::call_given_up());
+        }
         let route = self.route_of(qualified_tool_name)?;
         // A server this session left unstarted on a remembered listing is
         // asked what it offers now, before the call that starts it is sent:
@@ -521,13 +540,14 @@ impl McpServerManager {
         // it no longer has is refused here instead of being sent.
         let route = self.confirm_remembered_listing(route, qualified_tool_name).await?;
 
-        // A tool call need not be idempotent, so it is never sent twice. Once
-        // the request may have reached the server, a timeout or a dropped
+        // A tool call need not be idempotent, so it is never sent twice (only
+        // the transport repeats one that a 401 turned away, with a new token).
+        // Once the request may have reached the server, a timeout or a dropped
         // connection cannot say whether the tool ran: the server is reset as
         // before, and the call comes back as an error that says it was not
         // sent again. The `initialize` handshake ahead of it keeps its own
         // reset-and-retry inside `ensure_server_ready`.
-        let error = match self.call_tool_once(&route, arguments).await {
+        let error = match self.call_tool_once(&route, arguments, cancel).await {
             Ok(response) => return Ok(response),
             Err(error) => error,
         };
@@ -565,17 +585,25 @@ impl McpServerManager {
         }
     }
 
+    /// What a call comes back as whose turn no longer waits for it.
+    fn call_given_up() -> McpServerManagerError {
+        McpServerManagerError::Io(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "the MCP call was given up before its answer",
+        ))
+    }
+
     async fn call_tool_once(
         &mut self,
         route: &ToolRoute,
         arguments: Option<JsonValue>,
+        cancel: Option<ToolCancelWatch>,
     ) -> Result<JsonRpcResponse<McpToolCallResult>, McpServerManagerError> {
-        let timeout_ms = self.tool_call_timeout_ms(&route.server_name)?;
-
         self.mark_used(&route.server_name);
         self.ensure_server_ready(&route.server_name).await?;
         let request_id = self.take_request_id();
         let server = self.server_mut(&route.server_name)?;
+        let timeout_ms = server.bootstrap.resolved_tool_call_timeout_ms();
         let process =
             server
                 .process
@@ -585,20 +613,37 @@ impl McpServerManager {
                     method: "tools/call",
                     details: "server process missing after initialization".to_string(),
                 })?;
-        Self::run_process_request(
+        // Boxed: it would otherwise lie in this future once for each way it is
+        // waited for.
+        let call = Box::pin(Self::run_process_request(
             &route.server_name,
             "tools/call",
             timeout_ms,
             process.call_tool(
-                request_id,
+                request_id.clone(),
                 McpToolCallParams {
                     name: route.raw_name.clone(),
                     arguments,
                     meta: None,
                 },
             ),
-        )
-        .await
+        ));
+        let Some(mut cancel) = cancel else {
+            return call.await;
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            answer = call => return answer,
+        }
+        // The server is not reset: it may hold a page or a login, and an
+        // answer that still comes is passed over by its id.
+        let note = process.send_notification(
+            "notifications/cancelled",
+            Some(json!({ "requestId": request_id })),
+        );
+        let _ = timeout(MCP_SHUTDOWN_TIMEOUT, note).await;
+        Err(Self::call_given_up())
     }
 
     pub async fn list_resources(
@@ -1052,26 +1097,6 @@ impl McpServerManager {
                 .map(|server| &server.bootstrap.transport),
             Some(McpClientTransport::Stdio(transport)) if is_stdio_remote_bridge(transport)
         )
-    }
-
-    fn tool_call_timeout_ms(&self, server_name: &str) -> Result<u64, McpServerManagerError> {
-        let server =
-            self.servers
-                .get(server_name)
-                .ok_or_else(|| McpServerManagerError::UnknownServer {
-                    server_name: server_name.to_string(),
-                })?;
-        match &server.bootstrap.transport {
-            McpClientTransport::Stdio(transport) => Ok(transport.resolved_tool_call_timeout_ms()),
-            McpClientTransport::Sse(_)
-            | McpClientTransport::Http(_)
-            | McpClientTransport::WebSocket(_) => Ok(DEFAULT_MCP_TOOL_CALL_TIMEOUT_MS),
-            other => Err(McpServerManagerError::InvalidResponse {
-                server_name: server_name.to_string(),
-                method: "tools/call",
-                details: format!("unsupported MCP transport for MCP manager: {other:?}"),
-            }),
-        }
     }
 
     fn server_process_exited(&mut self, server_name: &str) -> Result<bool, McpServerManagerError> {
@@ -1566,7 +1591,13 @@ impl McpServerManager {
         // and some servers may not handle it.
         let server = self.server_mut(server_name)?;
         if let Some(process) = server.process.as_mut() {
-            let _ = process.send_notification("notifications/initialized").await;
+            let _ = Self::run_process_request(
+                server_name,
+                "notifications/initialized",
+                timeout_ms,
+                process.send_notification("notifications/initialized", None),
+            )
+            .await;
         }
 
         server.initialized = true;
@@ -1659,6 +1690,7 @@ async fn open_mcp_process(bootstrap: &McpClientBootstrap) -> io::Result<ManagedM
         }
         McpClientTransport::Http(transport) => {
             crate::mcp_http::connect_mcp_http(transport, Some(oauth_server_name(bootstrap)))
+                .await
                 .map(ManagedMcpProcess::Http)
         }
         McpClientTransport::WebSocket(transport) => {

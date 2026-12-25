@@ -1239,6 +1239,74 @@ pub fn normalize_path_components(path: &Path) -> PathBuf {
     normalized
 }
 
+/// Resolve `path` to the exact location `fs::write` will touch, so that a check
+/// of the path sees the true destination.
+///
+/// `fs::write` follows a symlink at the leaf to its target and resolves every
+/// symlink and `..` in the parent directories through the OS. So we follow a leaf
+/// symlink, one that leads to nothing yet as well, and `canonicalize` the deepest
+/// existing ancestor — which resolves intermediate symlinked directories and `..`
+/// segments soundly (lexical `..` collapsing is UNSOUND across a symlink: `ws/d/..`
+/// is `/` when `ws/d -> /outside`, not `ws`) — and re-append the missing tail (the
+/// file being created).
+///
+/// Until neither changes the path. One pass is not enough: a `..` that takes back
+/// a folder that is not there, or a file, leaves a path no pass has looked at, and
+/// `ws/new/../link` is `ws/link`, which may lead out of the workspace.
+#[must_use]
+pub fn resolve_for_boundary_check(path: &Path) -> PathBuf {
+    // Twice the links a system follows to open one file, and some.
+    const MOST_PASSES: usize = 128;
+    let mut current = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    for _ in 0..MOST_PASSES {
+        let next = match current.read_link() {
+            // A relative target starts from the link's own folder.
+            Ok(target) => current.parent().unwrap_or_else(|| Path::new("")).join(target),
+            Err(_) => normalize_path_components(&resolve_existing_ancestor(&current)),
+        };
+        // As text: two paths that differ by a `/.` or a slash at the end are equal.
+        if next.as_os_str() == current.as_os_str() {
+            return next;
+        }
+        current = next;
+    }
+    // Links in a circle, or more of them than any system follows: it opens nothing
+    // by this path either.
+    path.to_path_buf()
+}
+
+/// Canonicalize the deepest existing ancestor of `path` (resolving symlinks and
+/// `..` in the existing prefix the way the OS does), then re-append the missing
+/// tail. `symlink_metadata` (lstat) marks the boundary between the existing prefix
+/// and the not-yet-created tail so a dangling leaf is not mistaken for a plain
+/// missing component.
+fn resolve_existing_ancestor(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    while current.symlink_metadata().is_err() {
+        match current.file_name() {
+            Some(name) => {
+                suffix.push(name.to_owned());
+                if !current.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    if current.as_os_str().is_empty() {
+        return path.to_path_buf();
+    }
+    // `canonicalize` resolves intermediate symlinked dirs and `..` soundly; on an
+    // unresolvable prefix (e.g. a symlink cycle → `ELOOP`) fall back to the lstat'd
+    // prefix, which stays put rather than inventing an out-of-tree path.
+    let mut resolved = current.canonicalize().unwrap_or(current);
+    for name in suffix.into_iter().rev() {
+        resolved.push(name);
+    }
+    resolved
+}
+
 /// The longest plain Windows path, in characters, before the terminating NUL
 /// (`MAX_PATH` is 260 with it). A longer one reaches its file only verbatim.
 const PLAIN_PATH_MOST: usize = 259;
@@ -1716,5 +1784,57 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every path of up to three steps over a workspace with links that lead out of
+    /// it, against the system itself: what it opens by the path is what the resolver
+    /// names, and what the resolver names has no link left on its way.
+    #[test]
+    #[cfg(unix)]
+    fn a_path_is_resolved_to_the_file_the_system_opens() {
+        const STEPS: [&str; 12] = ["..", ".", "", "new", "file", "dir", "out", "to-file", "to-new", "loop", "by-dir", "by-new"];
+        let base = std::env::temp_dir().join(format!("zo-resolved-paths-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("ws/dir")).expect("workspace dir");
+        std::fs::create_dir_all(base.join("outside/dir")).expect("outside dir");
+        let base = base.canonicalize().expect("real path");
+        let workspace = base.join("ws");
+        for file in ["ws/file", "ws/dir/file", "outside/file"] {
+            std::fs::write(base.join(file), "x").expect("file");
+        }
+        for (link, to) in [
+            ("out", "../outside"),
+            ("to-file", "../outside/file"),
+            ("to-new", "../outside/new"),
+            ("loop", "loop"),
+            ("by-dir", "dir/../to-file"),
+            ("by-new", "new/../to-new"),
+        ] {
+            std::os::unix::fs::symlink(to, workspace.join(link)).expect("link");
+        }
+
+        let mut paths = vec![workspace.clone()];
+        let mut from = 0;
+        for _ in 0..3 {
+            let longer: Vec<_> = paths[from..].iter().flat_map(|path| STEPS.map(|step| path.join(step))).collect();
+            from = paths.len();
+            paths.extend(longer);
+        }
+        for path in paths {
+            let resolved = resolve_for_boundary_check(&path);
+            if let Ok(opened) = path.canonicalize() {
+                assert_eq!(resolved, opened, "{}", path.display());
+            }
+            let there = resolved.ancestors().find(|place| place.symlink_metadata().is_ok()).expect("a folder that is there");
+            match there.canonicalize() {
+                Ok(real) => assert_eq!(real, there, "a link is left in {} for {}", resolved.display(), path.display()),
+                Err(_) => assert!(
+                    std::fs::OpenOptions::new().append(true).create(true).open(&resolved).is_err(),
+                    "{} is written through a link for {}",
+                    resolved.display(),
+                    path.display()
+                ),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

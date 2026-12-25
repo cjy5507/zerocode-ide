@@ -163,7 +163,8 @@ fn capture_contract() -> String {
         if strip_ansi(line).starts_with("hook:") {
             continue;
         }
-        out.push_str(line);
+        // zo 의 답은 zo 라고 적는다. 녹음은 그대로 두고 기대값에서만 바꾼다.
+        out.push_str(&line.replace("\u{1b}[3mcodex\u{1b}", "\u{1b}[3mzo\u{1b}"));
         out.push('\n');
     }
     out
@@ -249,7 +250,7 @@ fn label_spelling_and_sgr_numbers_are_pinned() {
     );
     // 라벨: user 는 fg36 + 리셋 하나, 어시스턴트 계열은 fg35 + italic + 리셋 둘.
     assert!(rendered.contains("\u{1b}[36muser\u{1b}[0m\n"));
-    assert!(rendered.contains("\u{1b}[35m\u{1b}[3mcodex\u{1b}[0m\u{1b}[0m\n"));
+    assert!(rendered.contains("\u{1b}[35m\u{1b}[3mzo\u{1b}[0m\u{1b}[0m\n"));
     assert!(rendered.contains("\u{1b}[35m\u{1b}[3mexec\u{1b}[0m\u{1b}[0m\n"));
     assert!(rendered.contains("\u{1b}[32m succeeded in 0ms:\u{1b}[0m\n"));
     assert!(rendered.contains("\u{1b}[2mtokens used\u{1b}[0m\n6,575\n"));
@@ -275,7 +276,7 @@ fn tool_output_is_followed_by_exactly_one_blank_line() {
         .position(|line| line.contains("capture-ansi.txt") && line.starts_with("-rw-"))
         .expect("ls 출력 마지막 줄");
     assert_eq!(lines[last_output + 1], "");
-    assert_eq!(lines[last_output + 2], "codex");
+    assert_eq!(lines[last_output + 2], "zo");
 }
 
 #[test]
@@ -287,7 +288,7 @@ fn markdown_is_verbatim_by_default() {
     );
     assert_eq!(
         rendered,
-        "\u{1b}[35m\u{1b}[3mcodex\u{1b}[0m\u{1b}[0m\n### Sample\n\n- First item\n- Second with `code`\n"
+        "\u{1b}[35m\u{1b}[3mzo\u{1b}[0m\u{1b}[0m\n### Sample\n\n- First item\n- Second with `code`\n"
     );
 }
 
@@ -333,7 +334,7 @@ fn suppressing_the_echo_does_not_disturb_the_next_label() {
             text(2, "done"),
         ],
     );
-    assert_eq!(rendered, "\u{1b}[35m\u{1b}[3mcodex\u{1b}[0m\u{1b}[0m\ndone\n");
+    assert_eq!(rendered, "\u{1b}[35m\u{1b}[3mzo\u{1b}[0m\u{1b}[0m\ndone\n");
 }
 
 /// 마커는 줄바꿈 없이 한 줄을 연다 — tty 에코가 그 뒤를 잇는다.
@@ -364,7 +365,7 @@ fn the_next_block_lands_on_the_line_after_the_marker() {
     }
     assert_eq!(
         String::from_utf8(buffer).expect("UTF-8"),
-        "\u{1b}[2m❯ \u{1b}[0m\u{1b}[35m\u{1b}[3mcodex\u{1b}[0m\u{1b}[0m\ndone\n"
+        "\u{1b}[2m❯ \u{1b}[0m\u{1b}[35m\u{1b}[3mzo\u{1b}[0m\u{1b}[0m\ndone\n"
     );
 }
 
@@ -909,16 +910,9 @@ fn live_ledger_blocks_write_nothing() {
     let rendered = render(
         RenderOptions::default(),
         Box::new(FrozenClock(0)),
-        vec![
-            RenderBlock::Image {
-                id: BlockId(1),
-                data: vec![0, 1, 2],
-                media_type: "image/png".to_string(),
-            },
-            RenderBlock::CompactionProgress {
-                streamed_chars: 120,
-            },
-        ],
+        vec![RenderBlock::CompactionProgress {
+            streamed_chars: 120,
+        }],
     );
     assert_eq!(rendered, "");
 }
@@ -930,7 +924,7 @@ fn the_footer_is_absent_without_usage() {
         Box::new(FrozenClock(0)),
         vec![text(1, "done")],
     );
-    assert_eq!(rendered, "\u{1b}[35m\u{1b}[3mcodex\u{1b}[0m\u{1b}[0m\ndone\n");
+    assert_eq!(rendered, "\u{1b}[35m\u{1b}[3mzo\u{1b}[0m\u{1b}[0m\ndone\n");
 }
 
 #[test]
@@ -940,5 +934,5 @@ fn each_text_segment_gets_its_own_label() {
         Box::new(FrozenClock(0)),
         vec![text(1, "first"), text(2, "second")],
     );
-    assert_eq!(rendered.matches("codex\u{1b}[0m\u{1b}[0m").count(), 2);
+    assert_eq!(rendered.matches("zo\u{1b}[0m\u{1b}[0m").count(), 2);
 }

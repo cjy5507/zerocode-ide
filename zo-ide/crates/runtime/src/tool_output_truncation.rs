@@ -44,9 +44,6 @@ impl TruncationConfig {
     }
 }
 
-/// The tools that hand back a skill the model chose by its name.
-pub const SKILL_LOADING_TOOLS: [&str; 2] = [SKILL_TOOL, "skill_load"];
-
 /// The tool that hands back one skill by its name — whole, or the range of it
 /// the name asks: `computer-use#L476-L1070` ([`crate::SkillRange`]).
 pub const SKILL_TOOL: &str = "Skill";
@@ -63,9 +60,7 @@ impl Default for TruncationConfig {
     fn default() -> Self {
         let mut tool_overrides = HashMap::new();
         tool_overrides.insert(core_types::tool_names::CoreTool::Bash.handler().to_string(), 16_384);
-        for tool in SKILL_LOADING_TOOLS {
-            tool_overrides.insert(tool.to_string(), SKILL_RESULT_CHARS);
-        }
+        tool_overrides.insert(SKILL_TOOL.to_string(), SKILL_RESULT_CHARS);
         Self {
             default_max_chars: 30_000,
             tool_overrides,
@@ -1393,7 +1388,7 @@ mod tests {
         }))
         .expect("json");
         let cfg = TruncationConfig::default();
-        assert_eq!((cfg.limit_for("Skill"), cfg.limit_for("skill_load")), (50_000, 50_000));
+        assert_eq!(cfg.limit_for("Skill"), 50_000);
         assert_eq!(cfg.limit_for("skill_search"), cfg.default_max_chars, "a search is not a skill chosen by name");
         for (raw, tool) in [(&search, "CapabilityInvoke"), (&one, "Skill")] {
             let capped = truncate_tool_output(raw, tool, &cfg);

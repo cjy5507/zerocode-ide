@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use runtime::{
     auto_format::{self, FormatOutcome},
-    context_compression::{compress_tool_output, compression_enabled},
+    context_compression::{compress_tool_output, compression_enabled, folds_a_test_log},
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
     truncate_tool_output, TruncationConfig,
 };
@@ -123,7 +123,7 @@ pub fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> Result<Stri
 }
 
 /// Global default truncation config used for all tool dispatch results.
-fn global_truncation_config() -> &'static TruncationConfig {
+pub(crate) fn global_truncation_config() -> &'static TruncationConfig {
     static CONFIG: OnceLock<TruncationConfig> = OnceLock::new();
     CONFIG.get_or_init(TruncationConfig::default)
 }
@@ -343,6 +343,12 @@ pub(crate) fn finish_successful_tool_output(
 ) -> String {
     let enriched = maybe_enrich_file_tool_result(ctx, canonical_ref, input, raw);
     let shell_run = shell_run(canonical_ref, &enriched);
+    // A shell read the read tool answered is that tool's result, and was
+    // shortened as one (`run_bash_as_dedicated_read`). What it left out is read
+    // again, as after any read that was cut.
+    if shell_run.as_ref().is_some_and(is_a_dedicated_read) {
+        return enriched;
+    }
 
     // Compute the model-facing compressed/outline view first: it is what
     // bounds the wire size for JSON-envelope tools (read_file) whose raw
@@ -362,13 +368,25 @@ pub(crate) fn finish_successful_tool_output(
     // With the wire's own pass switched off the envelope would go out as it
     // is, however long: the view is stored instead.
     if compression_enabled() && measured.is_some_and(|text| text.chars().count() <= limit) {
-        return enriched;
+        // A long test log fits because its fold is short, and the fold leaves
+        // lines out: the log is kept, and the model told where.
+        let kept = shell_run
+            .as_ref()
+            .filter(|run| enriched.chars().count() > limit && folds_a_test_log(run))
+            .and_then(runtime::BashCommandOutput::printed)
+            .and_then(|log| crate::artifacts::keep_cut_output(artifact_dir, &log));
+        return match kept {
+            Some(sha256) => embed_recovery_notice(enriched, &recovery_notice(&sha256)),
+            None => enriched,
+        };
     }
     let truncated = truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config());
     // A read that was cut is read again, as its note says: the file is there,
     // and its lines have one count. A copy kept here would start at the line
-    // the read started at, and count that one as its first.
-    if !truncated.was_truncated || canonical_ref == crate::file_tools::READ_FILE_TOOL_NAME {
+    // the read started at, and count that one as its first. An answer of
+    // `retrieve_tool_output` is asked for again too: what it reads is kept, and
+    // a copy of the answer would count its header as line 1.
+    if !truncated.was_truncated || matches!(canonical_ref, crate::file_tools::READ_FILE_TOOL_NAME | "retrieve_tool_output") {
         return truncated.content;
     }
 
@@ -378,7 +396,7 @@ pub(crate) fn finish_successful_tool_output(
     // `retrieve_tool_output` nor invisible to the digester.
     let raw_spill = shell_run.as_ref().and_then(|run| run.raw_output_path.as_deref()).and_then(read_spill);
     let whole = raw_spill.as_deref().map_or_else(
-        || uncut_text(&enriched, text, shell_run.as_ref()),
+        || uncut_text(canonical_ref, &enriched, text, shell_run.as_ref()),
         Cow::Borrowed,
     );
     // r41: an over-cap result of a line-stream tool is folded by the provider's
@@ -424,17 +442,32 @@ fn is_read_as_text(canonical_ref: &str) -> bool {
 }
 
 /// The whole of a result as lines `retrieve_tool_output` can give by number:
-/// what a run printed, a search's rows. In the JSON that carries them each is
-/// one string on one line, and a call that named lines got all of the JSON: 64
-/// of the 163 such calls in the 30 days to 2026-12-24.
+/// what a run or a background task printed, a search's rows. In the JSON that
+/// carries them each is one string on one line, and a call that named lines got
+/// all of the JSON: 64 of the 163 such calls in the 30 days to 2026-12-24.
 fn uncut_text<'a>(
+    canonical_ref: &str,
     enriched: &'a str,
     text: Option<&'a str>,
     run: Option<&runtime::BashCommandOutput>,
 ) -> Cow<'a, str> {
     text.map(Cow::Borrowed)
         .or_else(|| run.and_then(runtime::BashCommandOutput::printed).map(Cow::Owned))
+        .or_else(|| task_log(canonical_ref, enriched).map(Cow::Owned))
         .unwrap_or(Cow::Borrowed(enriched))
+}
+
+/// What a background task printed, out of a `TaskOutput` result; `None` for
+/// every other tool.
+fn task_log(canonical_ref: &str, enriched: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct TaskResult {
+        output: String,
+    }
+    (canonical_ref == "TaskOutput")
+        .then(|| serde_json::from_str::<TaskResult>(enriched).ok())
+        .flatten()
+        .map(|task| task.output)
 }
 
 /// Whether a run's result holds all it printed, so its text is measured as
@@ -442,10 +475,15 @@ fn uncut_text<'a>(
 /// are two characters each. 921 runs in the 14 days to 2026-12-24 were cut
 /// though their text fit, and 321 of them went to the fast model first.
 ///
-/// Not a run whose middle only its spill holds, and not a shell read the read
-/// tool answered: the text of that one is shortened later, as any read's is.
+/// Not a run whose middle only its spill holds.
 fn holds_all_it_printed(run: &runtime::BashCommandOutput) -> bool {
-    run.raw_output_path.is_none() && runtime::split_dedicated_read(&run.stdout).is_none()
+    run.raw_output_path.is_none()
+}
+
+/// Whether the read tool answered this run. A command that prints the note of
+/// one itself is held to what a run keeps in memory.
+fn is_a_dedicated_read(run: &runtime::BashCommandOutput) -> bool {
+    holds_all_it_printed(run) && runtime::split_dedicated_read(&run.stdout).is_some()
 }
 
 /// The run a `bash` result holds; `None` for every other tool.
@@ -740,7 +778,8 @@ fn dispatch_workflow_family(
         ctx.active_model().as_deref(),
         ctx.active_model_pinned(),
         ctx.helper_model(),
-        ctx.hook_config(),
+        ctx.turn_agent_policy().and_then(|policy| policy.user_named_model),
+        &ctx.handed_on(),
         ctx.session_id().as_deref(),
         ctx.registry_handle(),
         ctx.mcp_passthrough(),
@@ -799,7 +838,8 @@ fn dispatch_workflow(
     parent_model: Option<&str>,
     parent_model_pinned: bool,
     helper_model: Option<crate::HelperModel>,
-    hook_config: &runtime::RuntimeHookConfig,
+    named_model: Option<&'static str>,
+    handed_on: &crate::HandedOn,
     parent_session_id: Option<&str>,
     registry: Option<std::sync::Arc<crate::AgentRegistry>>,
     mcp_passthrough: Option<crate::registry::McpPassthrough>,
@@ -816,7 +856,8 @@ fn dispatch_workflow(
                     parent_model,
                     parent_model_pinned,
                     helper_model,
-                    hook_config,
+                    named_model,
+                    handed_on,
                     parent_session_id,
                     registry,
                     mcp_passthrough,
@@ -1527,6 +1568,42 @@ mod auto_format_guard_tests {
         assert!(!shown.contains("retrieve_tool_output"), "nothing is missing from it");
     }
 
+    /// A test log whose fold fits is not cut, and the fold still leaves lines
+    /// out: the model is told where the log is.
+    #[test]
+    fn a_long_test_log_the_model_reads_folded_can_be_asked_for() {
+        use runtime::context_compression::{wire_tool_output, WireRewrite};
+
+        let artifact_dir = unique_temp_path("folded-test-log");
+        // The bash call spawns from the process cwd, which the tests that
+        // move it change only while they hold `env_lock` (t-47231).
+        let _guard = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctx = crate::ToolContext::new();
+        // Under the cap as text, over it as JSON.
+        let command = "echo 'running 725 tests'; i=0; while [ $i -lt 725 ]; do printf 'test pass_%04d ... ok\n' \"$i\"; i=$((i+1)); done; echo 'test result: ok. 725 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'";
+
+        let content = super::execute_tool_with_context_and_artifact_dir(
+            &ctx,
+            None,
+            "bash",
+            &serde_json::json!({ "command": command, "timeout": 20000 }),
+            Some(&artifact_dir),
+        )
+        .expect("bash dispatch succeeds");
+
+        let run: runtime::BashCommandOutput =
+            serde_json::from_str(&content).expect("the result is still the run's own");
+        assert_eq!(run.stdout.lines().count(), 727);
+        let shown = wire_tool_output(&content, "bash", false, WireRewrite::Full);
+        assert!(shown.contains("725 passed tests collapsed") && !shown.contains("pass_0700"), "{shown}");
+        let log = std::fs::read_to_string(artifact_dir.join(extract_notice_sha(&shown)))
+            .expect("the notice resolves");
+        let _ = std::fs::remove_dir_all(&artifact_dir);
+        assert!(log.contains("test pass_0700 ... ok\n"), "{log}");
+    }
+
     /// What was cut can be asked for by line: a run is kept as what it printed,
     /// not as the JSON that carried it, and a read is read again.
     #[test]
@@ -1572,6 +1649,63 @@ mod auto_format_guard_tests {
         assert_eq!(again.content.trim_end(), "row 1200 of a file\nrow 1201 of a file");
         assert_eq!(std::fs::read_dir(&kept_in).expect("the store").count(), 1, "the run alone is kept");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_cut_task_log_is_kept_as_lines() {
+        use std::fmt::Write as _;
+        let store = unique_temp_path("task-log");
+        let tasks = runtime::task_registry::TaskRegistry::new_in_memory();
+        let task = tasks.create_background_process("a long run", None, Some("s"));
+        let log = (1..=2_000).fold(String::new(), |mut log, n| {
+            let _ = writeln!(log, "row {n} of a long run");
+            log
+        });
+        tasks.append_output(&task.task_id, &log).expect("the task takes output");
+        let ctx = crate::tests::tool_context_outside_cwd_windows().with_tasks(tasks);
+        ctx.set_session_id("s");
+
+        let content = super::execute_tool_with_context_and_artifact_dir(
+            &ctx,
+            None,
+            "TaskOutput",
+            &serde_json::json!({ "task_id": task.task_id }),
+            Some(&store),
+        )
+        .expect("the task has output");
+        let kept = std::fs::read_to_string(store.join(extract_notice_sha(&content)));
+        let _ = std::fs::remove_dir_all(&store);
+
+        assert_eq!(kept.expect("the notice resolves").lines().nth(999), Some("row 1000 of a long run"));
+    }
+
+    /// An answer past the cap is not kept a second time: the numbers of its
+    /// header are those of the text the first id names.
+    #[test]
+    fn a_cut_answer_of_a_kept_output_is_asked_for_by_the_id_it_came_from() {
+        use std::fmt::Write as _;
+        let store = unique_temp_path("kept-once");
+        let kept_again = unique_temp_path("kept-again");
+        let _env = crate::tests::EnvGuard::set(crate::artifacts::ARTIFACT_STORE_ENV, &store.to_string_lossy());
+        let rows = (1..=2_000).fold(String::new(), |mut rows, n| {
+            let _ = writeln!(rows, "row {n} of a long output");
+            rows
+        });
+        let id = crate::artifacts::keep_cut_output(Some(&store), &rows).expect("the output is kept");
+
+        let content = super::execute_tool_with_context_and_artifact_dir(
+            &crate::ToolContext::new(),
+            None,
+            "retrieve_tool_output",
+            &serde_json::json!({ "sha256": id }),
+            Some(&kept_again),
+        )
+        .expect("the output is there");
+        let _ = std::fs::remove_dir_all(&store);
+
+        assert!(content.starts_with(&format!("[artifact {}…] lines 1-2000 of 2000\nrow 1 of", &id[..12])), "{content}");
+        assert!(content.contains("output middle elided"), "{content}");
+        assert!(!kept_again.exists() && !content.contains("[full output preserved"), "{content}");
     }
 
     /// A read whose text fits is not told that a rest was kept: its envelope is

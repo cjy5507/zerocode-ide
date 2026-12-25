@@ -16,17 +16,15 @@ use api::{
     ContentBlockDelta, ContentBlockDeltaEvent, ContentBlockStartEvent, ContentBlockStopEvent,
     MessageDeltaEvent, MessageStartEvent, OutputContentBlock, StreamEvent,
 };
-use core_types::retry_signal::is_capacity_text;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::source::EventSource;
-use super::tools::{format_tool_result, preview_tool_input, tool_input_print};
+use super::tools::{preview_tool_input, tool_input_print};
 use crate::conversation::{redacted_thinking_data_to_string, AssistantEvent, ProviderStateBlob};
 use crate::message_stream::provider::{StreamError, TurnSummary};
 use crate::message_stream::types::{
     BlockId, BlockIdGen, RenderBlock, SystemLevel, ToolCallId, ToolCallStatus, ToolPreview,
-    ToolResultBody,
 };
 use crate::usage::TokenUsage;
 
@@ -70,59 +68,6 @@ enum BlockState {
     Inert,
 }
 
-/// Parse a fully collected stream of Anthropic [`StreamEvent`]s into
-/// [`RenderBlock`]s pushed through `out`.
-///
-/// Returns a [`TurnSummary`] when `MessageStop` is observed (or the
-/// stream ends cleanly). Errors propagate via [`StreamError`].
-///
-/// This is the legacy synchronous-iterator entry point retained for
-/// L1's snapshot tests; production code (L7b+) drives the parser
-/// through [`parse_stream_async`] over a real
-/// [`crate::message_stream::anthropic::source::EventSource`].
-pub async fn parse_stream<I>(
-    events: I,
-    out: mpsc::Sender<RenderBlock>,
-    ids: BlockIdGen,
-) -> Result<TurnSummary, StreamError>
-where
-    I: IntoIterator<Item = StreamEvent>,
-{
-    let mut parser = StreamParser::new();
-    for event in events {
-        parser.handle_event(event, &out, &ids).await?;
-    }
-    parser.finish(&out).await
-}
-
-/// Parse an async [`EventSource`] into [`RenderBlock`]s pushed through
-/// `out`.
-///
-/// This is the production code path for L7b: the source is an
-/// [`super::source::HttpSource`] wrapping a live `api::MessageStream`,
-/// and each `next_event().await` resolves one decoded SSE frame.
-///
-/// **Backpressure** — the parser awaits `out.send()` whenever the
-/// downstream channel is full, which in turn pauses calls into
-/// `source.next_event()`, which in turn pauses reqwest's body read.
-/// No event is ever buffered beyond the per-block accumulator state
-/// inside [`StreamParser`].
-///
-/// **Cancellation** — when the receiver of `out` drops, the next
-/// `out.send().await` resolves with `Err(SendError(_))`, which is
-/// converted to [`StreamError::ChannelClosed`]. The parser bubbles
-/// this up immediately, the caller drops the [`EventSource`], and
-/// reqwest aborts the in-flight body read on `Drop`.
-/// Maximum number of stream-level reconnection attempts on transport
-/// errors before propagating.
-const STREAM_RETRY_MAX: u32 = 2;
-
-/// Backoff delays for stream reconnection attempts (1s, 3s).
-const STREAM_RETRY_DELAYS: [std::time::Duration; 2] = [
-    std::time::Duration::from_secs(1),
-    std::time::Duration::from_secs(3),
-];
-
 /// Emit a throttled liveness `ToolCall` row every time a streaming tool input
 /// grows by at least this many bytes. Without it a tool whose arguments arrive
 /// as a long `input_json_delta` sequence (a multi-KB Write body, a long bash
@@ -132,122 +77,36 @@ const STREAM_RETRY_DELAYS: [std::time::Duration; 2] = [
 /// stop) while a large one ticks a handful of "receiving input" updates.
 const TOOL_INPUT_PROGRESS_STEP_BYTES: usize = 256;
 
-/// Whether a [`StreamError::Transport`] message is a provider-*emitted* error
-/// frame (e.g. an SSE `overloaded_error` event surfaced through
-/// `ApiError::StreamApi`'s display) rather than a dropped connection.
-///
-/// The former cannot be recovered by re-polling the same finished stream — the
-/// server already closed the turn — so the in-place reconnect loop skips it and
-/// lets the outer turn-level retry re-establish a brand-new request. Genuine
-/// connection drops carry no provider error text and still get reconnected.
-fn is_provider_emitted_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    // The `api stream error` prefix is this site's own marker for an
-    // `ApiError::StreamApi` surfaced through a `Transport` error; the capacity
-    // vocabulary (`overloaded` / `rate limit` / 429 / 529) is shared with the
-    // retry layer via `core_types::retry_signal` so a new overload wording is
-    // recognised here and in the backoff classifier at the same time.
-    lower.contains("api stream error") || is_capacity_text(&lower)
-}
-
-pub async fn parse_stream_async<S: EventSource>(
-    mut source: S,
-    out: mpsc::Sender<RenderBlock>,
-    ids: BlockIdGen,
-) -> Result<TurnSummary, StreamError> {
-    let mut parser = StreamParser::new();
-    let mut transport_retries = 0u32;
-    let result: Result<(), StreamError> = async {
-        loop {
-            if out.is_closed() {
-                return Err(StreamError::ChannelClosed);
-            }
-            match source.next_event().await {
-                Ok(Some(event)) => {
-                    transport_retries = 0; // reset on successful event
-                    parser.handle_event(event, &out, &ids).await?;
-                }
-                Ok(None) => break,
-                // A `Transport` error whose payload is a provider-*emitted* error
-                // frame (an SSE `overloaded_error`/`rate_limit` event surfaced via
-                // `ApiError::StreamApi`'s display) means the server already closed
-                // this turn — re-polling the same finished stream can never recover
-                // it. Surface it at once so the turn-level retry (`retry_async`)
-                // re-establishes a *fresh* request instead of burning the 1s+3s
-                // reconnect budget on a dead pipe. Genuine connection drops (no
-                // provider error text) still get the in-place reconnect retries.
-                Err(err)
-                    if err.transport_message().is_some_and(|msg| {
-                        transport_retries < STREAM_RETRY_MAX && !is_provider_emitted_error(msg)
-                    }) =>
-                {
-                    let msg = err.transport_message().unwrap_or("transport error");
-                    let delay = STREAM_RETRY_DELAYS
-                        .get(transport_retries as usize)
-                        .copied()
-                        .unwrap_or(STREAM_RETRY_DELAYS[STREAM_RETRY_DELAYS.len() - 1]);
-                    eprintln!(
-                        "[stream] transport error (attempt {}), retrying in {}s: {msg}",
-                        transport_retries + 1,
-                        delay.as_secs()
-                    );
-                    tokio::time::sleep(delay).await;
-                    transport_retries += 1;
-                    // The source may recover on the next poll, so keep looping.
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = result {
-        // Flush open blocks so the TUI gets done:true sentinels
-        // even when the stream fails mid-way.
-        parser.flush_open_blocks_on_error(&out).await;
-        return Err(err);
-    }
-    parser.finish(&out).await
-}
-
-/// Output of the L7c-1b parser variant: both the provider-neutral
-/// [`TurnSummary`] **and** the full `AssistantEvent` sequence that the
-/// runtime's `build_assistant_message` / session bookkeeping relies on.
-///
-/// The parser already consumes every [`StreamEvent`] from the source;
-/// this type simply stops discarding the information needed to rebuild
-/// the [`AssistantEvent`] view, so the L7c `AsyncApiClient`
-/// implementation can satisfy both the TUI channel (via `out`) and the
-/// runtime bookkeeping (via the returned events) from one SSE stream.
+/// What one parsed stream leaves beside the blocks it sent: the
+/// provider-neutral [`TurnSummary`] **and** the full `AssistantEvent`
+/// sequence that the runtime's `build_assistant_message` / session
+/// bookkeeping relies on.
 #[derive(Debug, Default)]
 pub struct StreamOutputs {
-    /// Neutral turn summary identical to [`parse_stream_async`].
+    /// Neutral turn summary.
     pub summary: TurnSummary,
     /// Accumulated [`AssistantEvent`] sequence, in the order the stream
     /// brought it.
     pub events: Vec<AssistantEvent>,
 }
 
-/// Async parser variant that co-emits [`RenderBlock`]s (through `out`)
-/// and collects the parallel [`AssistantEvent`] sequence required by
+/// Parse an [`EventSource`] into [`RenderBlock`]s (pushed through `out`)
+/// and collect the parallel [`AssistantEvent`] sequence required by
 /// [`crate::conversation::ConversationRuntime::run_turn_streaming`]'s
 /// bookkeeping path.
 ///
-/// This is the L7c-1b runtime helper: the L7c `AsyncApiClient`
-/// implementation wraps an [`EventSource`] (normally an
-/// [`super::source::HttpSource`] over `api::MessageStream`) and calls
-/// this function once per turn. The parser is driven exactly like
-/// [`parse_stream_async`] — every byte of `RenderBlock` output is
-/// byte-identical — while a second pass on the same `StreamEvent`
-/// translates Anthropic wire events into the provider-neutral
-/// [`AssistantEvent`] shape so no separate SSE consumption is required.
+/// The session's `AsyncApiClient` wraps an [`super::source::HttpSource`]
+/// and calls this function once per request, so one reading of the stream
+/// feeds both the screen and the session. An error of the source ends the
+/// parse at once: before anything was shown the `api` stream has already
+/// reopened a lost connection by itself, and the turn above can send a fresh
+/// request.
 ///
 /// # Backpressure & cancellation
 ///
-/// Identical to [`parse_stream_async`]: awaits on `out.send()` honour
-/// the bounded-channel contract (R8); a dropped `RenderBlock` receiver
-/// short-circuits the loop on the next send with
+/// Awaits on `out.send()` honour the bounded-channel contract (R8): a full
+/// channel pauses `source.next_event()` and with it the HTTP body read. A
+/// dropped `RenderBlock` receiver short-circuits the loop with
 /// [`StreamError::ChannelClosed`] and `source` is dropped, which in
 /// turn aborts the in-flight HTTP body read inside the `api` crate.
 ///
@@ -417,10 +276,9 @@ fn flush_pending_tools(
     }
 }
 
-/// Translate one Anthropic [`StreamEvent`] into the equivalent
-/// [`AssistantEvent`] push(es). Tool-use blocks are keyed by content-block
-/// `index` so parallel/interleaved calls (OpenAI Responses backend) keep their
-/// arguments separate instead of splicing into one malformed call.
+/// Whether the answer so far is kept when the provider reports that its stream
+/// failed for good: it holds text, and no tool call that would be left without
+/// a result.
 fn terminal_stream_failure_can_preserve_partial_text(
     err: &StreamError,
     events: &[AssistantEvent],
@@ -452,6 +310,10 @@ fn terminal_stream_failure_can_preserve_partial_text(
     has_text && !has_tool_use
 }
 
+/// Translate one Anthropic [`StreamEvent`] into the equivalent
+/// [`AssistantEvent`] push(es). Tool-use blocks are keyed by content-block
+/// `index` so parallel/interleaved calls (OpenAI Responses backend) keep their
+/// arguments separate instead of splicing into one malformed call.
 fn collect_assistant_event(
     event: &StreamEvent,
     events: &mut Vec<AssistantEvent>,
@@ -676,10 +538,7 @@ fn collect_block_start(
 
 /// Incremental Anthropic event → [`RenderBlock`] translator.
 ///
-/// Holds the per-content-block accumulator state across calls so that
-/// async drivers (the HTTP path in [`parse_stream_async`]) and sync
-/// drivers (the iterator path in [`parse_stream`]) can share the same
-/// translation logic without duplicating the dispatch table.
+/// Holds the per-content-block accumulator state across calls.
 #[derive(Debug, Default)]
 pub struct StreamParser {
     summary: TurnSummary,
@@ -1066,14 +925,6 @@ async fn finish_block(
     Ok(())
 }
 
-/// Build a typed result body from an Anthropic `tool_result` content
-/// block. Called by the agent loop once it has matched the result to
-/// its originating `tool_use`.
-#[must_use]
-pub fn render_tool_result(name: &str, output: &Value, is_error: bool) -> ToolResultBody {
-    format_tool_result(name, output, is_error)
-}
-
 fn preview_summary(preview: &ToolPreview) -> String {
     super::tools::preview_summary(preview)
 }
@@ -1129,104 +980,8 @@ mod tests {
                     message: message.clone(),
                     provider_error_class: *provider_error_class,
                 },
-                Self::Protocol(s) => Self::Protocol(s.clone()),
-                Self::Adapter { provider, message } => Self::Adapter {
-                    provider,
-                    message: message.clone(),
-                },
             }
         }
-    }
-
-    #[tokio::test]
-    async fn transport_error_retries_then_succeeds() {
-        let (tx, mut rx) = mpsc::channel(32);
-        let ids = BlockIdGen::default();
-
-        // Source: transport error, then clean end-of-stream.
-        let source = MockSource::new(vec![
-            Err(StreamError::Transport("connection reset".into())),
-            Ok(None),
-        ]);
-
-        let result = parse_stream_async(source, tx, ids).await;
-        assert!(result.is_ok(), "should recover from transport error");
-        // Channel should be empty (no events emitted).
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[tokio::test]
-    async fn transport_error_exhausts_retries() {
-        let (tx, _rx) = mpsc::channel(32);
-        let ids = BlockIdGen::default();
-
-        // Source: 3 transport errors (exceeds STREAM_RETRY_MAX of 2).
-        let source = MockSource::new(vec![
-            Err(StreamError::Transport("fail 1".into())),
-            Err(StreamError::Transport("fail 2".into())),
-            Err(StreamError::Transport("fail 3".into())),
-        ]);
-
-        let result = parse_stream_async(source, tx, ids).await;
-        assert!(
-            matches!(result, Err(StreamError::Transport(_))),
-            "should propagate after retries exhausted, got {result:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn non_transport_error_propagates_immediately() {
-        let (tx, _rx) = mpsc::channel(32);
-        let ids = BlockIdGen::default();
-
-        let source = MockSource::new(vec![Err(StreamError::Protocol("bad frame".into()))]);
-
-        let result = parse_stream_async(source, tx, ids).await;
-        assert!(
-            matches!(result, Err(StreamError::Protocol(_))),
-            "protocol errors should not be retried"
-        );
-    }
-
-    #[tokio::test]
-    async fn provider_emitted_overload_surfaces_without_blind_reconnect() {
-        let (tx, _rx) = mpsc::channel(32);
-        let ids = BlockIdGen::default();
-
-        // A server-sent `overloaded_error` SSE frame reaches the parser as a
-        // Transport error carrying the provider's error display. Re-polling the
-        // same finished stream cannot recover it, so it must surface on the
-        // *first* poll without burning the reconnect budget — even though a
-        // second (would-be "successful") event sits queued behind it. Without
-        // the provider-emitted guard the reconnect loop would consume the error,
-        // see the `Ok(None)`, and wrongly report success.
-        let source = MockSource::new(vec![
-            Err(StreamError::Transport(
-                "api stream error (overloaded_error): Overloaded".into(),
-            )),
-            Ok(None),
-        ]);
-
-        let result = parse_stream_async(source, tx, ids).await;
-        assert!(
-            matches!(result, Err(StreamError::Transport(ref m)) if m.contains("overloaded")),
-            "provider-emitted overload must surface immediately for the outer \
-             turn-level retry to re-establish a fresh request, got {result:?}"
-        );
-    }
-
-    #[test]
-    fn provider_emitted_error_classifier_distinguishes_drops_from_error_frames() {
-        // Provider-emitted error frames (cannot be reconnected away).
-        assert!(super::is_provider_emitted_error(
-            "api stream error (overloaded_error): Overloaded"
-        ));
-        assert!(super::is_provider_emitted_error("upstream OVERLOADED"));
-        assert!(super::is_provider_emitted_error("rate_limit exceeded"));
-        assert!(super::is_provider_emitted_error("rate limit hit"));
-        // Genuine connection drops are recoverable by an in-place reconnect.
-        assert!(!super::is_provider_emitted_error("connection reset"));
-        assert!(!super::is_provider_emitted_error("broken pipe"));
     }
 
     fn tool_start(index: u32, id: &str) -> StreamEvent {

@@ -233,9 +233,9 @@ impl AutonomyLimits {
     /// `settings.json` (the file every other zo preference lives in), under the
     /// `ZO_AUTONOMY_*` environment overrides scripts set.
     pub fn load() -> Self {
-        let settings = std::fs::read(crate::preferences::preferences_path())
+        let settings = std::fs::read_to_string(crate::preferences::preferences_path())
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            .and_then(|text| core_types::json::settings_value(&text).ok());
         Self::from_sources(settings.as_ref(), |name| std::env::var(name).ok())
     }
 }

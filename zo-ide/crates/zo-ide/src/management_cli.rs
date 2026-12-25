@@ -215,20 +215,20 @@ fn hooks_test_output(
     let (matched_rules, result) = match event {
         HookEvent::PreToolUse => {
             let tool = opts.tool.as_deref().unwrap_or("Bash");
-            let matched = merged.matching_rules(event, Some(tool)).len();
+            let matched = runner.matching_rule_count(event, tool, input_text);
             (matched, runner.run_pre_tool_use(tool, input_text))
         }
         HookEvent::PostToolUse => {
             let tool = opts.tool.as_deref().unwrap_or("Bash");
-            let matched = merged.matching_rules(event, Some(tool)).len();
+            let matched = runner.matching_rule_count(event, tool, input_text);
             (
                 matched,
-                runner.run_post_tool_use_with_context(tool, input_text, "", false, None, None),
+                runner.run_post_tool_use_with_context(tool, input_text, "", false, None),
             )
         }
         HookEvent::PostToolUseFailure => {
             let tool = opts.tool.as_deref().unwrap_or("Bash");
-            let matched = merged.matching_rules(event, Some(tool)).len();
+            let matched = runner.matching_rule_count(event, tool, input_text);
             (
                 matched,
                 runner.run_post_tool_use_failure(tool, input_text, ""),

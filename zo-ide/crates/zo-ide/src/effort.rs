@@ -7,12 +7,6 @@
 /// Canonical effort level. Single source of truth for the thinking
 /// budget, the slash-command preset table ([`crate::tui`] re-exports it
 /// for the dispatcher), and the slider stops in `EFFORT_STEPS`.
-///
-/// Unlike every other level, the wire effort of `Smart` is a DYNAMIC BAND
-/// (`[xhigh .. model ceiling]`, resolved per request by
-/// `api::resolve_effort_band`) rather than one static tier: see
-/// [`Self::level`] (returns the band floor) and [`Self::band_ceiling`]
-/// (the band top).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effort {
     /// Extended thinking disabled.
@@ -22,11 +16,9 @@ pub enum Effort {
     High,
     Xhigh,
     Max,
-    /// Static top-tier pin, one rung above `Max`. Unlike `Smart`, this is a
-    /// single named wire level with no per-request escalation — the "just
-    /// always send the real top tier" preset.
+    /// The top tier, one rung above `Max`.
     Ultra,
-    /// Dynamic band `[xhigh .. model ceiling]`. Formerly named `Ultracode`;
+    /// The level zo recommends, today `xhigh`. Formerly named `Ultracode`;
     /// still accepts `ultracode` as a legacy alias (including in persisted
     /// settings).
     Smart,
@@ -54,18 +46,9 @@ impl Effort {
             Effort::Low => api::EffortLevel::Low.preset_budget_tokens(),
             Effort::Medium => api::EffortLevel::Medium.preset_budget_tokens(),
             Effort::High => api::EffortLevel::High.preset_budget_tokens(),
-            Effort::Xhigh => api::EffortLevel::Xhigh.preset_budget_tokens(),
+            Effort::Xhigh | Effort::Smart => api::EffortLevel::Xhigh.preset_budget_tokens(),
             Effort::Max => api::EffortLevel::Max.preset_budget_tokens(),
-            // Between Max (24_000) and Smart (28_000). Matches the CLI ladder
-            // order (Max < Ultra < Smart), which also mirrors `effort_rank`'s
-            // Max < Ultra ordering (`runtime_bridge.rs`).
             Effort::Ultra => api::EffortLevel::Ultra.preset_budget_tokens(),
-            // Above Ultra's 26_000 so budget-derived paths (`effort_level_for_budget`,
-            // which has no Ultra bucket and tops out at Max) tier Smart at least
-            // as high as Max/Ultra. Smart's *named* wire tier is the band floor
-            // (`Xhigh`, see `level()`) carried independently of this legacy
-            // budget.
-            Effort::Smart => 28_000,
         }
     }
 
@@ -77,18 +60,8 @@ impl Effort {
     /// projection (`max` only on confirmed GPT-5.6 families, otherwise `xhigh`)
     /// instead of being re-derived from a thinking budget and landing a tier low.
     ///
-    /// `Max` maps to `EffortLevel::Max`. `Ultra` maps to `EffortLevel::Ultra` as
-    /// a STATIC pin (no band) — the wire always carries the real top tier
-    /// (clamped per-provider same as before). `Smart` maps to
-    /// `EffortLevel::Xhigh`, the dynamic band's FLOOR — see [`Self::band_ceiling`]
-    /// for the band's top; callers building a wire request must set BOTH.
+    /// `Smart` is `Xhigh` under its own name.
     #[must_use]
-    // Xhigh and Smart deliberately return the identical `Some(L::Xhigh)`
-    // today (Smart's floor happens to equal the static Xhigh tier) — kept as
-    // separate arms rather than merged because they mean different things
-    // (a static pin vs. a dynamic band's floor) and are free to diverge
-    // independently later; do not let clippy quietly collapse them.
-    #[allow(clippy::match_same_arms)]
     pub const fn level(self) -> Option<api::EffortLevel> {
         use api::EffortLevel as L;
         match self {
@@ -96,38 +69,9 @@ impl Effort {
             Effort::Low => Some(L::Low),
             Effort::Medium => Some(L::Medium),
             Effort::High => Some(L::High),
-            Effort::Xhigh => Some(L::Xhigh),
+            Effort::Xhigh | Effort::Smart => Some(L::Xhigh),
             Effort::Max => Some(L::Max),
             Effort::Ultra => Some(L::Ultra),
-            Effort::Smart => Some(L::Xhigh),
-        }
-    }
-
-    /// The dynamic band's ceiling — `Some(EffortLevel::Max)` for
-    /// [`Effort::Smart`] only, `None` for every static level (including
-    /// [`Effort::Ultra`], which has no band). Callers building a
-    /// [`api::MessageRequest`] set `effort: level()` and
-    /// `effort_band_ceiling: band_ceiling()`; the wire backends resolve the
-    /// band via `api::resolve_effort_band` per request. `None` here is what
-    /// keeps every other preset's wire behavior byte-identical to before
-    /// dynamic bands existed.
-    ///
-    /// Smart is deliberately a two-rung `xhigh → max` band, NOT `xhigh → ultra`.
-    /// `Ultra` stays reachable, but only as the explicit static [`Effort::Ultra`]
-    /// pin: an automatic band should not be able to spend the top tier on a
-    /// difficulty guess. Escalating to `max` is the ceiling Smart may choose on
-    /// its own; going past it is the operator's call.
-    #[must_use]
-    pub const fn band_ceiling(self) -> Option<api::EffortLevel> {
-        match self {
-            Effort::Smart => Some(api::EffortLevel::Max),
-            Effort::Off
-            | Effort::Low
-            | Effort::Medium
-            | Effort::High
-            | Effort::Xhigh
-            | Effort::Max
-            | Effort::Ultra => None,
         }
     }
 
@@ -152,7 +96,7 @@ impl Effort {
         match self {
             Effort::Off => &["none", "disable"],
             Effort::Medium => &["med"],
-            // Legacy spellings — `ultra` itself moved to its own static level
+            // Legacy spellings — `ultra` itself moved to its own level
             // (`Effort::Ultra`) and is deliberately NOT an alias here anymore;
             // `ultracode` MUST keep parsing (persisted settings/scripts) and
             // `smartcode`/`uc` are the new/short spellings for the same preset.
@@ -177,7 +121,7 @@ impl Effort {
             // rendering a status banner for a DIFFERENT level — a "→" here
             // would make any "no arrow" assertion about that banner false
             // regardless of which level is actually active.
-            Effort::Smart => "dynamic top band, xhigh up to max",
+            Effort::Smart => "zo's recommended level: xhigh",
         }
     }
 
@@ -194,19 +138,18 @@ impl Effort {
         })
     }
 
-    /// The static preset that sends `level` — the road back from a wire level
-    /// to the ladder's own thinking budget ([`Self::budget`]). The step effort
+    /// The preset that sends `level` — the road back from a wire level to the
+    /// ladder's own thinking budget ([`Self::budget`]). The step effort
     /// governor lowers or raises a request's level by a rung, and a legacy
-    /// budget model must then spend that rung's budget rather than the turn's:
-    /// with `High` on the wire, `High`'s 10,000, not `Smart`'s 28,000.
-    /// `None` only for a level no static preset sends, which the ladder has
-    /// none of today.
+    /// budget model must then spend that rung's budget rather than the turn's.
+    /// `None` only for a level no preset sends, which the ladder has none of
+    /// today.
     #[must_use]
     pub fn for_level(level: api::EffortLevel) -> Option<Effort> {
         Self::ALL
             .iter()
             .copied()
-            .find(|preset| preset.band_ceiling().is_none() && preset.level() == Some(level))
+            .find(|preset| preset.level() == Some(level))
     }
 }
 

@@ -95,14 +95,15 @@ const TOOL_SEARCH: &str = "ToolSearch";
 /// and every call is judged as it always is.
 fn rules_as_read(cwd: &Path) -> Option<PermissionPolicy> {
     let config = runtime::ConfigLoader::default_for(cwd).load().ok()?;
-    Some(rules_policy(PermissionMode::ReadOnly, config.feature_config()))
+    Some(rules_policy(PermissionMode::ReadOnly, config.feature_config(), Some(cwd)))
 }
 
 /// A policy in `mode` holding the configured permission rules and nothing
 /// else — the one rule intake of [`permission_policy`] and of what the prompt
-/// offers ([`rules_as_read`]).
-fn rules_policy(mode: PermissionMode, feature_config: &runtime::RuntimeFeatureConfig) -> PermissionPolicy {
-    PermissionPolicy::new(mode).with_permission_rules(feature_config.permission_rules())
+/// offers ([`rules_as_read`]). The rules read a path from `folder`, as the file
+/// tools do.
+fn rules_policy(mode: PermissionMode, feature_config: &runtime::RuntimeFeatureConfig, folder: Option<&Path>) -> PermissionPolicy {
+    PermissionPolicy::in_folder(mode, folder).with_permission_rules(feature_config.permission_rules())
 }
 
 
@@ -116,7 +117,11 @@ pub(crate) fn permission_policy(
         .map_err(|e| e.to_string())?
         .into_iter()
         .fold(
-            rules_policy(mode, feature_config).with_schedule_workspace(tool_registry.schedule_workspace()),
+            rules_policy(mode, feature_config, tool_registry.context().workspace_root.as_deref())
+                .with_schedule_workspace(tool_registry.schedule_workspace())
+                // Nothing runs under this name: the call goes on to the registry,
+                // whose answer names the tool to use.
+                .with_tool_requirement(tools::FORMER_SKILL_TOOL, PermissionMode::ReadOnly),
             |policy, (name, required_permission)| {
                 policy.with_tool_requirement(name, required_permission)
             },
@@ -322,6 +327,50 @@ mod system_prompt_tests {
             ),
             "a call by name meets the refusal it always met"
         );
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// The rules read a path from the session's folder, as its file tools do, and
+    /// not from the one the process stands in.
+    #[test]
+    fn the_rules_of_a_session_read_a_path_from_its_folder() {
+        let _lock = crate::test_env_lock();
+        let root = crate::support::temp_dir("rules-from-folder");
+        fs::create_dir_all(root.join(".zo")).expect("settings folder");
+        fs::write(root.join(".zo").join("settings.json"), r#"{"permissions":{"deny":["Edit(./notes/**)"]}}"#).expect("write settings");
+        let config = runtime::ConfigLoader::default_for(&root).load().expect("settings load");
+        let mut registry = tools::GlobalToolRegistry::builtin();
+        registry.context_mut().workspace_root = Some(root.clone());
+        let policy = super::permission_policy(runtime::PermissionMode::DangerFullAccess, config.feature_config(), &registry)
+            .expect("the session's policy");
+        let refused = |path: &std::path::Path| {
+            policy.deny_reason("write_file", &serde_json::json!({ "path": path, "content": "" }).to_string()).is_some()
+        };
+        assert!(refused(&root.join("notes/a.md")), "the whole path of a file in it");
+        assert!(refused(std::path::Path::new("notes/a.md")));
+        assert!(!refused(&root.join("a.md")));
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// A conversation opened before 1.1.244 is still told to call `skill_load`. No
+    /// mode refuses that call or asks about it, and its answer names `Skill`.
+    #[test]
+    fn a_call_of_the_former_skill_tool_is_answered_with_skill_in_every_mode() {
+        let _lock = crate::test_env_lock();
+        let root = crate::support::temp_dir("former-skill-tool");
+        let config = runtime::ConfigLoader::default_for(&root).load().expect("settings load");
+        let registry = tools::GlobalToolRegistry::builtin();
+        for mode in [runtime::PermissionMode::ReadOnly, runtime::PermissionMode::WorkspaceWrite] {
+            let policy = super::permission_policy(mode, config.feature_config(), &registry).expect("the session's policy");
+            for (tool, input) in [
+                (tools::FORMER_SKILL_TOOL, r#"{"names":["deploy"]}"#),
+                ("CapabilityInvoke", r#"{"name":"skill_load","input":{"names":["deploy"]}}"#),
+            ] {
+                assert_eq!(policy.authorize(tool, input, None), runtime::PermissionOutcome::Allow, "{tool} in {mode:?}");
+            }
+        }
+        let answer = registry.execute(tools::FORMER_SKILL_TOOL, &serde_json::json!({})).expect_err("no such tool").to_string();
+        assert!(answer.contains("did you mean `Skill`?"), "{answer}");
         fs::remove_dir_all(root).ok();
     }
 

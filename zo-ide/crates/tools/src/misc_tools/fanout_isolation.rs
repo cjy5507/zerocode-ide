@@ -16,8 +16,9 @@
 //! inject a per-agent `cwd`, then merges each change-set back after the batch
 //! barrier (the same collect-patch → 3-way-apply path the engine uses).
 //!
-//! It is **opt-in** and conservative: off entirely unless `ZO_WORKSPACE_GUARD`
-//! is enabled, never overrides an agent that already has an explicit `cwd`, and
+//! It is **opt-in** and conservative: off entirely unless the workspace guard
+//! is on (`ZO_WORKSPACE_GUARD` or the setting `workspaceGuard.enabled`), never
+//! overrides an agent that already has an explicit `cwd`, and
 //! degrades to "run without isolation" (never an error) whenever git is
 //! unavailable — so the default single-process workflow is unchanged.
 

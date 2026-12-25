@@ -79,10 +79,9 @@ just package-macos         # unsigned local bundle (smoke test)
 cd zo-ide && cargo build --release -p zo-ide   # the zo CLI on its own
 ```
 
-Google sign-in (the window's Antigravity login and zo's) uses an installed-app OAuth client whose
-secret is not in this repository: the release lane builds it into the app and `zo` it publishes.
-A build from source has no built-in Google client and says so; give zo your own with
-`ZO_GEMINI_CODE_ASSIST_OAUTH_CLIENT_ID` (and `_SECRET`), or use a published build.
+Google sign-in is Antigravity's own: the installed `agy` signs in, and the window and `zo` run it on
+that login. No build, published or from source, holds a Google OAuth client. The Gemini API is
+separate and takes `GOOGLE_API_KEY` or `gcloud auth application-default login`.
 
 A shipped build is a signed, notarized `.dmg` on macOS and an NSIS installer on Windows, which the
 release lane cross-builds on its Mac (`tools/release/win-installer.sh`; MSI needs WiX, which runs on

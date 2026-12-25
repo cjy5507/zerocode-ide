@@ -502,7 +502,6 @@ fn script_transport_with_env(
         command: "python3".to_string(),
         args: vec![script_path.to_string_lossy().into_owned()],
         env,
-        tool_call_timeout_ms: None,
     }
 }
 
@@ -709,16 +708,16 @@ fn spawns_stdio_process_and_round_trips_io() {
         let bootstrap = sample_bootstrap(&script_path);
         let mut process = spawn_mcp_stdio_process(&bootstrap).expect("spawn stdio process");
 
-        let ready = process.read_line().await.expect("read ready");
-        assert_eq!(ready, "READY:secret-value\n");
+        let ready = process.read_frame().await.expect("read ready");
+        assert_eq!(ready, b"READY:secret-value");
 
         process
-            .write_line("ping from client")
+            .write_frame(b"ping from client")
             .await
-            .expect("write line");
+            .expect("write a frame");
 
-        let echoed = process.read_line().await.expect("read echo");
-        assert_eq!(echoed, "ECHO:ping from client\n");
+        let echoed = process.read_frame().await.expect("read echo");
+        assert_eq!(echoed, b"ECHO:ping from client");
 
         let status = process.wait().await.expect("wait for exit");
         assert!(status.success());
@@ -748,9 +747,9 @@ fn bootstrap_spawn_adds_mcp_audit_environment() {
         let bootstrap = McpClientBootstrap::from_scoped_config("audit server", &config);
         let mut process = spawn_mcp_stdio_process(&bootstrap).expect("spawn stdio process");
 
-        let ready = process.read_line().await.expect("read audit env");
-        let fields = ready
-            .trim()
+        let ready = process.read_frame().await.expect("read audit env");
+        let fields = std::str::from_utf8(&ready)
+            .expect("the audit line is text")
             .strip_prefix("AUDIT:")
             .expect("audit prefix")
             .split('|')
@@ -855,8 +854,9 @@ fn write_jsonrpc_request_emits_newline_delimited_frame() {
         );
 
         process.send_request(&request).await.expect("send request");
+        let payload = process.read_frame().await.expect("read response");
         let response: JsonRpcResponse<serde_json::Value> =
-            process.read_response().await.expect("read response");
+            serde_json::from_slice(&payload).expect("a JSON-RPC response");
 
         assert_eq!(response.id, JsonRpcId::Number(7));
         assert_eq!(response.jsonrpc, "2.0");
@@ -984,13 +984,13 @@ fn refresh_server_tools_grows_one_server_and_preserves_others() {
         // alpha's new tool routes through the updated index...
         let alpha_echo2 = mcp_tool_name("alpha", "echo2");
         manager
-            .call_tool(&alpha_echo2, Some(json!({ "text": "hi" })))
+            .call_tool(&alpha_echo2, Some(json!({ "text": "hi" })), None)
             .await
             .expect("new tool routes");
         // ...and beta's pre-existing route survived (not nuked by refresh).
         let beta_echo = mcp_tool_name("beta", "echo");
         manager
-            .call_tool(&beta_echo, Some(json!({ "text": "hi" })))
+            .call_tool(&beta_echo, Some(json!({ "text": "hi" })), None)
             .await
             .expect("beta still routes");
 
@@ -1052,7 +1052,7 @@ fn list_changed_notification_then_refresh_exposes_the_new_tool() {
         // The new tool is now routable through the updated index.
         let echo2 = mcp_tool_name("grower", "echo2");
         manager
-            .call_tool(&echo2, Some(json!({ "text": "hi" })))
+            .call_tool(&echo2, Some(json!({ "text": "hi" })), None)
             .await
             .expect("grown tool routes");
 
@@ -1241,11 +1241,10 @@ fn direct_spawn_uses_transport_env() {
             command: "python3".to_string(),
             args: vec![script_path.to_string_lossy().into_owned()],
             env: BTreeMap::from([("MCP_TEST_TOKEN".to_string(), "direct-secret".to_string())]),
-            tool_call_timeout_ms: None,
         };
         let mut process = McpStdioProcess::spawn(&transport).expect("spawn transport directly");
-        let ready = process.read_available().await.expect("read ready");
-        assert_eq!(String::from_utf8_lossy(&ready), "READY:direct-secret\n");
+        let ready = process.read_frame().await.expect("read ready");
+        assert_eq!(ready, b"READY:direct-secret");
         process.terminate().await.expect("terminate child");
         let _ = process.wait().await.expect("wait after kill");
 
@@ -1458,6 +1457,7 @@ fn manager_routes_tool_calls_to_correct_server() {
             .call_tool(
                 &mcp_tool_name("alpha", "echo"),
                 Some(json!({"text": "hello"})),
+                None,
             )
             .await
             .expect("call alpha tool");
@@ -1465,6 +1465,7 @@ fn manager_routes_tool_calls_to_correct_server() {
             .call_tool(
                 &mcp_tool_name("beta", "echo"),
                 Some(json!({"text": "world"})),
+                None,
             )
             .await
             .expect("call beta tool");
@@ -1523,6 +1524,7 @@ fn manager_times_out_slow_tool_calls() {
             .call_tool(
                 &mcp_tool_name("slow", "echo"),
                 Some(json!({"text": "slow"})),
+                None,
             )
             .await
             .expect_err("slow tool call should time out");
@@ -1584,6 +1586,7 @@ fn manager_surfaces_parse_errors_from_tool_calls() {
             .call_tool(
                 &mcp_tool_name("broken", "echo"),
                 Some(json!({"text": "invalid-json"})),
+                None,
             )
             .await
             .expect_err("invalid json should fail");
@@ -1618,12 +1621,12 @@ async fn call_echo_past_a_slow_restart(
 ) {
     let name = mcp_tool_name("alpha", "echo");
     let arguments = || Some(json!({"text": "reconnect"}));
-    match manager.call_tool(&name, arguments()).await {
+    match manager.call_tool(&name, arguments(), None).await {
         Err(McpServerManagerError::Timeout {
             server_name,
             method: "initialize",
             ..
-        }) if server_name == "alpha" => (manager.call_tool(&name, arguments()).await, true),
+        }) if server_name == "alpha" => (manager.call_tool(&name, arguments(), None).await, true),
         other => (other, false),
     }
 }
@@ -1967,7 +1970,7 @@ fn assert_failed_tool_call_is_not_sent_again(
         let tool = mcp_tool_name("alpha", "echo");
 
         manager.refresh_server_tools("alpha").await.expect("list alpha");
-        let outcome = manager.call_tool(&tool, Some(json!({"text": "once"}))).await;
+        let outcome = manager.call_tool(&tool, Some(json!({"text": "once"})), None).await;
 
         let log = fs::read_to_string(&log_path).expect("read log");
         let sent = log.lines().filter(|line| *line == "tools/call").count();
@@ -1983,7 +1986,7 @@ fn assert_failed_tool_call_is_not_sent_again(
         assert!(message.contains("reset"), "{message}");
 
         let response = manager
-            .call_tool(&tool, Some(json!({"text": "next"})))
+            .call_tool(&tool, Some(json!({"text": "next"})), None)
             .await
             .expect("the caller's next call reaches the reset server");
         assert_eq!(
@@ -2161,6 +2164,7 @@ fn manager_records_only_truly_unsupported_servers_without_panicking() {
                     headers: BTreeMap::new(),
                     headers_helper: None,
                     oauth: None,
+                    tool_call_timeout_ms: None,
                 }),
             },
         ),
@@ -2183,6 +2187,7 @@ fn manager_records_only_truly_unsupported_servers_without_panicking() {
                     url: "wss://example.test/mcp".to_string(),
                     headers: BTreeMap::new(),
                     headers_helper: None,
+                    tool_call_timeout_ms: None,
                 }),
             },
         ),
@@ -2240,6 +2245,7 @@ fn manager_reuses_spawned_server_between_discovery_and_call() {
             .call_tool(
                 &mcp_tool_name("alpha", "echo"),
                 Some(json!({"text": "reuse"})),
+                None,
             )
             .await
             .expect("call tool");
@@ -2285,6 +2291,7 @@ fn manager_reports_unknown_qualified_tool_name() {
             .call_tool(
                 &mcp_tool_name("alpha", "missing"),
                 Some(json!({"text": "nope"})),
+                None,
             )
             .await
             .expect_err("unknown qualified tool should fail");
@@ -2316,6 +2323,7 @@ fn oauth_server_name_surfaces_the_name_for_remote_servers() {
                     headers: BTreeMap::new(),
                     headers_helper: None,
                     oauth,
+                    tool_call_timeout_ms: None,
                 }),
             },
         )
@@ -2400,6 +2408,7 @@ fn remote_http_server_config(url: &str) -> ScopedMcpServerConfig {
             headers: BTreeMap::new(),
             headers_helper: None,
             oauth: None,
+            tool_call_timeout_ms: None,
         }),
     }
 }
@@ -2520,7 +2529,7 @@ fn detach_then_absorb_round_trips_discovery_routing() {
         // The absorbed route is live: the tool call reaches the connection.
         let echo = mcp_tool_name("alpha", "echo");
         manager
-            .call_tool(&echo, Some(json!({ "text": "hi" })))
+            .call_tool(&echo, Some(json!({ "text": "hi" })), None)
             .await
             .expect("absorbed tool routes");
 
@@ -2620,9 +2629,9 @@ fn a_server_in_use_outlives_a_second_listing_that_fails() {
         let echo = mcp_tool_name("alpha", "echo");
 
         manager.refresh_server_tools("alpha").await.expect("the first listing");
-        manager.call_tool(&echo, None).await.expect("a call");
+        manager.call_tool(&echo, None, None).await.expect("a call");
         manager.refresh_server_tools("alpha").await.expect_err("the second listing is slow");
-        manager.call_tool(&echo, None).await.expect("a call to the same server");
+        manager.call_tool(&echo, None, None).await.expect("a call to the same server");
 
         assert_eq!(
             asked(&log),
@@ -3103,7 +3112,7 @@ fn a_server_nothing_has_used_is_stopped_and_starts_again_on_its_first_call() {
                 .expect("list the server's tools");
         }
         manager
-            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "used"})))
+            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "used"})), None)
             .await
             .expect("call alpha tool");
 
@@ -3117,7 +3126,7 @@ fn a_server_nothing_has_used_is_stopped_and_starts_again_on_its_first_call() {
         // beta's tool is still routed: the call starts its server again, with
         // one more handshake and no second listing.
         let beta = manager
-            .call_tool(&mcp_tool_name("beta", "echo"), Some(json!({"text": "again"})))
+            .call_tool(&mcp_tool_name("beta", "echo"), Some(json!({"text": "again"})), None)
             .await
             .expect("the first call to a stopped server starts it");
         assert_eq!(
@@ -3290,7 +3299,7 @@ fn a_server_listed_by_an_earlier_session_is_not_started_until_its_first_call() {
 
         // Its first call starts the server, asks it, and is sent.
         let echoed = second
-            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "hello"})))
+            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "hello"})), None)
             .await
             .expect("the first call");
         assert_eq!(
@@ -3308,7 +3317,7 @@ fn a_server_listed_by_an_earlier_session_is_not_started_until_its_first_call() {
         assert!(second.take_relisted().is_empty(), "the server offers what was remembered");
 
         second
-            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "again"})))
+            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "again"})), None)
             .await
             .expect("the second call");
         assert_eq!(asked(&log).len(), 6, "one more call and no more questions");
@@ -3358,7 +3367,7 @@ fn the_first_call_finds_what_a_remembered_server_offers_now() {
         assert_eq!(raw_names(&opened), ["echo"], "it opens on what was remembered");
 
         let error = second
-            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "gone"})))
+            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "gone"})), None)
             .await
             .expect_err("the server no longer has the tool");
         assert!(matches!(error, McpServerManagerError::UnknownTool { .. }), "{error}");
@@ -3376,7 +3385,7 @@ fn the_first_call_finds_what_a_remembered_server_offers_now() {
 
         // What the server has now is routed, and called with no more questions.
         second
-            .call_tool(&mcp_tool_name("alpha", "search"), Some(json!({"text": "now"})))
+            .call_tool(&mcp_tool_name("alpha", "search"), Some(json!({"text": "now"})), None)
             .await
             .expect("a tool the server has now");
         assert_eq!(asked(&log).len(), 5);
@@ -3424,7 +3433,7 @@ fn a_remembered_server_that_cannot_start_fails_its_call_and_loses_its_listing() 
         let opened = second.open_server_tools("alpha").await.expect("the second session opens");
         assert_eq!(raw_names(&opened), ["echo"]);
         second
-            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "x"})))
+            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "x"})), None)
             .await
             .expect_err("a server that cannot start answers no call");
         assert_eq!(asked(&log), ["initialize", "tools/list"], "nothing reached a server");
@@ -3541,7 +3550,7 @@ fn a_tool_changed_under_its_name_is_not_sent_by_the_call_that_finds_out() {
         );
 
         let error = second
-            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "as it was"})))
+            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "as it was"})), None)
             .await
             .expect_err("the tool is not the one the session listed");
         assert!(matches!(error, McpServerManagerError::ToolChanged { .. }), "{error}");
@@ -3556,7 +3565,7 @@ fn a_tool_changed_under_its_name_is_not_sent_by_the_call_that_finds_out() {
 
         // The same call again is for the tool as it is now, and is sent.
         second
-            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "as it is"})))
+            .call_tool(&mcp_tool_name("alpha", "echo"), Some(json!({"text": "as it is"})), None)
             .await
             .expect("the tool as the server has it");
         assert_eq!(asked(&log).len(), 5);

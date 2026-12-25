@@ -1,37 +1,31 @@
 //! User-managed overlay for the built-in OAuth model catalog.
 //!
-//! The overlay lives in its own file, `<config home>/model-catalog.json`, never
-//! in credential storage. It used to be the `modelCatalog` key of global
-//! `settings.json`; that key is still read while the file does not exist, and
-//! the first edit moves the overlay into the file whole — the key is never
-//! written again. This module owns parsing, merging, validation, and locked
-//! atomic persistence so TUI widgets and provider clients do not perform
-//! ad-hoc JSON access.
+//! The overlay is the `modelCatalog` key of global `settings.json`, or a file
+//! of its own, `<config home>/model-catalog.json`: while the file exists, the
+//! key is not read. The person writes either by hand; zo writes neither. This
+//! module owns parsing and merging so TUI widgets and provider clients do not
+//! perform ad-hoc JSON access.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::file_ops::SettingsFileLock;
-
 use api::{AuthRoute, ProviderKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// The overlay's home, beside `settings.json`.
+/// The overlay's own file, beside `settings.json`.
 pub const CATALOG_FILE: &str = "model-catalog.json";
 const SETTINGS_FILE: &str = "settings.json";
-/// The legacy home: `settings.json`'s key, read only while [`CATALOG_FILE`]
-/// does not exist.
+/// `settings.json`'s key, read while [`CATALOG_FILE`] does not exist.
 const SETTINGS_KEY: &str = "modelCatalog";
 
 /// Where the overlay was read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlaySource {
-    /// [`CATALOG_FILE`] — every edit is written here.
+    /// [`CATALOG_FILE`].
     File,
-    /// `settings.json`'s `modelCatalog`, read because the catalog file does
-    /// not exist yet. The first edit moves the overlay into the file.
+    /// `settings.json`'s `modelCatalog`: there is no catalog file.
     Settings,
     /// Neither declares anything.
     Undeclared,
@@ -42,7 +36,7 @@ impl OverlaySource {
     pub const fn label(self) -> &'static str {
         match self {
             Self::File => "catalog file",
-            Self::Settings => "settings (legacy)",
+            Self::Settings => "settings",
             Self::Undeclared => "none",
         }
     }
@@ -141,7 +135,7 @@ pub struct CatalogRow {
     pub discovered: bool,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Overlay {
     #[serde(default)]
@@ -152,11 +146,11 @@ struct Overlay {
     /// for the same reason [`UserModel::wire`] is: that crate owns the schema
     /// and parses it. This is how an operator repoints a short alias
     /// (`gemini-flash`, `google-latest`) at a model the binary predates.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     aliases: Vec<Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UserModel {
     provider: CatalogProvider,
@@ -173,7 +167,7 @@ struct UserModel {
     /// would make one shape two definitions that could drift. Absent means the
     /// selection id IS the wire id, which is what every model needed until
     /// Google started shipping tiered ids.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     wire: Option<Value>,
 }
 
@@ -181,7 +175,7 @@ const fn legacy_user_auth_route() -> AuthRoute {
     AuthRoute::OAuth
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 struct ModelKey {
     provider: CatalogProvider,
     id: String,
@@ -190,9 +184,9 @@ struct ModelKey {
 #[derive(Debug, Clone)]
 pub struct ModelCatalog {
     overlay: Overlay,
-    /// [`CATALOG_FILE`] — where every edit is written.
+    /// [`CATALOG_FILE`], there or not.
     catalog_path: PathBuf,
-    /// `settings.json` — `modelUpdatePolicy`, and the legacy overlay key.
+    /// `settings.json` — `modelUpdatePolicy`, and the overlay's key.
     settings_path: PathBuf,
     source: OverlaySource,
 }
@@ -203,7 +197,7 @@ impl ModelCatalog {
     }
 
     /// Read the overlay under `home`: the catalog file when it exists,
-    /// otherwise the legacy settings key. Reading never creates the file.
+    /// otherwise the settings key. Reading never creates the file.
     pub fn load_from_home(home: &Path) -> io::Result<Self> {
         let catalog_path = home.join(CATALOG_FILE);
         let settings_path = home.join(SETTINGS_FILE);
@@ -238,9 +232,9 @@ impl ModelCatalog {
     }
 
     /// `settings.json` still carries a `modelCatalog` key that is no longer
-    /// read because the catalog file exists — a copy the migration left
-    /// behind, worth telling the person to remove. Reads settings on demand,
-    /// so the answer costs nothing on the load path.
+    /// read because the catalog file exists, worth telling the person to
+    /// remove. Reads settings on demand, so the answer costs nothing on the
+    /// load path.
     #[must_use]
     pub fn settings_key_superseded(&self) -> bool {
         self.source == OverlaySource::File
@@ -438,166 +432,6 @@ impl ModelCatalog {
         matches.next().is_none().then_some(route)
     }
 
-    #[must_use]
-    pub fn selection_token(&self, provider: CatalogProvider, id: &str) -> String {
-        let collision = self
-            .rows(
-                &[
-                    CatalogProvider::Anthropic,
-                    CatalogProvider::Openai,
-                    CatalogProvider::Google,
-                ],
-                false,
-            )
-            .iter()
-            .any(|row| row.provider != provider && same_row_id(&row.id, id));
-        if collision {
-            format!("{}/{}", provider.key(), id.trim())
-        } else {
-            id.trim().to_string()
-        }
-    }
-
-    pub fn add(&mut self, provider: CatalogProvider, id: &str, display_name: &str) -> Result<(), String> {
-        self.add_with_auth_route(provider, id, display_name, AuthRoute::OAuth)
-    }
-
-    pub fn add_with_auth_route(
-        &mut self,
-        provider: CatalogProvider,
-        id: &str,
-        display_name: &str,
-        auth_route: AuthRoute,
-    ) -> Result<(), String> {
-        validate_fields(id, display_name)?;
-        if let Some(existing) = self
-            .rows(&[provider], true)
-            .into_iter()
-            .find(|row| same_model_id(provider, &row.id, id))
-        {
-            return Err(duplicate_error(&existing));
-        }
-        self.overlay.models.push(UserModel {
-            provider,
-            id: id.trim().to_string(),
-            display_name: display_name.trim().to_string(),
-            auth_route,
-            wire: None,
-        });
-        self.persist().map_err(|error| error.to_string())
-    }
-
-    pub fn edit(
-        &mut self,
-        original: &CatalogRow,
-        provider: CatalogProvider,
-        id: &str,
-        display_name: &str,
-    ) -> Result<(), String> {
-        self.edit_with_auth_route(
-            original,
-            provider,
-            id,
-            display_name,
-            original.auth_route,
-        )
-    }
-
-    pub fn edit_with_auth_route(
-        &mut self,
-        original: &CatalogRow,
-        provider: CatalogProvider,
-        id: &str,
-        display_name: &str,
-        auth_route: AuthRoute,
-    ) -> Result<(), String> {
-        validate_fields(id, display_name)?;
-        let duplicate = self
-            .rows(
-                &[
-                    CatalogProvider::Anthropic,
-                    CatalogProvider::Openai,
-                    CatalogProvider::Google,
-                ],
-                true,
-            )
-            .into_iter()
-            .find(|row| {
-                let is_original = row.provider == original.provider
-                    && same_row_id(&row.id, &original.id);
-                !is_original
-                    && row.provider == provider
-                    && same_model_id(provider, &row.id, id)
-            });
-        if let Some(existing) = duplicate {
-            return Err(duplicate_error(&existing));
-        }
-        if original.builtin {
-            if original.provider != provider || !same_row_id(&original.id, id) {
-                self.hide_builtin(original.provider, &original.id);
-            }
-            self.upsert_user(provider, id, display_name, auth_route);
-        } else if let Some(model) = self.overlay.models.iter_mut().find(|model| {
-            model.provider == original.provider && same_row_id(&model.id, &original.id)
-        }) {
-            model.provider = provider;
-            model.id = id.trim().to_string();
-            model.display_name = display_name.trim().to_string();
-            model.auth_route = auth_route;
-        }
-        self.persist().map_err(|error| error.to_string())
-    }
-
-    pub fn delete_or_hide(&mut self, row: &CatalogRow) -> Result<(), String> {
-        if row.builtin {
-            self.hide_builtin(row.provider, &row.id);
-        } else {
-            self.overlay.models.retain(|model| {
-                model.provider != row.provider || !same_row_id(&model.id, &row.id)
-            });
-        }
-        self.persist().map_err(|error| error.to_string())
-    }
-
-    pub fn restore(&mut self, row: &CatalogRow) -> Result<(), String> {
-        self.overlay.hidden.retain(|key| {
-            key.provider != row.provider || !same_row_id(&key.id, &row.id)
-        });
-        self.persist().map_err(|error| error.to_string())
-    }
-
-    fn upsert_user(
-        &mut self,
-        provider: CatalogProvider,
-        id: &str,
-        display_name: &str,
-        auth_route: AuthRoute,
-    ) {
-        if let Some(model) = self.overlay.models.iter_mut().find(|model| {
-            model.provider == provider && same_row_id(&model.id, id)
-        }) {
-            model.display_name = display_name.trim().to_string();
-            model.auth_route = auth_route;
-        } else {
-            self.overlay.models.push(UserModel {
-                provider,
-                id: id.trim().to_string(),
-                display_name: display_name.trim().to_string(),
-                auth_route,
-                wire: None,
-            });
-        }
-    }
-
-    fn hide_builtin(&mut self, provider: CatalogProvider, id: &str) {
-        if !self.is_hidden(provider, id) {
-            self.overlay.hidden.push(ModelKey {
-                provider,
-                id: id.trim().to_string(),
-            });
-        }
-    }
-
     /// Hidden by any name for the same model: a `hidden` entry written when
     /// rows were listed by alias (`fable`) still hides the canonical row.
     fn is_hidden(&self, provider: CatalogProvider, id: &str) -> bool {
@@ -606,52 +440,6 @@ impl ModelCatalog {
             .iter()
             .any(|key| key.provider == provider && same_model_id(provider, &key.id, id))
     }
-
-    /// Write the overlay to the catalog file. An overlay read from the legacy
-    /// settings key lands here whole, which is the migration: from now on the
-    /// file exists and the key is not read.
-    fn persist(&mut self) -> io::Result<()> {
-        let _lock = SettingsFileLock::acquire(&self.catalog_path)?;
-        let rendered = serde_json::to_string_pretty(&self.overlay).map_err(io::Error::other)?;
-        crate::file_ops::replace_file_atomic(&self.catalog_path, format!("{rendered}\n").as_bytes())?;
-        self.source = OverlaySource::File;
-        Ok(())
-    }
-}
-
-/// The inline form error for an ID that another row already resolves to.
-///
-/// Names the offending row instead of a bare "already exists": the collision is
-/// on the *canonical* id, so an alias row (`opus` → `claude-opus-5`) blocks its
-/// own canonical id and the bare message read as a dead end. A hidden row is
-/// invisible in the list, so say so — restoring it is the fix, not renaming.
-fn duplicate_error(existing: &CatalogRow) -> String {
-    let hint = if existing.hidden {
-        " — hidden, press r to restore"
-    } else {
-        " — edit that row instead"
-    };
-    format!(
-        "Already provided by \"{}\" (id `{}`){hint}",
-        existing.display_name, existing.id
-    )
-}
-
-fn validate_fields(id: &str, display_name: &str) -> Result<(), String> {
-    let id = id.trim();
-    if id.is_empty() {
-        return Err("Model ID cannot be empty".to_string());
-    }
-    if id.chars().any(char::is_control) {
-        return Err("Model ID cannot contain control characters".to_string());
-    }
-    if display_name.trim().is_empty() {
-        return Err("Display name cannot be empty".to_string());
-    }
-    if display_name.chars().any(char::is_control) {
-        return Err("Display name cannot contain control characters".to_string());
-    }
-    Ok(())
 }
 
 fn invalid_data(path: &Path, detail: std::fmt::Arguments<'_>) -> io::Error {
@@ -659,7 +447,7 @@ fn invalid_data(path: &Path, detail: std::fmt::Arguments<'_>) -> io::Error {
 }
 
 /// The catalog file's overlay; `None` when the file does not exist, which is
-/// what sends the reader to the legacy settings key. An empty file is a file:
+/// what sends the reader to the settings key. An empty file is a file:
 /// it declares nothing and still supersedes the key.
 fn read_overlay_file(path: &Path) -> io::Result<Option<Overlay>> {
     match fs::read_to_string(path) {
@@ -675,7 +463,7 @@ fn read_overlay_file(path: &Path) -> io::Result<Option<Overlay>> {
 fn read_settings(path: &Path) -> io::Result<Map<String, Value>> {
     match fs::read_to_string(path) {
         Ok(text) if text.trim().is_empty() => Ok(Map::new()),
-        Ok(text) => serde_json::from_str::<Value>(&text)
+        Ok(text) => core_types::json::settings_value(&text)
             .map_err(|error| invalid_data(path, format_args!("{error}")))?
             .as_object()
             .cloned()
@@ -772,12 +560,12 @@ mod tests {
         assert!(!tag.contains(':'), "a Windows file name cannot hold `:`: {tag}");
     }
 
-    /// A settings-declared model carries the ids its provider serves it under,
-    /// and those survive a round trip through the file — this is what lets a
-    /// model the binary predates be reachable without a rebuild.
+    /// A settings-declared model carries the ids its provider serves it under —
+    /// this is what lets a model the binary predates be reachable without a
+    /// rebuild.
     #[test]
-    fn a_declared_wire_mapping_round_trips_and_publishes() {
-        let home = home("wire-round-trip");
+    fn a_declared_wire_mapping_is_published() {
+        let home = home("wire-published");
         fs::write(
             home.join(SETTINGS_FILE),
             r#"{"modelCatalog":{"models":[
@@ -788,34 +576,13 @@ mod tests {
         )
         .unwrap();
 
-        let mut catalog = ModelCatalog::load_from_home(&home).unwrap();
+        let catalog = ModelCatalog::load_from_home(&home).unwrap();
         let published: Value =
             serde_json::from_str(&catalog.catalog_overlay_json().expect("declared")).unwrap();
         let models = published["models"].as_array().unwrap();
         assert_eq!(models.len(), 1, "only declaring models are published");
         assert_eq!(models[0]["ids"][0], "gemini-3.7-flash");
         assert_eq!(models[0]["wire"]["high"], "gemini-3.7-flash-high");
-
-        // Renaming through the picker must not drop the declaration: the row
-        // would keep its name and quietly go back to being served under its own
-        // id, which is the silent-substitution failure this whole path exists
-        // to remove.
-        let row = catalog
-            .rows(&[CatalogProvider::Google], false)
-            .into_iter()
-            .find(|row| row.id == "gemini-3.7-flash")
-            .expect("row");
-        catalog
-            .edit(&row, CatalogProvider::Google, "gemini-3.7-flash", "Flash 3.7")
-            .unwrap();
-        let reloaded = ModelCatalog::load_from_home(&home).unwrap();
-        let published: Value =
-            serde_json::from_str(&reloaded.catalog_overlay_json().expect("still declared")).unwrap();
-        assert_eq!(
-            published["models"][0]["wire"]["low"],
-            "gemini-3.7-flash-low",
-            "an edit preserves the served ids"
-        );
 
         let _ = fs::remove_dir_all(&home);
     }
@@ -863,8 +630,8 @@ mod tests {
     }
 
     /// The catalog file is the overlay's home: while it exists, the settings
-    /// key is not read at all — a stale copy the migration left behind cannot
-    /// resurrect a row the file dropped.
+    /// key is not read at all — a stale copy there cannot resurrect a row the
+    /// file dropped.
     #[test]
     fn the_catalog_file_supersedes_the_settings_key() {
         let home = home("file-first");
@@ -887,33 +654,23 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// A settings-only overlay keeps working, reading never creates the file,
-    /// and the first edit moves the overlay into the file whole. settings.json
-    /// is read-only compat from then on: not a byte of it changes.
+    /// A settings-only overlay is read where it stands, and reading never
+    /// creates the file.
     #[test]
-    fn the_first_edit_moves_a_legacy_settings_overlay_into_the_file() {
-        let home = home("legacy-migrates");
-        let settings = r#"{"theme":"dark","modelCatalog":{"models":[{"provider":"openai","id":"from-settings","displayName":"From Settings"}]}}"#;
-        fs::write(home.join(SETTINGS_FILE), settings).unwrap();
-
-        let mut catalog = ModelCatalog::load_from_home(&home).unwrap();
+    fn a_settings_overlay_is_read_where_it_stands() {
+        let (home, catalog) = declared(
+            "settings-only",
+            r#"{"models":[{"provider":"openai","id":"from-settings","displayName":"From Settings"}]}"#,
+        );
         assert_eq!(catalog.source(), OverlaySource::Settings);
+        assert_eq!(overlay_ids(&catalog), ["from-settings"]);
         assert!(!catalog.settings_key_superseded());
         assert!(!home.join(CATALOG_FILE).exists(), "reading never creates the file");
-
-        catalog.add(CatalogProvider::Openai, "added-later", "Added Later").unwrap();
-        assert_eq!(catalog.source(), OverlaySource::File);
-        assert_eq!(fs::read_to_string(home.join(SETTINGS_FILE)).unwrap(), settings);
-
-        let reloaded = ModelCatalog::load_from_home(&home).unwrap();
-        assert_eq!(reloaded.source(), OverlaySource::File);
-        assert_eq!(overlay_ids(&reloaded), ["from-settings", "added-later"]);
-        assert!(reloaded.settings_key_superseded());
         let _ = fs::remove_dir_all(&home);
     }
 
     /// An empty file is a file: it declares nothing and still supersedes the
-    /// key, so "delete every row" cannot fall back to the legacy copy.
+    /// key, so a file emptied of its rows cannot fall back to the settings copy.
     #[test]
     fn an_empty_catalog_file_still_supersedes_the_settings_key() {
         let home = home("empty-file");
@@ -956,84 +713,34 @@ mod tests {
         home
     }
 
-    #[test]
-    fn overlay_add_edit_hide_restore_round_trips_without_touching_other_settings() {
-        let home = home("roundtrip");
-        fs::write(home.join(SETTINGS_FILE), r#"{"theme":"dark"}"#).unwrap();
-        let mut catalog = ModelCatalog::load_from_home(&home).unwrap();
-        catalog.add(CatalogProvider::Google, "gemini-4.0-flash", "Gemini 4.0 Flash").unwrap();
-        let user = catalog.rows(&[CatalogProvider::Google], false).into_iter().find(|row| row.id == "gemini-4.0-flash").unwrap();
-        catalog.edit(&user, CatalogProvider::Google, "gemini-4.0-flash", "Future Flash").unwrap();
-        catalog.delete_or_hide(&CatalogRow { provider: CatalogProvider::Google, id: "gemini-3.5-flash".into(), display_name: "Gemini 3.5 Flash".into(), auth_route: AuthRoute::Auto, builtin: true, hidden: false, discovered: false }).unwrap();
-        let loaded = ModelCatalog::load_from_home(&home).unwrap();
-        assert!(!loaded.rows(&[CatalogProvider::Google], false).iter().any(|row| row.id == "gemini-3.5-flash"));
-        assert_eq!(loaded.provider_for_model("gemini-4.0-flash"), Some(ProviderKind::Google));
-        let hidden = loaded.rows(&[CatalogProvider::Google], true).into_iter().find(|row| row.id == "gemini-3.5-flash").unwrap();
-        let mut loaded = loaded;
-        loaded.restore(&hidden).unwrap();
-        assert!(loaded.rows(&[CatalogProvider::Google], false).iter().any(|row| row.id == "gemini-3.5-flash"));
-        let root: Value = serde_json::from_str(&fs::read_to_string(home.join(SETTINGS_FILE)).unwrap()).unwrap();
-        assert_eq!(root["theme"], "dark");
-        let _ = fs::remove_dir_all(&home);
+    /// The catalog of a fresh home whose settings declare `overlay`.
+    fn declared(name: &str, overlay: &str) -> (PathBuf, ModelCatalog) {
+        let home = home(name);
+        fs::write(home.join(SETTINGS_FILE), format!(r#"{{"modelCatalog":{overlay}}}"#)).unwrap();
+        let catalog = ModelCatalog::load_from_home(&home).unwrap();
+        (home, catalog)
     }
 
+    /// A row that names no `authRoute` keeps its login, a shipped row nothing
+    /// declares is automatic, and a declared route holds for a shipped row,
+    /// hidden or not.
     #[test]
-    fn auth_route_migrates_legacy_rows_and_survives_builtin_hide_restore() {
-        let home = home("auth-route");
-        fs::write(
-            home.join(SETTINGS_FILE),
-            r#"{"modelCatalog":{"models":[{"provider":"google","id":"gemini-legacy-flash","displayName":"Legacy Flash"}]}}"#,
-        )
-        .unwrap();
-
-        let mut catalog = ModelCatalog::load_from_home(&home).unwrap();
-        let legacy = catalog
-            .rows(&[CatalogProvider::Google], false)
-            .into_iter()
-            .find(|row| row.id == "gemini-legacy-flash")
-            .unwrap();
-        assert_eq!(legacy.auth_route, AuthRoute::OAuth);
-        let builtin = catalog
-            .rows(&[CatalogProvider::Google], false)
-            .into_iter()
-            .find(|row| row.id == "gemini-3.5-flash")
-            .unwrap();
-        assert_eq!(builtin.auth_route, AuthRoute::Auto);
-
-        catalog
-            .edit_with_auth_route(
-                &builtin,
-                builtin.provider,
-                &builtin.id,
-                &builtin.display_name,
-                AuthRoute::ApiKey,
-            )
-            .unwrap();
-        let overridden = catalog
-            .rows(&[CatalogProvider::Google], false)
-            .into_iter()
-            .find(|row| row.id == "gemini-3.5-flash")
-            .unwrap();
-        assert_eq!(overridden.auth_route, AuthRoute::ApiKey);
-        catalog.delete_or_hide(&overridden).unwrap();
-        let hidden = catalog
-            .rows(&[CatalogProvider::Google], true)
-            .into_iter()
-            .find(|row| row.id == "gemini-3.5-flash")
-            .unwrap();
-        assert!(hidden.hidden);
-        assert_eq!(hidden.auth_route, AuthRoute::ApiKey);
-        catalog.restore(&hidden).unwrap();
-
-        let loaded = ModelCatalog::load_from_home(&home).unwrap();
-        let restored = loaded
-            .rows(&[CatalogProvider::Google], false)
-            .into_iter()
-            .find(|row| row.id == "gemini-3.5-flash")
-            .unwrap();
-        assert_eq!(restored.auth_route, AuthRoute::ApiKey);
-        let root: Value = serde_json::from_str(&fs::read_to_string(home.join(CATALOG_FILE)).unwrap()).unwrap();
-        assert_eq!(root["models"][1]["authRoute"], "api-key");
+    fn a_declared_auth_route_holds_for_shipped_and_hidden_rows() {
+        let (home, catalog) = declared(
+            "auth-route",
+            r#"{"models":[
+                {"provider":"google","id":"gemini-legacy-flash","displayName":"Legacy Flash"},
+                {"provider":"google","id":"gemini-3.5-flash","displayName":"Gemini 3.5 Flash","authRoute":"api-key"},
+                {"provider":"google","id":"gemini-3.6-flash","displayName":"Gemini 3.6 Flash","authRoute":"api-key"}
+            ],"hidden":[{"provider":"google","id":"gemini-3.6-flash"}]}"#,
+        );
+        let rows = catalog.rows(&[CatalogProvider::Google], true);
+        let row = |id: &str| rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row("gemini-legacy-flash").auth_route, AuthRoute::OAuth);
+        assert_eq!(row("gemini-3.1-pro-preview").auth_route, AuthRoute::Auto);
+        assert_eq!(row("gemini-3.5-flash").auth_route, AuthRoute::ApiKey);
+        assert!(row("gemini-3.6-flash").hidden);
+        assert_eq!(row("gemini-3.6-flash").auth_route, AuthRoute::ApiKey);
         let _ = fs::remove_dir_all(&home);
     }
 
@@ -1060,88 +767,37 @@ mod tests {
     }
 
     #[test]
-    fn editing_builtin_to_future_id_persists_replacement_and_reversible_tombstone() {
-        let home = home("builtin-edit");
-        let mut catalog = ModelCatalog::load_from_home(&home).unwrap();
-        let builtin = catalog
-            .rows(&[CatalogProvider::Google], false)
-            .into_iter()
-            .find(|row| row.id == "gemini-3.5-flash")
-            .unwrap();
-
-        catalog
-            .edit(&builtin, CatalogProvider::Google, "gemini-4.0-flash", "Gemini 4.0 Flash")
-            .unwrap();
-
-        let loaded = ModelCatalog::load_from_home(&home).unwrap();
-        let visible = loaded.rows(&[CatalogProvider::Google], false);
-        assert!(!visible.iter().any(|row| row.id == "gemini-3.5-flash"));
-        assert!(visible.iter().any(|row| !row.builtin && row.id == "gemini-4.0-flash"));
-        let hidden = loaded
-            .rows(&[CatalogProvider::Google], true)
-            .into_iter()
-            .find(|row| row.id == "gemini-3.5-flash")
-            .unwrap();
-        assert!(hidden.hidden);
-        let mut loaded = loaded;
-        loaded.restore(&hidden).unwrap();
-        assert!(loaded.rows(&[CatalogProvider::Google], false).iter().any(|row| row.id == "gemini-3.5-flash"));
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    #[test]
     fn same_id_builtin_override_can_be_hidden_and_is_excluded_from_smart() {
-        let home = home("override-hide");
-        let mut catalog = ModelCatalog::load_from_home(&home).unwrap();
-        let builtin = catalog.rows(&[CatalogProvider::Google], false).into_iter()
-            .find(|row| row.id == "gemini-3.5-flash").unwrap();
-        catalog.edit(&builtin, CatalogProvider::Google, "gemini-3.5-flash", "Preferred Flash").unwrap();
-        let overridden = catalog.rows(&[CatalogProvider::Google], false).into_iter()
-            .find(|row| row.id == "gemini-3.5-flash").unwrap();
-        assert_eq!(overridden.display_name, "Preferred Flash");
-        catalog.delete_or_hide(&overridden).unwrap();
-        assert!(!catalog.rows(&[CatalogProvider::Google], false).iter().any(|row| row.id == "gemini-3.5-flash"));
+        const PREFERRED: &str = r#""models":[{"provider":"google","id":"gemini-3.5-flash","displayName":"Preferred Flash"}]"#;
+        let shown = |catalog: &ModelCatalog| {
+            catalog.rows(&[CatalogProvider::Google], false).into_iter().find(|row| row.id == "gemini-3.5-flash")
+        };
+        let (home, catalog) = declared("override", &format!("{{{PREFERRED}}}"));
+        assert_eq!(shown(&catalog).unwrap().display_name, "Preferred Flash");
+        let _ = fs::remove_dir_all(&home);
+
+        let hidden = format!(r#"{{{PREFERRED},"hidden":[{{"provider":"google","id":"gemini-3.5-flash"}}]}}"#);
+        let (home, catalog) = declared("override-hide", &hidden);
+        assert!(shown(&catalog).is_none());
         assert!(catalog.builtin_hidden(ProviderKind::Google, "gemini-3.5-flash"));
         let _ = fs::remove_dir_all(&home);
     }
 
+    /// One id under two providers names neither by itself; `<provider>/<id>`
+    /// does.
     #[test]
-    fn validation_rejects_empty_control_and_duplicate_ids() {
-        let home = home("validation");
-        let mut catalog = ModelCatalog::load_from_home(&home).unwrap();
-        assert!(catalog.add(CatalogProvider::Google, "", "Empty").is_err());
-        assert!(catalog.add(CatalogProvider::Google, "bad\nid", "Bad").is_err());
-        assert!(catalog.add(CatalogProvider::Google, "gemini-3.5-flash", "Duplicate").is_err());
-        assert!(catalog.add(CatalogProvider::Google, "gemini-flash", "Alias duplicate").is_err());
-        catalog
-            .add(CatalogProvider::Openai, "gemini-3.5-flash", "Provider-qualified")
-            .unwrap();
-        catalog
-            .add(CatalogProvider::Google, "shared-future-id", "Google Shared")
-            .unwrap();
-        catalog
-            .add(CatalogProvider::Openai, "shared-future-id", "OpenAI Shared")
-            .unwrap();
-        assert_eq!(
-            catalog.selection_token(CatalogProvider::Google, "shared-future-id"),
-            "google/shared-future-id"
+    fn an_id_two_providers_carry_needs_its_provider() {
+        let (home, catalog) = declared(
+            "shared-id",
+            r#"{"models":[
+                {"provider":"openai","id":"gemini-3.5-flash","displayName":"Provider-qualified"},
+                {"provider":"google","id":"shared-future-id","displayName":"Google Shared"},
+                {"provider":"openai","id":"shared-future-id","displayName":"OpenAI Shared"}
+            ]}"#,
         );
-        assert_eq!(
-            catalog.provider_for_model("google/shared-future-id"),
-            Some(ProviderKind::Google)
-        );
-        assert_eq!(
-            catalog.provider_for_model("openai/shared-future-id"),
-            Some(ProviderKind::OpenAi)
-        );
-        assert_eq!(
-            catalog.selection_token(CatalogProvider::Google, "gemini-3.5-flash"),
-            "google/gemini-3.5-flash"
-        );
-        assert_eq!(
-            catalog.selection_token(CatalogProvider::Openai, "gemini-3.5-flash"),
-            "openai/gemini-3.5-flash"
-        );
+        assert_eq!(catalog.provider_for_model("shared-future-id"), None);
+        assert_eq!(catalog.provider_for_model("google/shared-future-id"), Some(ProviderKind::Google));
+        assert_eq!(catalog.provider_for_model("openai/shared-future-id"), Some(ProviderKind::OpenAi));
         assert_eq!(catalog.provider_for_model("gemini-3.5-flash"), None);
         let _ = fs::remove_dir_all(&home);
     }
@@ -1190,71 +846,29 @@ mod tests {
         let _ = fs::remove_dir_all(&home);
     }
 
-    /// Hiding the `opus` alias row hides the canonical for the smart router, and
-    /// restoring it brings it back. Anthropic ships one row per distinct model,
-    /// so the alias row IS the canonical's only representation — the former
-    /// `opus`/`opus[1m]` pair was the same model listed twice.
+    /// Hiding `opus` hides the canonical row for the smart router. Anthropic
+    /// ships one row per distinct model, so that row is the only one the alias
+    /// has — the former `opus`/`opus[1m]` pair was the same model listed twice.
     #[test]
-    fn hiding_the_opus_alias_hides_its_canonical_and_restore_brings_it_back() {
-        let home = home("alias-hide");
-        let mut catalog = ModelCatalog::load_from_home(&home).unwrap();
+    fn hiding_the_opus_alias_hides_its_canonical() {
+        let empty = home("alias-shown");
+        let catalog = ModelCatalog::load_from_home(&empty).unwrap();
         let rows = catalog.rows(&[CatalogProvider::Anthropic], false);
         assert!(
             !rows.iter().any(|row| row.id == "opus[1m]"),
             "the 1M label alias must not be a duplicate catalog row"
         );
         assert!(!catalog.builtin_hidden(ProviderKind::Anthropic, "claude-opus-5"));
-
-        let opus = rows.into_iter().find(|row| row.id == "claude-opus-5").unwrap();
+        let opus = rows.iter().find(|row| row.id == "claude-opus-5").unwrap();
         assert_eq!(opus.display_name, "Opus 5", "the name is derived from the id");
-        catalog.delete_or_hide(&opus).unwrap();
+        let _ = fs::remove_dir_all(&empty);
 
+        let (home, catalog) = declared("alias-hide", r#"{"hidden":[{"provider":"anthropic","id":"opus"}]}"#);
         let visible = catalog.rows(&[CatalogProvider::Anthropic], false);
         assert!(!visible.iter().any(|row| row.id == "claude-opus-5"));
         assert!(catalog.builtin_hidden(ProviderKind::Anthropic, "claude-opus-5"));
         // A sibling canonical is unaffected by hiding Opus.
         assert!(visible.iter().any(|row| row.id == "claude-fable-5-1"));
-
-        let hidden = catalog
-            .rows(&[CatalogProvider::Anthropic], true)
-            .into_iter()
-            .find(|row| row.id == "claude-opus-5")
-            .unwrap();
-        catalog.restore(&hidden).unwrap();
-        assert!(!catalog.builtin_hidden(ProviderKind::Anthropic, "claude-opus-5"));
-        let _ = fs::remove_dir_all(&home);
-    }
-
-    /// The duplicate-ID error names the row that already covers the id, so the
-    /// user can act on it instead of hitting a bare "already exists" dead end.
-    #[test]
-    fn duplicate_id_error_names_the_conflicting_row() {
-        let home = home("dup-msg");
-        let mut catalog = ModelCatalog::load_from_home(&home).unwrap();
-        // `claude-opus-5` is what the built-in `opus` row resolves to.
-        let error = catalog
-            .add(CatalogProvider::Anthropic, "claude-opus-5", "Opus 5")
-            .expect_err("canonical of an existing alias row must collide");
-        assert!(error.contains("Opus 5"), "{error}");
-        assert!(error.contains("opus"), "{error}");
-        assert!(error.contains("edit that row"), "{error}");
-
-        // Hidden rows are invisible in the picker, so the error must say so.
-        let opus = catalog
-            .rows(&[CatalogProvider::Anthropic], false)
-            .into_iter()
-            .find(|row| row.id == "claude-opus-5")
-            .unwrap();
-        catalog.delete_or_hide(&opus).unwrap();
-        let error = catalog
-            .add(CatalogProvider::Anthropic, "opus", "My Opus")
-            .expect_err("hidden built-in still owns the id");
-        assert!(error.contains("hidden"), "{error}");
-
-        // A genuinely new id still lands.
-        catalog
-            .add(CatalogProvider::Anthropic, "claude-opus-4-6", "Opus 4.6")
-            .expect("unregistered older Opus is not a duplicate");
         let _ = fs::remove_dir_all(&home);
     }
 }

@@ -255,6 +255,47 @@ fn graph_worktree_creation_failure_never_falls_back_to_a_shared_spawn() {
 }
 
 #[test]
+fn a_graph_that_stops_at_a_conflict_names_the_worktree_that_holds_the_work() {
+    use crate::workflow_tools::worktree::{WorktreeGuard, WorktreeProvider};
+
+    struct Held(std::path::PathBuf);
+
+    impl WorktreeGuard for Held {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn collect_patch(&self) -> Result<Option<String>, String> {
+            Ok(Some("patch".to_string()))
+        }
+    }
+
+    struct Conflicts;
+
+    impl WorktreeProvider for Conflicts {
+        fn create(&self, _label: &str) -> Result<Box<dyn WorktreeGuard>, String> {
+            Ok(Box::new(Held("held-work".into())))
+        }
+
+        fn apply_patch(&self, _patch: &str) -> Result<(), String> {
+            Err("conflict".to_string())
+        }
+    }
+
+    let mut value = two_agents();
+    value["isolation"] = json!("worktree");
+    value["apply"] = json!("sequential");
+    let store = MemoryStore::default();
+    let opts = options(&store).with_worktree(&Conflicts);
+
+    let report = engine::run(&workflow(value), &Value::Null, &mut Backend::default(), &opts);
+
+    assert_eq!(report.status, "blocked");
+    assert_eq!(report.agents_spawned, 1);
+    assert!(report.notes.iter().any(|note| note.contains("held-work")), "notes: {:?}", report.notes);
+}
+
+#[test]
 fn structured_branch_runs_only_its_selected_successor() {
     let workflow = workflow(json!({
         "name": "route", "mode": "graph",
@@ -424,7 +465,7 @@ fn unavailable_check_is_not_a_quality_failure_that_enters_repair() {
 }
 
 #[test]
-fn stopped_or_still_live_workers_never_retry_or_take_an_error_edge() {
+fn stopped_or_unfinished_workers_never_retry_or_take_an_error_edge() {
     let workflow = workflow(json!({
         "name":"uncertain-agent", "mode":"graph",
         "phases":[{"id":"work", "prompt":"Work"}],
@@ -437,7 +478,6 @@ fn stopped_or_still_live_workers_never_retry_or_take_an_error_edge() {
     for reply in [
         Reply { status:"stopped", error:Some(engine::PHASE_TIMEOUT_STOP_ERROR.to_string()), ..Reply::default() },
         Reply { status:"still_running", ..Reply::default() },
-        Reply { live:true, ..Reply::default() },
     ] {
         let store = MemoryStore::default();
         let mut backend = Backend { fallback:reply, ..Backend::default() };
@@ -446,6 +486,30 @@ fn stopped_or_still_live_workers_never_retry_or_take_an_error_edge() {
         assert_eq!(backend.prompts.len(), 1, "only the explicit graph may repeat work");
         assert_eq!(store.snapshot()["in_flight"], true);
     }
+}
+
+/// A worker leaves the registry only after it has published its end, so a node
+/// can be read while its worker still counts as live. The end it reported holds.
+#[test]
+fn a_node_whose_worker_still_records_is_finished() {
+    let workflow = workflow(json!({
+        "name":"finished-agent", "mode":"graph",
+        "phases":[{"id":"work", "prompt":"Work"}],
+        "graph":{"entry":"work", "max_steps":3, "nodes":[
+            {"kind":"agent", "id":"work", "phase":"work", "next":"done", "on_error":"recover"},
+            {"kind":"agent", "id":"recover", "phase":"work", "next":"done"},
+            {"kind":"end", "id":"done", "status":"completed"}
+        ]}
+    }));
+    let store = MemoryStore::default();
+    let mut backend = Backend {
+        replies: VecDeque::from([Reply { status:"failed", live:true, ..Reply::default() }]),
+        fallback: Reply { live:true, ..Reply::default() },
+        ..Backend::default()
+    };
+    let report = engine::run(&workflow, &Value::Null, &mut backend, &options(&store));
+    assert_eq!(report.status, "completed", "{:?}", report.notes);
+    assert_eq!(backend.prompts.len(), 2, "the failed node took its error edge");
 }
 
 #[test]

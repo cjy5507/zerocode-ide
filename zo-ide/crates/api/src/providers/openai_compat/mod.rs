@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
 use super::endpoint_capabilities::{self, ReasoningAnswer};
@@ -105,7 +105,7 @@ pub struct OpenAiCompatConfig {
     /// `gpt-5`). That id test cannot recognize a third-party reasoning model
     /// served through a gateway (`kimi-*`, `deepseek-r*`, `glm-*`, a gateway
     /// alias like `default`), so those requests silently shipped with NO effort
-    /// field at all — `/effort` was inert for them, dynamic band included.
+    /// field at all — `/effort` was inert for them.
     /// Custom providers opt in via
     /// `CustomProviderConfig::supports_reasoning_effort`; it stays off by
     /// default because a non-reasoning endpoint 400s on the unknown field.
@@ -366,10 +366,10 @@ pub struct CustomProviderConfig {
     /// Zo recognizes OpenAI's own reasoning families by model id, but a
     /// third-party reasoning model reached through a gateway (`kimi-*`,
     /// `deepseek-r*`, `glm-*`, or a gateway alias such as `default`) matches no
-    /// such id, so its requests carried no effort field and `/effort` — the
-    /// Smart dynamic band included — had no effect on them. Set this `true` for
-    /// an endpoint whose models do take `reasoning_effort`. Left `false` (the
-    /// default) for endpoints that would 400 on the unknown field.
+    /// such id, so its requests carried no effort field and `/effort` had
+    /// no effect on them. Set this `true` for an endpoint whose models do take
+    /// `reasoning_effort`. Left `false` (the default) for endpoints that would
+    /// 400 on the unknown field.
     #[serde(default)]
     pub supports_reasoning_effort: bool,
 }
@@ -870,20 +870,35 @@ impl OpenAiCompatClient {
                 Err(error) => return Err(error),
             };
 
-            if attempts > self.max_retries {
+            let Some(wait) = self.wait_before_retry(attempts, &retryable_error)? else {
                 break retryable_error;
-            }
-
-            tokio::time::sleep(super::retry_backoff::spread_backoff(
-                self.backoff_for_attempt(attempts)?,
-            ))
-            .await;
+            };
+            tokio::time::sleep(wait).await;
         };
 
         Err(ApiError::RetriesExhausted {
             attempts,
             last_error: Box::new(last_error),
         })
+    }
+
+    /// How long to wait after attempt number `attempts`, or `None` to make no
+    /// other. The wait the server asked for is kept as far as these retries
+    /// reach. A capacity refusal that asks for more goes up at once, with the
+    /// wait on it: the turn can wait it out or change model, this can only
+    /// ask again.
+    fn wait_before_retry(
+        &self,
+        attempts: u32,
+        error: &ApiError,
+    ) -> Result<Option<Duration>, ApiError> {
+        let reach = self.max_backoff * (self.max_retries + 1);
+        let asked = error.retry_after().unwrap_or_default();
+        if attempts > self.max_retries || (error.is_rate_limit() && asked > reach) {
+            return Ok(None);
+        }
+        let own = super::retry_backoff::spread_backoff(self.backoff_for_attempt(attempts)?);
+        Ok(Some(own.max(asked.min(reach))))
     }
 
     /// A 401 from a router the window keeps a key for points at that key
@@ -912,10 +927,13 @@ impl OpenAiCompatClient {
     ) -> (String, Value) {
         let config = request_config_for_base_url(self.config(), &self.base_url);
         let (request_url, mut body) = match wire {
-            Wire::Chat => (
-                chat_completions_endpoint(&self.base_url),
-                build_chat_completion_request_with_answer(request, config, answer),
-            ),
+            Wire::Chat => {
+                let mut body = build_chat_completion_request_with_answer(request, config, answer);
+                if is_official_google_base_url(&self.base_url) {
+                    sign_google_tool_calls(&mut body, &request.messages);
+                }
+                (chat_completions_endpoint(&self.base_url), body)
+            }
             Wire::Responses => (
                 responses_wire::responses_endpoint(&self.base_url),
                 responses_wire::api_responses_body(request, config, &self.base_url, request.stream),
@@ -1305,7 +1323,7 @@ impl OpenAiSseParser {
 /// Content-block index reserved for the coalesced reasoning/thinking block
 /// (`reasoning_content` from DeepSeek-reasoner and other OpenAI-compatible
 /// reasoners). `u32::MAX` so it never collides with the answer-text block
-/// (index 0) or tool-call blocks (`openai_index + 1`).
+/// (index 0) or tool-call blocks (`slot + 1`).
 const OPENAI_REASONING_BLOCK_INDEX: u32 = u32::MAX;
 
 #[allow(clippy::struct_excessive_bools)]
@@ -1434,7 +1452,9 @@ impl StreamState {
             }
 
             for tool_call in choice.delta.tool_calls {
-                let state = self.tool_calls.entry(tool_call.index).or_default();
+                let slot = self.tool_slot(&tool_call);
+                let state = self.tool_calls.entry(slot).or_default();
+                state.slot = slot;
                 state.apply(tool_call);
                 let block_index = state.block_index();
                 if !state.started {
@@ -1472,6 +1492,29 @@ impl StreamState {
         }
 
         Ok(events)
+    }
+
+    /// The call a streamed piece belongs to. Most servers say so by `index`.
+    /// Google sends the calls of a group without one, and Ollama gives them all
+    /// the same, so a named piece with another `id` opens a call of its own.
+    /// Another `id` without a name does not: some servers make one up for every
+    /// piece. A piece that says neither goes to the newest call.
+    fn tool_slot(&self, piece: &DeltaToolCall) -> u32 {
+        let id = piece.id.as_deref().filter(|id| !id.is_empty());
+        let opens = id.is_some() && piece.function.name.as_deref().is_some_and(|name| !name.is_empty());
+        let mut calls = self
+            .tool_calls
+            .values()
+            .rev()
+            .filter(|call| piece.index.is_none() || call.index.is_none() || call.index == piece.index);
+        let named = calls.clone().find(|call| id.is_some() && call.id.as_deref() == id);
+        if let Some(call) = named.or_else(|| calls.find(|call| !opens || call.id.is_none())) {
+            return call.slot;
+        }
+        piece
+            .index
+            .filter(|index| !self.tool_calls.contains_key(index))
+            .unwrap_or_else(|| self.tool_calls.last_key_value().map_or(0, |(last, _)| last + 1))
     }
 
     fn finish(&mut self) -> Result<Vec<StreamEvent>, ApiError> {
@@ -1519,7 +1562,10 @@ impl StreamState {
                     ),
                     stop_sequence: None,
                     stop_details: None,
-                    thought_signature: None,
+                    thought_signature: self
+                        .tool_calls
+                        .first_key_value()
+                        .and_then(|(_, call)| call.thought_signature.clone()),
                     reasoning_replay: None,
                 },
                 usage: self.usage.unwrap_or(Usage {
@@ -1540,10 +1586,14 @@ impl StreamState {
 
 #[derive(Debug, Default)]
 struct ToolCallState {
-    openai_index: u32,
+    /// Its key in [`StreamState::tool_calls`].
+    slot: u32,
+    /// The `index` its pieces came with, when they had one.
+    index: Option<u32>,
     id: Option<String>,
     name: Option<String>,
     arguments: String,
+    thought_signature: Option<String>,
     emitted_len: usize,
     started: bool,
     stopped: bool,
@@ -1551,7 +1601,7 @@ struct ToolCallState {
 
 impl ToolCallState {
     fn apply(&mut self, tool_call: DeltaToolCall) {
-        self.openai_index = tool_call.index;
+        self.index = self.index.or(tool_call.index);
         if let Some(id) = tool_call.id {
             self.id = Some(id);
         }
@@ -1561,10 +1611,13 @@ impl ToolCallState {
         if let Some(arguments) = tool_call.function.arguments {
             self.arguments.push_str(&arguments);
         }
+        if let Some(signature) = google_thought_signature(tool_call.extra_content.as_ref()) {
+            self.thought_signature = Some(signature);
+        }
     }
 
     const fn block_index(&self) -> u32 {
-        self.openai_index + 1
+        self.slot + 1
     }
 
     #[allow(clippy::unnecessary_wraps)]
@@ -1575,7 +1628,7 @@ impl ToolCallState {
         let id = self
             .id
             .clone()
-            .unwrap_or_else(|| format!("tool_call_{}", self.openai_index));
+            .unwrap_or_else(|| format!("tool_call_{}", self.slot));
         Ok(Some(ContentBlockStartEvent {
             index: self.block_index(),
             content_block: OutputContentBlock::ToolUse {
@@ -1646,6 +1699,9 @@ struct ChatMessage {
 struct ResponseToolCall {
     id: String,
     function: ResponseToolFunction,
+    /// See [`google_thought_signature`].
+    #[serde(default)]
+    extra_content: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1731,11 +1787,14 @@ struct ChunkDelta {
 #[derive(Debug, Deserialize)]
 struct DeltaToolCall {
     #[serde(default)]
-    index: u32,
+    index: Option<u32>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     function: DeltaFunction,
+    /// See [`google_thought_signature`].
+    #[serde(default)]
+    extra_content: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1814,6 +1873,61 @@ fn is_official_openai_base_url(base_url: &str) -> bool {
     let trimmed = base_url.trim_end_matches('/');
     trimmed == DEFAULT_OPENAI_BASE_URL
         || trimmed == format!("{DEFAULT_OPENAI_BASE_URL}/chat/completions")
+}
+
+fn is_official_google_base_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim_end_matches('/');
+    trimmed.strip_suffix("/chat/completions").unwrap_or(trimmed) == DEFAULT_GOOGLE_BASE_URL
+}
+
+/// The value Google documents for a tool call its API did not write. It is a
+/// last resort there, so a call with a signature of its own never gets it.
+const SKIP_THOUGHT_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// The signature Google puts beside a tool call in this format:
+/// `extra_content.google.thought_signature`.
+fn google_thought_signature(extra_content: Option<&Value>) -> Option<String> {
+    extra_content?
+        .pointer("/google/thought_signature")?
+        .as_str()
+        .filter(|signature| !signature.is_empty())
+        .map(str::to_string)
+}
+
+/// Put each assistant message's thought signature back on its first tool call,
+/// the one of a parallel group that carries it. Google documents a 400 for a
+/// step of the current turn whose first call comes back without one, so a call
+/// another model made gets [`SKIP_THOUGHT_SIGNATURE`]. Older turns are written
+/// the same way: the bytes of a sent message do not change later.
+///
+/// A session of an older zo can hold the signatures of a parallel group as one
+/// JSON list. That is no signature Google wrote, so it counts as none.
+fn sign_google_tool_calls(body: &mut Value, messages: &[InputMessage]) {
+    // An assistant message has `tool_calls` in the body exactly when it holds a
+    // tool use here, and the order is the same (`translate_message`).
+    let signatures = messages
+        .iter()
+        .filter(|message| {
+            message.role == "assistant"
+                && message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, InputContentBlock::ToolUse { .. }))
+        })
+        .map(|message| {
+            let stored = message.thought_signature.as_deref();
+            stored.filter(|signature| !signature.starts_with('['))
+        });
+    let first_calls = body["messages"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message.pointer_mut("/tool_calls/0"));
+    for (call, signature) in first_calls.zip(signatures) {
+        call["extra_content"] = json!({
+            "google": { "thought_signature": signature.unwrap_or(SKIP_THOUGHT_SIGNATURE) }
+        });
+    }
 }
 
 /// The `reasoning_effort` a gateway-served, non-OpenAI model gets when the
@@ -2037,7 +2151,7 @@ fn build_chat_completion_request_with_answer(request: &MessageRequest, mut confi
     // `max_tokens`), while carrying `reasoning_effort` is a capability an
     // operator can declare for a gateway-served reasoning model whose id Zo
     // cannot recognize. Conflating them dropped the effort field entirely for
-    // every custom provider — `/effort` and the Smart band silently no-op'd.
+    // every custom provider — `/effort` silently no-op'd.
     let is_openai_reasoning = is_reasoning_model(&request.model);
     if is_openai_reasoning {
         payload["max_completion_tokens"] = json!(request.max_tokens);
@@ -2048,21 +2162,7 @@ fn build_chat_completion_request_with_answer(request: &MessageRequest, mut confi
         // Priority: an explicit provider-neutral effort, else a legacy
         // thinking budget mapped to the model's effort tier.
         match request.reasoning_request() {
-            // Same dynamic-band handling as the chatgpt_backend Responses
-            // path (`resolve_effort_band` BEFORE `gpt_for_model`) — a sol
-            // reached through an API-key/custom OpenAI-compatible provider
-            // must not stay statically pinned while the ChatGPT-subscription
-            // path goes dynamic (the two-wire-path split-brain risk).
             ReasoningRequest::Effort(level) => {
-                let level = match request.effort_band_ceiling {
-                    Some(ceiling) => super::resolve_effort_band(
-                        level,
-                        ceiling,
-                        &request.model,
-                        super::band_difficulty_for_request(request),
-                    ),
-                    None => level,
-                };
                 payload["reasoning_effort"] = json!(
                     if is_openai_reasoning || super::is_openai_model(&request.model) {
                         level.gpt_for_model(&request.model)
@@ -2444,6 +2544,11 @@ fn normalize_response(
     if let Some(text) = choice.message.content.filter(|value| !value.is_empty()) {
         content.push(OutputContentBlock::Text { text });
     }
+    let thought_signature = choice
+        .message
+        .tool_calls
+        .first()
+        .and_then(|call| google_thought_signature(call.extra_content.as_ref()));
     for tool_call in choice.message.tool_calls {
         content.push(OutputContentBlock::ToolUse {
             id: tool_call.id,
@@ -2465,14 +2570,14 @@ fn normalize_response(
         stop_details: None,
         usage: response.usage.as_ref().map(OpenAiUsage::counted).unwrap_or_default(),
         request_id: None,
-        thought_signature: None,
+        thought_signature,
         reasoning_replay: None,
         context_management: None,
     })
 }
 
 fn parse_tool_arguments(arguments: &str) -> Value {
-    serde_json::from_str(arguments).unwrap_or_else(|_| json!({ "raw": arguments }))
+    core_types::tool_input::parse_tool_arguments(arguments).unwrap_or_else(|_| json!({ "raw": arguments }))
 }
 
 fn next_sse_frame(buffer: &mut Vec<u8>, scanned: &mut usize) -> Option<String> {
@@ -2621,37 +2726,11 @@ pub(super) struct ModelListEntry {
     pub(super) attributes: serde_json::Map<String, Value>,
 }
 
-/// List the model ids a running local OpenAI-compatible server advertises at
-/// `GET {base_url}/models`. Both Ollama (via its OpenAI-compat shim) and LM
-/// Studio answer with `{ "data": [ { "id": ... } ] }`. A short timeout keeps a
-/// not-running server from stalling the caller, and any failure (server down,
-/// non-2xx, bad JSON) yields an empty list rather than an error so callers
-/// degrade cleanly to "nothing discovered".
-pub async fn discover_models(base_url: &str) -> Vec<String> {
-    let endpoint = format!("{}/models", base_url.trim_end_matches('/'));
-    let Ok(response) = super::shared_http_client()
-        .get(&endpoint)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-    else {
-        return Vec::new();
-    };
-    if !response.status().is_success() {
-        return Vec::new();
-    }
-    match response.json::<ModelsListResponse>().await {
-        Ok(body) => {
-            super::custom_models::remember(base_url, &body.data);
-            body.data.into_iter().map(|entry| entry.id).collect()
-        }
-        Err(_) => Vec::new(),
-    }
-}
-
-/// Authenticated variant of [`discover_models`] for cloud OpenAI-compatible
-/// providers. Unlike the local-server helper, errors are returned so `/connect`
-/// can distinguish "key missing/invalid" from a successful connection.
+/// List the model ids an OpenAI-compatible server advertises at
+/// `GET {base_url}/models`, and remember what it says of each model.
+///
+/// # Errors
+/// The request failed, or the server refused it.
 pub async fn discover_models_with_bearer(
     base_url: &str,
     bearer: &str,
@@ -2692,12 +2771,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         return Ok(response);
     }
 
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(std::time::Duration::from_secs);
+    let retry_after = super::retry_headers::retry_after(response.headers(), SystemTime::now());
 
     let body = response.text().await.unwrap_or_default();
     let parsed_error = serde_json::from_str::<ErrorEnvelope>(&body).ok();

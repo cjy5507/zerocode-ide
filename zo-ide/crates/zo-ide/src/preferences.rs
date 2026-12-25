@@ -10,6 +10,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use core_types::json::settings_value;
 use serde_json::{Map, Value};
 
 use crate::effort::Effort;
@@ -130,8 +131,8 @@ pub fn preferences_path() -> PathBuf {
 /// Load the preferences from the canonical user settings file.
 ///
 /// A missing, malformed, or non-object document is intentionally treated as
-/// empty. Startup must retain its safe defaults when a settings file is
-/// damaged, and a later explicit choice can repair just the known fields.
+/// empty: startup keeps its safe defaults when a settings file is damaged.
+/// The writers here refuse such a file and leave it as it is.
 #[must_use]
 pub fn load() -> Preferences {
     load_from_path(&preferences_path())
@@ -152,7 +153,7 @@ pub fn load_from_path(path: &Path) -> Preferences {
     let Ok(contents) = fs::read_to_string(path) else {
         return Preferences::default();
     };
-    let Ok(value) = serde_json::from_str::<Value>(&contents) else {
+    let Ok(value) = settings_value(&contents) else {
         return Preferences::default();
     };
     let Some(object) = value.as_object() else {
@@ -210,16 +211,6 @@ pub fn load_from_path(path: &Path) -> Preferences {
     }
 }
 
-/// Persist both startup choices in the canonical user settings document.
-///
-/// The existing JSON object is merged rather than replaced, and publication
-/// goes through Zo's atomic writer so a process interruption cannot leave a
-/// half-written settings file. If the old document is corrupt, a fresh object
-/// containing the explicit choices is written.
-pub fn save(model: &str, effort: Effort) -> io::Result<()> {
-    save_to_path(&preferences_path(), model, effort)
-}
-
 /// Write the chosen theme into the settings document at `path`: `"theme"` is
 /// set to `slug`, or removed for `None` (the `terminal` theme is the absence
 /// of a choice). Only that member changes — every other key, value, their
@@ -273,7 +264,7 @@ fn with_top_level_string(
     };
     let not_one_object =
         || io::Error::new(io::ErrorKind::InvalidData, "the settings file is not one JSON object");
-    let Ok(Value::Object(mut wanted)) = serde_json::from_str::<Value>(text) else {
+    let Ok(Value::Object(mut wanted)) = settings_value(text) else {
         return Err(not_one_object());
     };
     let edited = if let Some(value) = value {
@@ -284,7 +275,7 @@ fn with_top_level_string(
         remove_member(text, key)
     }
     .ok_or_else(not_one_object)?;
-    if serde_json::from_str::<Value>(&edited).ok() != Some(Value::Object(wanted)) {
+    if settings_value(&edited).ok() != Some(Value::Object(wanted)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the settings file could not be changed in place",
@@ -447,16 +438,6 @@ fn remove_member(text: &str, key: &str) -> Option<String> {
     }
 }
 
-/// Persist choices to a specific settings path. The path's parent is created
-/// on demand; this is the only write side effect of this module.
-///
-/// A family head is stored by its alias (`opus`, not `claude-opus-5`): the
-/// alias follows the family when the provider ships the next release, while
-/// a release id would freeze the choice on the day it was made.
-pub fn save_to_path(path: &Path, model: &str, effort: Effort) -> io::Result<()> {
-    save_model_settings(path, LeadPreference::ModelAndEffort(model, effort), HelperPreference::LegacyLeadOnly, HelperPreference::Preserve)
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum LeadPreference<'a> {
     Preserve,
@@ -475,8 +456,6 @@ pub(crate) fn save_model_setup(
 
 #[derive(Clone, Copy)]
 pub(crate) enum HelperPreference<'a> {
-    /// The original model-only settings API recovers a malformed document.
-    LegacyLeadOnly,
     Preserve,
     Set(Option<&'a tools::HelperModel>),
 }
@@ -485,13 +464,10 @@ fn save_model_settings(
     path: &Path, lead: LeadPreference<'_>, helper_update: HelperPreference<'_>, advisor_update: HelperPreference<'_>,
 ) -> io::Result<()> {
     let _guard = runtime::file_ops::SettingsFileLock::acquire(path)?;
-    let mut object: Map<String, Value> = match helper_update {
-        HelperPreference::LegacyLeadOnly => read_object(path),
-        _ => match fs::read_to_string(path) {
-            Ok(contents) => serde_json::from_str(&contents).map_err(io::Error::other)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Map::new(),
-            Err(error) => return Err(error),
-        },
+    let mut object: Map<String, Value> = match fs::read_to_string(path) {
+        Ok(contents) => settings_value(&contents).and_then(serde_json::from_value).map_err(io::Error::other)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Map::new(),
+        Err(error) => return Err(error),
     };
     let mut helper_changed = false;
     if let HelperPreference::Set(helper) = helper_update {
@@ -564,7 +540,7 @@ fn model_choice(value: Option<&Value>) -> Option<tools::HelperModel> {
 fn read_object(path: &Path) -> Map<String, Value> {
     fs::read_to_string(path)
         .ok()
-        .and_then(|contents| serde_json::from_str::<Value>(&contents).ok())
+        .and_then(|contents| settings_value(&contents).ok())
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default()
 }
@@ -656,7 +632,8 @@ pub fn pin_persisted_model_alias_at(path: &Path) -> io::Result<Option<ModelMigra
 #[cfg(test)]
 mod tests {
     use super::{
-        load_from_path, persistable_model_id, save_to_path, Preferences, EFFORT_KEY,
+        load_from_path, persistable_model_id, save_model_settings, HelperPreference,
+        LeadPreference, Preferences, EFFORT_KEY,
     };
     use crate::effort::Effort;
     use std::fs;
@@ -675,6 +652,12 @@ mod tests {
         path.join("settings.json")
     }
 
+    /// The lead's model at `smart`, saved as `/model` saves it.
+    fn save_lead(path: &Path, model: &str) -> std::io::Result<()> {
+        let lead = LeadPreference::ModelAndEffort(model, Effort::Smart);
+        save_model_settings(path, lead, HelperPreference::Preserve, HelperPreference::Preserve)
+    }
+
     #[test]
     fn saving_a_helper_alone_preserves_the_lead_and_refuses_to_replace_invalid_settings() {
         let path = path("helper-only");
@@ -688,6 +671,7 @@ mod tests {
         assert_eq!(load_from_path(&path).helper_model, Some(helper));
         fs::write(&path, "{unfinished").unwrap();
         assert!(super::save_model_settings(&path, super::LeadPreference::Preserve, super::HelperPreference::Set(None), super::HelperPreference::Preserve).is_err());
+        assert!(save_lead(&path, "sample/model").is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), "{unfinished");
     }
 
@@ -743,6 +727,22 @@ mod tests {
         }
     }
 
+    /// zo starts with such a file, so the model saved in it is the one it
+    /// starts on, and the next choice is saved into it.
+    #[test]
+    fn a_settings_file_with_a_trailing_comma_is_read_and_saved_into() {
+        let path = path("trailing-comma");
+        fs::write(&path, "{\n  \"model\": \"kept\",\n  \"reasoningEffort\": \"low\",\n  \"unrelated\": [1, 2,],\n}\n").unwrap();
+        let read = load_from_path(&path);
+        assert_eq!((read.model.as_deref(), read.effort), (Some("kept"), Some(Effort::Low)));
+
+        save_lead(&path, "sample/model").expect("the choice is saved");
+        assert_eq!(load_from_path(&path).model.as_deref(), Some("sample/model"));
+        let stored: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["unrelated"], serde_json::json!([1, 2]));
+        let _ = fs::remove_dir_all(path.parent().expect("test parent"));
+    }
+
     #[test]
     fn missing_and_corrupt_documents_use_safe_empty_preferences() {
         let missing = path("missing");
@@ -760,7 +760,7 @@ mod tests {
         let lock = settings.with_extension("json.lock");
         let owner = format!("{}\n", std::process::id());
         fs::write(&lock, &owner).expect("lock");
-        let save = save_to_path(&settings, "replacement/model", Effort::Smart);
+        let save = save_lead(&settings, "replacement/model");
         assert_eq!(save.expect_err("must respect the other writer").kind(), std::io::ErrorKind::WouldBlock);
         let pin = super::pin_persisted_model_alias_at(&settings);
         assert_eq!(pin.expect_err("migration must also lock before reading").kind(), std::io::ErrorKind::WouldBlock);
@@ -775,7 +775,7 @@ mod tests {
         let settings = path("round-trip");
         fs::write(&settings, r#"{"mcpServers":{},"custom":true}"#)
             .expect("seed settings");
-        save_to_path(&settings, api::ANTHROPIC_OPUS_MODEL_ALIAS, Effort::Smart)
+        save_lead(&settings, api::ANTHROPIC_OPUS_MODEL_ALIAS)
             .expect("save preferences");
         let loaded = load_from_path(&settings);
         let expected = api::resolve_catalog_alias(api::ANTHROPIC_OPUS_MODEL_ALIAS);
@@ -967,6 +967,10 @@ mod tests {
                 Some("c"),
                 Some(r#"{"theme":"a","x":1,"theme":"c"}"#),
             ),
+            // A comma after the last member stays where it is.
+            (Some("{\n  \"a\": 1,\n}\n"), Some("nord"), Some("{\n  \"a\": 1,\n  \"theme\": \"nord\",\n}\n")),
+            (Some(r#"{"a":1,"theme":"nord",}"#), None, Some(r#"{"a":1,}"#)),
+            (Some(r#"{"theme":"nord",}"#), None, Some("{}")),
         ];
         for (before, slug, after) in cases {
             let written = super::with_top_level_string(*before, super::THEME_KEY, *slug)
@@ -974,7 +978,7 @@ mod tests {
             assert_eq!(written.as_deref(), *after, "{before:?} with {slug:?}");
         }
         // Something other than one JSON object is not edited at all.
-        for damaged in ["not json", "[1]", r#"{"a":1,}"#, r#"{"a":1} trailing"#, "\"theme\""] {
+        for damaged in ["not json", "[1]", r#"{"a":1,"#, r#"{"a":1} trailing"#, "\"theme\""] {
             for slug in [Some("dracula"), None] {
                 let refused = super::with_top_level_string(Some(damaged), super::THEME_KEY, slug);
                 assert_eq!(
@@ -1028,7 +1032,7 @@ mod tests {
         assert_eq!(super::pinned_model_id("openai/gpt-5.6-terra"), "openai/gpt-5.6-terra");
 
         let settings = path("pin");
-        save_to_path(&settings, &opus, Effort::Smart).expect("save");
+        save_lead(&settings, &opus).expect("save");
         let document: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(document["model"], "opus");

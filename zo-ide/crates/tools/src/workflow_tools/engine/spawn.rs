@@ -1,6 +1,7 @@
 //! Phase spawning and scheduling: isolation resolution, per-item agent
 //! spawn units, completion accounting, worktree merge-back, and rounds.
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use core_types::helper_run::HelperRun;
@@ -10,7 +11,7 @@ use crate::misc_tools::{AgentCompletion, AgentInput};
 
 use super::super::progress::{ProgressEvent, ProgressSink};
 use super::super::spec::{ApplyPolicy, Isolation, NormalizedPhase, RepeatPolicy, RepairStep, Until};
-use super::super::worktree::{WorktreeGuard, WorktreeProvider};
+use super::super::worktree::{scratch_root, WorktreeGuard, WorktreeProvider};
 use super::attribution;
 use super::items::{
     accumulate_round_with_folds, assemble_item, normalize_semantic_verdict, resolve_items,
@@ -60,9 +61,10 @@ pub(super) fn resolve_isolation<'a>(
             "isolation \"worktree\" + apply \"sequential\": each agent ran in its own git worktree; their changes are merged back into the working tree (git apply --3way, in spawn order) after each batch".to_string(),
         );
     } else {
-        notes.push(
-            "isolation \"worktree\": each agent ran in its own git worktree (removed afterward; changes are not merged back)".to_string(),
-        );
+        notes.push(format!(
+            "isolation \"worktree\": each agent ran in its own git worktree; changes are not merged back, and a worktree with changes stays under {}",
+            scratch_root().display()
+        ));
     }
     Some(IsolationCtx {
         provider,
@@ -165,11 +167,14 @@ pub(super) fn run_phase(
         for agent_id in &folded_lanes {
             attribution::record_fold_outcome_for_agent(backend.agent_registry().as_deref(), agent_id);
         }
-        if selective_repeat {
+        // A stopped isolated run may have left these items' changes unmerged,
+        // and so has a change-set that did not merge.
+        let unmerged = (iso.is_some() && is_cancelled(opts.cancel)) || !state.apply_failures.is_empty();
+        if selective_repeat && !unmerged {
             store_semantic_cache_passes(phase, input_text, opts, &accumulated);
         }
 
-        if state.budget_exhausted {
+        if state.budget_exhausted || is_cancelled(opts.cancel) {
             break;
         }
         // `until: no_new` — stop once a round contributes nothing new.
@@ -266,6 +271,9 @@ fn run_fix_until_verified(
         attempts += 1;
         let actionable: Vec<Finding> = findings.iter().filter(|finding| is_actionable_finding(finding)).cloned().collect();
         for finding in actionable {
+            if is_cancelled(opts.cancel) {
+                break;
+            }
             if state.budget_blocks_spawn() || state.output_tokens_exhausted() || state.cost_exhausted() {
                 state.mark_exhausted();
                 mark_finding_state(&mut findings, &finding.id, FindingState::Escalated, attempts as usize);
@@ -441,8 +449,8 @@ fn run_fix_until_verified(
         }
     }
 
-    let final_green = opts.check.is_some_and(|check| check(&repair_loop.final_check.command) == 0);
-    if !final_green {
+    let final_check = || opts.check.is_some_and(|check| check(&repair_loop.final_check.command) == 0);
+    if !is_cancelled(opts.cancel) && !final_check() {
         let final_id = format!("final-check:{}", phase.id);
         if let Some(sink) = opts.progress {
             sink.emit(ProgressEvent::FindingBlocked {
@@ -836,7 +844,8 @@ fn run_single_repair_agent(
             run: HelperRun::default(),
         });
     if let Some(ctx) = iso.filter(|ctx| ctx.merge_back) {
-        merge_back_batch(&guards, ctx.provider, &phase.id, state);
+        let ended = completion.status == STATUS_COMPLETED;
+        merge_back_batch(&guards, ctx.provider, &phase.id, opts.cancel, ended, state);
     }
     let loaded_skills = backend
         .activity(&agent_id)
@@ -1567,7 +1576,9 @@ pub(super) fn spawn_batched(
         // guards drop (teardown removes the worktree). Only runs under
         // `apply:"sequential"`; a clean tree contributes no patch.
         if let Some(ctx) = iso.filter(|ctx| ctx.merge_back) {
-            merge_back_batch(&guards, ctx.provider, &phase.id, state);
+            let ended = completions.len() == ids.len()
+                && completions.iter().all(|completion| completion.status == STATUS_COMPLETED);
+            merge_back_batch(&guards, ctx.provider, &phase.id, opts.cancel, ended, state);
         }
         // `guards` drop here, removing this batch's worktrees before the next.
     }
@@ -1946,6 +1957,8 @@ pub(super) fn timeout_retry_pass(
         else {
             continue;
         };
+        // A stopped first attempt may still write where the fallback works.
+        let ended = final_attempt.completed();
         let retry_error = final_attempt.error_or("retry never produced a completion");
         let mut final_error = retry_error.clone();
 
@@ -1992,7 +2005,7 @@ pub(super) fn timeout_retry_pass(
             state,
         );
         if let Some(ctx) = iso.filter(|ctx| ctx.merge_back) {
-            merge_back_batch(&guards, ctx.provider, &phase.id, state);
+            merge_back_batch(&guards, ctx.provider, &phase.id, opts.cancel, ended, state);
         }
     }
 }
@@ -2000,25 +2013,42 @@ pub(super) fn timeout_retry_pass(
 /// After a batch's barrier, merge each isolated agent's changes back into the
 /// main working tree in spawn order (`apply:"sequential"`). A clean worktree
 /// yields no patch; a patch that fails to collect or apply is recorded as an
-/// honest note (and left for manual resolution) rather than aborting the run —
-/// sibling change-sets still merge.
+/// honest note that names the worktree, which stays, rather than aborting the
+/// run — sibling change-sets still merge. Nothing is written into the tree
+/// after the run was cancelled. `ended` says that every agent that worked in
+/// these worktrees finished by itself. One that was stopped may still write, so
+/// its worktree is not given up, merged or not.
 pub(super) fn merge_back_batch(
     guards: &[Box<dyn WorktreeGuard>],
     provider: &dyn WorktreeProvider,
     phase_id: &str,
+    cancel: Option<&AtomicBool>,
+    ended: bool,
     state: &mut EngineState,
 ) {
     for guard in guards {
-        match guard.collect_patch() {
-            Ok(None) => {}
+        let failure = match guard.collect_patch() {
+            Ok(None) => continue,
+            Ok(Some(_)) if is_cancelled(cancel) => {
+                "the run was stopped before this change-set was merged".to_string()
+            }
             Ok(Some(patch)) => match provider.apply_patch(&patch) {
-                Ok(()) => state.record_patch_applied(),
-                Err(err) => state.record_apply_failure(format!("phase `{phase_id}`: {err}")),
+                Ok(()) => {
+                    state.record_patch_applied();
+                    if ended {
+                        guard.settle(true);
+                    }
+                    continue;
+                }
+                Err(err) => err,
             },
-            Err(err) => state.record_apply_failure(format!(
-                "phase `{phase_id}`: collecting changes failed: {err}"
-            )),
-        }
+            Err(err) => format!("collecting changes failed: {err}"),
+        };
+        guard.settle(false);
+        state.record_apply_failure(format!(
+            "phase `{phase_id}`: {failure} (the work is in {})",
+            guard.path().display()
+        ));
     }
 }
 
@@ -2053,4 +2083,65 @@ pub(super) fn run_round(
         })
         .collect();
     spawn_and_collect(phase, input_text, units, backend, opts, state, iso)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    /// A worktree with one change, which tells what the merge-back made of it.
+    struct Changed {
+        path: PathBuf,
+        settled: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl WorktreeGuard for Changed {
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn collect_patch(&self) -> Result<Option<String>, String> {
+            Ok(Some("patch".to_string()))
+        }
+
+        fn settle(&self, merged: bool) {
+            *self.settled.lock().unwrap() = Some(merged);
+        }
+    }
+
+    struct MainTree(Result<(), String>);
+
+    impl WorktreeProvider for MainTree {
+        fn create(&self, _label: &str) -> Result<Box<dyn WorktreeGuard>, String> {
+            Err("not asked for here".to_string())
+        }
+
+        fn apply_patch(&self, _patch: &str) -> Result<(), String> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn a_worktree_is_given_up_only_for_a_merged_change_of_an_agent_that_ended() {
+        let conflict = || Err("conflict".to_string());
+        for (merge, ended, expected) in [
+            (Ok(()), true, Some(true)),
+            (Ok(()), false, None),
+            (conflict(), true, Some(false)),
+            (conflict(), false, Some(false)),
+        ] {
+            let settled = Arc::new(Mutex::new(None));
+            let guards: Vec<Box<dyn WorktreeGuard>> = vec![Box::new(Changed {
+                path: PathBuf::from("held-work"),
+                settled: Arc::clone(&settled),
+            })];
+            let mut state = EngineState::new(None, None, None, 0.0);
+            let failed = merge.is_err();
+            merge_back_batch(&guards, &MainTree(merge), "edit", None, ended, &mut state);
+            assert_eq!(*settled.lock().unwrap(), expected, "failed: {failed}, ended: {ended}");
+            assert_eq!(state.apply_failures.iter().any(|note| note.contains("held-work")), failed);
+        }
+    }
 }

@@ -125,6 +125,12 @@ fn agent_completion_sender() -> Option<tokio_mpsc::UnboundedSender<AgentCompleti
         .clone()
 }
 
+/// Whether this process has a host that brings a background helper's result
+/// into the conversation. A headless run has none.
+pub(crate) fn host_brings_results_back() -> bool {
+    agent_completion_sender().is_some_and(|tx| !tx.is_closed())
+}
+
 #[cfg(test)]
 pub(crate) fn clear_agent_completion_channel_for_tests() {
     *AGENT_COMPLETION_TX

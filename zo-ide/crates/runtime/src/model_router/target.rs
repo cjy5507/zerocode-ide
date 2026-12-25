@@ -201,26 +201,16 @@ impl SubagentProfileId {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutingTarget {
-    Foreground,
     Subagent(SubagentProfileId),
     RoleFallback(RouteRole),
-    WorkflowPhase { phase_id: String, subagent: Option<SubagentProfileId> },
-    Synthesis,
-    Judge,
 }
 
 impl RoutingTarget {
     #[must_use]
     pub fn route_role_hint(&self) -> Option<RouteRole> {
         match self {
-            Self::Foreground => Some(RouteRole::Default),
-            Self::Subagent(profile) | Self::WorkflowPhase { subagent: Some(profile), .. } => {
-                profile.route_role_hint()
-            }
+            Self::Subagent(profile) => profile.route_role_hint(),
             Self::RoleFallback(role) => Some(*role),
-            Self::WorkflowPhase { subagent: None, .. } => None,
-            Self::Synthesis => Some(RouteRole::Synthesizer),
-            Self::Judge => Some(RouteRole::Judge),
         }
     }
 }

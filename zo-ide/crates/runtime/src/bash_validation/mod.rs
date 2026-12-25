@@ -52,7 +52,7 @@ pub fn validate_read_only(command: &str, mode: PermissionMode) -> ValidationResu
 
 /// Minimal permission mode a bash command actually needs, derived from the
 /// same rule that gates execution: a command whose every program, verb and
-/// option is on the read-only list (e.g. `git log`, `grep`), or a report to
+/// option is on the read-only list (e.g. `ls`, `grep`), or a report to
 /// the ledger, only needs [`PermissionMode::ReadOnly`], so read-only sessions
 /// can run it without escalating. Anything else keeps the bash tool's static
 /// `DangerFullAccess` requirement — writes are deliberately not downgraded

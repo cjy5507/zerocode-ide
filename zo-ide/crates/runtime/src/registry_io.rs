@@ -263,14 +263,7 @@ fn write_atomic(path: &Path, contents: &[u8], durability: Durability) -> Result<
         let (root, relative) =
             split_root_relative(path).ok_or_else(|| "registry path has no file name".to_string())?;
         secure_fs::write_atomic_owner_only_with(&root, &relative, contents, durability)
-            .map_err(|error| error.to_string())?;
-        if durability == Durability::Flushed {
-            // The rename above published the new inode; fsync the directory so
-            // the rename survives a crash. Best-effort: some filesystems reject
-            // directory fsync, and the data is already durable on the file.
-            let _ = secure_fs::sync_parent_directory(&root, &relative);
-        }
-        Ok(())
+            .map_err(|error| error.to_string())
     }
     #[cfg(not(unix))]
     {

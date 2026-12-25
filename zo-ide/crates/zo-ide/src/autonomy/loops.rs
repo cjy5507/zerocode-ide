@@ -13,7 +13,6 @@ use tools::wakeup_store::WakeupRecord;
 use super::limits::AutonomyLimits;
 use super::runner::{BlockedReason, TurnReceipt};
 use super::scheduler::Trigger;
-use super::wakeup::LoopScheduleRequest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +54,17 @@ impl LoopTurnKind {
     }
 }
 
+/// When a self-paced loop goes on, as its last turn asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopScheduleRequest {
+    pub delay_secs: u64,
+    #[serde(default)]
+    pub noop: bool,
+    #[serde(default)]
+    pub stop: bool,
+    pub reason: Option<String>,
+}
+
 /// Who armed a loop. The two share every state transition; the source decides
 /// the label and what a silent iteration means (see `finish_iteration`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -63,9 +73,8 @@ pub enum LoopSource {
     /// `/loop …`, or the headless `--loop-*` flags.
     #[default]
     Command,
-    /// The model's `ScheduleWakeup` tool — the persistent, cross-turn face of
-    /// `loop_schedule`. A session keeps one such loop; every schedule record
-    /// re-arms it and a stop record ends it.
+    /// The model's `ScheduleWakeup` tool. A session keeps one such loop; every
+    /// schedule record re-arms it and a stop record ends it.
     Wakeup,
 }
 
@@ -619,6 +628,15 @@ impl LoopRegistry {
             .map(|spec| spec.quiet_streak)
     }
 
+    /// Whether `id` is the loop the model armed itself.
+    #[must_use]
+    pub fn is_wakeup(&self, id: &str) -> bool {
+        self.ledger
+            .loops
+            .iter()
+            .any(|spec| spec.id == id && spec.source == LoopSource::Wakeup)
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.ledger.loops.is_empty()
@@ -771,11 +789,12 @@ impl LoopRegistry {
         Ok(notices)
     }
 
-    /// The records a wakeup loop's own iteration wrote are that iteration's
-    /// schedule, exactly as a `loop_schedule` call would be: the last schedule
-    /// record sets the delay, the quiet mark and the next prompt; any stop
-    /// record wins. Returns `false` — and leaves the receipt alone — when the
-    /// turn is not the wakeup loop's, so the caller adopts the records instead.
+    /// The records a self-paced loop's own iteration wrote are that
+    /// iteration's schedule: the last schedule record sets the delay and the
+    /// quiet mark; any stop record wins. A loop the model armed takes the
+    /// record's prompt too; a `/loop <text>` keeps the person's words.
+    /// Returns `false` — and leaves the receipt alone — for any other turn, so
+    /// the caller adopts the records instead.
     pub fn fold_wakeups_into_receipt(
         &mut self,
         turn: &LoopTurn,
@@ -783,17 +802,12 @@ impl LoopRegistry {
         records: &[WakeupRecord],
     ) -> bool {
         let limits = self.limits.clone();
-        let Some(spec) = self
-            .ledger
-            .loops
-            .iter_mut()
-            .find(|spec| spec.id == turn.id && spec.source == LoopSource::Wakeup)
-        else {
-            return false;
-        };
-        if turn.kind != LoopTurnKind::Iteration {
+        if !turn.dynamic || turn.kind != LoopTurnKind::Iteration {
             return false;
         }
+        let Some(spec) = self.ledger.loops.iter_mut().find(|spec| spec.id == turn.id) else {
+            return false;
+        };
         if records.is_empty() {
             return true;
         }
@@ -807,7 +821,9 @@ impl LoopRegistry {
             return true;
         }
         if let Some(record) = records.iter().rev().find(|record| !record.stop) {
-            spec.prompt.clone_from(&record.prompt);
+            if spec.source == LoopSource::Wakeup {
+                spec.prompt.clone_from(&record.prompt);
+            }
             receipt.loop_schedule = Some(LoopScheduleRequest {
                 delay_secs: clamp_wakeup_delay(record, &limits),
                 noop: record.noop,
@@ -1035,8 +1051,7 @@ fn reason_of(record: &WakeupRecord) -> Option<String> {
     (!reason.is_empty()).then(|| reason.to_string())
 }
 
-/// The delay a wakeup record asked for, bounded by the limits table the way
-/// `loop_schedule` bounds its own.
+/// The delay a wakeup record asked for, bounded by the limits table.
 fn clamp_wakeup_delay(record: &WakeupRecord, limits: &AutonomyLimits) -> u64 {
     record
         .delay_secs()
@@ -1047,6 +1062,10 @@ fn prompt_for(spec: &LoopSpec, kind: LoopTurnKind) -> String {
     match kind {
         LoopTurnKind::Iteration if spec.source == LoopSource::Wakeup => format!(
             "[zo:wakeup id={}]\n{}\n\nThis is the turn you scheduled with ScheduleWakeup. Call ScheduleWakeup again to continue (stop: true to end); a turn that schedules nothing ends the loop. Do not ask the absent user a question.",
+            spec.id, spec.prompt
+        ),
+        LoopTurnKind::Iteration if matches!(spec.trigger, Trigger::Immediate | Trigger::ModelWakeup { .. }) => format!(
+            "[zo:loop-iteration id={}]\n{}\n\nRun one bounded iteration. To set when the next one runs, call ScheduleWakeup with delaySeconds, reason and prompt (noop: true if nothing changed), or with stop: true alone to end the loop; the loop keeps the text above as its prompt. Without a call it goes on at its default pace. Do not ask the absent user a question.",
             spec.id, spec.prompt
         ),
         LoopTurnKind::Iteration => format!(
@@ -1464,7 +1483,7 @@ mod tests {
                 .expect("dispatch")
                 .expect("due");
             let mut quiet = receipt();
-            quiet.loop_schedule = Some(crate::autonomy::wakeup::LoopScheduleRequest {
+            quiet.loop_schedule = Some(super::LoopScheduleRequest {
                 delay_secs: limits.min_model_wakeup_secs,
                 noop: true,
                 stop: false,
@@ -1726,6 +1745,29 @@ mod tests {
         assert!(!next.prompt.contains("first"));
     }
 
+    /// `/loop <text>` paces itself with the same tool. Its turn's record used
+    /// to arm a second loop while the first went on every twenty minutes.
+    #[test]
+    fn a_self_paced_loop_takes_the_time_of_its_wakeup_and_keeps_the_persons_words() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let transcript = temp.path().join("s.jsonl");
+        let mut loops = LoopRegistry::load(&transcript, false, AutonomyLimits::default());
+        loops
+            .apply(command("/loop monitor CI"), 1_000, temp.path())
+            .expect("start");
+        for (kept, record) in [(true, wakeup(300.0, "the model's own words", 1)), (false, stop_record())] {
+            let now = loops.next_wakeup().expect("armed");
+            let turn = loops.dispatch_due(now, temp.path()).expect("dispatch").expect("due");
+            assert!(turn.prompt.contains("monitor CI") && !turn.prompt.contains("own words"), "{}", turn.prompt);
+            let mut receipt = receipt();
+            assert!(loops.fold_wakeups_into_receipt(&turn, &mut receipt, &[record]));
+            loops.record_turn(&turn, receipt, now).expect("record");
+            assert_eq!(loops.next_wakeup(), kept.then_some(now + 300_000));
+        }
+        assert_eq!(loops.phase("loop-1"), Some(LoopPhase::Completed));
+        assert_eq!(loops.phase("loop-2"), None);
+    }
+
     #[test]
     fn records_written_during_a_command_loop_turn_are_not_that_loop_s_schedule() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1742,7 +1784,7 @@ mod tests {
         let mut receipt = receipt();
         let folded = loops.fold_wakeups_into_receipt(&turn, &mut receipt, &[wakeup(60.0, "aside", 1)]);
 
-        assert!(!folded, "a command loop's turn leaves the records to adoption");
+        assert!(!folded, "a counted loop's turn leaves the records to adoption");
         assert!(receipt.loop_schedule.is_none());
     }
 }

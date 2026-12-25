@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::Write;
@@ -12,8 +13,11 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use plugins::bounded_child::{end_group, reap, reap_if_exited, Group};
+use core_types::tool_input::parse_tool_arguments;
+use core_types::tool_names::{input_text_to_wire, tool_key, wire_tool_name, APPLY_PATCH};
 use serde_json::{json, Value};
 
+use crate::apply_patch::{parse_patch, PatchOperation};
 use crate::config::{HookRule, RuntimeFeatureConfig, RuntimeHookConfig};
 use crate::permissions::PermissionOverride;
 
@@ -126,50 +130,6 @@ impl std::fmt::Display for HookEvent {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HookProgressEvent {
-    Started {
-        event: HookEvent,
-        tool_name: String,
-        command: String,
-    },
-    Completed {
-        event: HookEvent,
-        tool_name: String,
-        command: String,
-    },
-    Cancelled {
-        event: HookEvent,
-        tool_name: String,
-        command: String,
-    },
-}
-
-pub trait HookProgressReporter {
-    fn on_event(&mut self, event: &HookProgressEvent);
-}
-
-/// Forwards blocking-worker progress over a channel that the async turn drains
-/// while the hook runs. Send failures are ignored after the turn drops its
-/// reporter; a detached hook must not panic while shutting down.
-#[derive(Debug)]
-pub(crate) struct ChannelHookProgressReporter {
-    sender: tokio::sync::mpsc::UnboundedSender<HookProgressEvent>,
-}
-
-impl ChannelHookProgressReporter {
-    #[must_use]
-    pub(crate) fn new(sender: tokio::sync::mpsc::UnboundedSender<HookProgressEvent>) -> Self {
-        Self { sender }
-    }
-}
-
-impl HookProgressReporter for ChannelHookProgressReporter {
-    fn on_event(&mut self, event: &HookProgressEvent) {
-        let _ = self.sender.send(event.clone());
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookAbortOrigin {
     User,
@@ -262,6 +222,9 @@ pub struct HookRunResult {
     permission_override: Option<PermissionOverride>,
     permission_reason: Option<String>,
     updated_input: Option<String>,
+    /// What to tell the person of an input a hook rewrote for one file of a
+    /// patch: it is an `Edit`'s or a `Write`'s and was not taken.
+    unapplied_input: Option<String>,
     updated_output: Option<String>,
     followup: Option<String>,
 }
@@ -274,8 +237,8 @@ impl HookRunResult {
 
     /// A hard failure carrying `message`. Used when a hook could not run to a
     /// verdict — e.g. the async off-task worker panicked — so the turn treats it
-    /// as a failure (pre-hook denies the tool, post-hook marks the result an
-    /// error) rather than silently allowing, which would bypass the hook policy.
+    /// as a failure (a pre-hook denies the tool, a post-hook is told of) rather
+    /// than silently allowing, which would bypass the hook policy.
     #[must_use]
     pub(crate) fn failed(message: String) -> Self {
         Self {
@@ -297,6 +260,7 @@ impl HookRunResult {
             permission_override: None,
             permission_reason: None,
             updated_input: None,
+            unapplied_input: None,
             updated_output: None,
             followup: None,
         }
@@ -348,6 +312,11 @@ impl HookRunResult {
     }
 
     #[must_use]
+    pub(crate) fn unapplied_input(&self) -> Option<&str> {
+        self.unapplied_input.as_deref()
+    }
+
+    #[must_use]
     pub fn updated_output(&self) -> Option<&str> {
         self.updated_output.as_deref()
     }
@@ -355,9 +324,9 @@ impl HookRunResult {
     /// The result with the input a hook rewrote, when one did, put through
     /// `rewrite`: a hook told of the call a wrapper carries rewrites that
     /// call, and its caller holds the wrapper.
-    /// Attribute a replacement only when the post-hook completed successfully.
+    /// Attribute a replacement only where it took the result's place.
     pub(crate) fn label_replacement(&self, output: &mut String, is_tool_error: bool) {
-        if self.updated_output.is_some() && !self.denied && !self.failed && !self.cancelled {
+        if self.updated_output.is_some() && !self.denied && !self.cancelled {
             output.push_str(if is_tool_error {
                 "\n\n[Source: PostToolUseFailure hook]"
             } else {
@@ -393,6 +362,23 @@ impl HookRunResult {
     }
 }
 
+/// A call as the hook of a rule is told of it.
+#[derive(Clone)]
+struct HookCall<'a> {
+    tool_name: &'a str,
+    tool_input: Cow<'a, str>,
+    /// Set when the call is a patch and the hook is told of one file of it.
+    patched: Option<PatchedFile>,
+}
+
+#[derive(Clone)]
+struct PatchedFile {
+    /// The file as the patch names it.
+    path: String,
+    /// How many files the patch changes.
+    of: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HookRunner {
     config: RuntimeHookConfig,
@@ -407,6 +393,9 @@ pub struct HookRunner {
     env: BTreeMap<String, String>,
     /// Working directory where hook commands run (session workspace cwd).
     cwd: Option<PathBuf>,
+    /// The folder the file tools resolve a relative path against, which a
+    /// helper's worktree sets apart from the one its hooks run in.
+    file_root: Option<PathBuf>,
     /// Session identifier included in universal stdin payload (`session_id`).
     session_id: Option<String>,
     /// Transcript JSONL path included in universal stdin payload (`transcript_path`).
@@ -423,6 +412,7 @@ impl PartialEq for HookRunner {
             && self.agent_context == other.agent_context
             && self.env == other.env
             && self.cwd == other.cwd
+            && self.file_root == other.file_root
             && self.session_id == other.session_id
             && self.transcript_path == other.transcript_path
             && self.permission_mode == other.permission_mode
@@ -440,6 +430,7 @@ impl HookRunner {
             agent_context: None,
             env,
             cwd: None,
+            file_root: None,
             session_id: None,
             transcript_path: None,
             permission_mode: None,
@@ -493,6 +484,10 @@ impl HookRunner {
         self.cwd = Some(cwd.into());
     }
 
+    pub(crate) fn set_file_root(&mut self, root: Option<&Path>) {
+        self.file_root = root.map(Path::to_path_buf);
+    }
+
     #[must_use]
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(cwd.into());
@@ -513,6 +508,7 @@ impl HookRunner {
             agent_context: None,
             env,
             cwd: None,
+            file_root: None,
             session_id: None,
             transcript_path: None,
             permission_mode: None,
@@ -522,7 +518,7 @@ impl HookRunner {
 
     #[must_use]
     pub fn run_pre_tool_use(&self, tool_name: &str, tool_input: &str) -> HookRunResult {
-        self.run_pre_tool_use_with_context(tool_name, tool_input, None, None)
+        self.run_pre_tool_use_with_context(tool_name, tool_input, None)
     }
 
     #[must_use]
@@ -531,19 +527,13 @@ impl HookRunner {
         tool_name: &str,
         tool_input: &str,
         abort_signal: Option<&HookAbortSignal>,
-        reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
         self.run_commands(
             HookEvent::PreToolUse,
-            &self
-                .config
-                .matching_rules(HookEvent::PreToolUse, Some(tool_name)),
-            tool_name,
-            tool_input,
+            &self.rules_for_call(HookEvent::PreToolUse, tool_name, tool_input),
             None,
             false,
             abort_signal,
-            reporter,
         )
     }
 
@@ -555,19 +545,13 @@ impl HookRunner {
         tool_output: &str,
         is_error: bool,
         abort_signal: Option<&HookAbortSignal>,
-        reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
         self.run_commands(
             HookEvent::PostToolUse,
-            &self
-                .config
-                .matching_rules(HookEvent::PostToolUse, Some(tool_name)),
-            tool_name,
-            tool_input,
+            &self.rules_for_call(HookEvent::PostToolUse, tool_name, tool_input),
             Some(tool_output),
             is_error,
             abort_signal,
-            reporter,
         )
     }
 
@@ -578,7 +562,7 @@ impl HookRunner {
         tool_input: &str,
         tool_error: &str,
     ) -> HookRunResult {
-        self.run_post_tool_use_failure_with_context(tool_name, tool_input, tool_error, None, None)
+        self.run_post_tool_use_failure_with_context(tool_name, tool_input, tool_error, None)
     }
 
     #[must_use]
@@ -588,25 +572,19 @@ impl HookRunner {
         tool_input: &str,
         tool_error: &str,
         abort_signal: Option<&HookAbortSignal>,
-        reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
         self.run_commands(
             HookEvent::PostToolUseFailure,
-            &self
-                .config
-                .matching_rules(HookEvent::PostToolUseFailure, Some(tool_name)),
-            tool_name,
-            tool_input,
+            &self.rules_for_call(HookEvent::PostToolUseFailure, tool_name, tool_input),
             Some(tool_error),
             true,
             abort_signal,
-            reporter,
         )
     }
 
     #[must_use]
     pub fn run_lifecycle_event(&self, event: HookEvent, context: &Value) -> HookRunResult {
-        self.run_lifecycle_event_with_context(event, context, None, None)
+        self.run_lifecycle_event_with_context(event, context, None)
     }
 
     #[must_use]
@@ -615,7 +593,6 @@ impl HookRunner {
         event: HookEvent,
         context: &Value,
         abort_signal: Option<&HookAbortSignal>,
-        reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
         let match_target = lifecycle_match_target(event, context);
         let rules = self.config.matching_rules(event, match_target);
@@ -623,15 +600,14 @@ impl HookRunner {
             return HookRunResult::empty();
         }
         let context_str = lifecycle_context_to_wire(context).to_string();
+        let told = HookCall { tool_name: event.as_str(), tool_input: context_str.into(), patched: None };
+        let rules: Vec<_> = rules.into_iter().map(|rule| (rule, vec![told.clone()])).collect();
         self.run_commands(
             event,
             &rules,
-            event.as_str(),
-            &context_str,
             None,
             false,
             abort_signal,
-            reporter,
         )
     }
 
@@ -640,22 +616,81 @@ impl HookRunner {
         self.config.matching_rules(event, None).len()
     }
 
+    /// How many rules of a tool event a call meets.
     #[must_use]
-    pub fn has_matching_rules(&self, event: HookEvent, target: Option<&str>) -> bool {
-        self.config.has_matching_rules(event, target)
+    pub fn matching_rule_count(&self, event: HookEvent, tool_name: &str, tool_input: &str) -> usize {
+        self.rules_for_call(event, tool_name, tool_input).len()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The rules of a tool event a call meets, each with what its hook is told
+    /// of, one run for each.
+    ///
+    /// A rule that knows the tool is told of the call as it stands. A patch is
+    /// how some models make the change others make with `Edit` or `Write`, so a
+    /// rule that knows only those is told of each file the patch changes in
+    /// that way, as the call that names the file: a hook written for them reads
+    /// `file_path`.
+    fn rules_for_call<'a>(
+        &self,
+        event: HookEvent,
+        tool_name: &'a str,
+        tool_input: &'a str,
+    ) -> Vec<(HookRule, Vec<HookCall<'a>>)> {
+        let files = self.files_patched(event, tool_name, tool_input);
+        self.config
+            .matching_rules(event, None)
+            .into_iter()
+            .filter_map(|rule| {
+                let calls: Vec<_> = if rule.matcher().matches(tool_name) {
+                    vec![HookCall { tool_name, tool_input: Cow::Borrowed(tool_input), patched: None }]
+                } else {
+                    files.iter().filter(|file| rule.matcher().matches(file.tool_name)).cloned().collect()
+                };
+                (!calls.is_empty()).then_some((rule, calls))
+            })
+            .collect()
+    }
+
+    /// Each file a call of the patch tool changes, as the `Edit` or `Write` the
+    /// change amounts to. Once the patch is applied, a file it deleted or moved
+    /// away is not there for a hook to work on and is left out. A patch the tool
+    /// cannot read changes nothing and has none.
+    fn files_patched(&self, event: HookEvent, tool_name: &str, tool_input: &str) -> Vec<HookCall<'static>> {
+        if tool_key(tool_name) != APPLY_PATCH {
+            return Vec::new();
+        }
+        let arguments = parse_tool_arguments(tool_input).unwrap_or_default();
+        let patch = arguments.get("input").and_then(Value::as_str).unwrap_or_default();
+        let mut changes = Vec::new();
+        for operation in &parse_patch(patch).unwrap_or_default() {
+            let gone = event == HookEvent::PostToolUse
+                && matches!(operation, PatchOperation::Delete { .. } | PatchOperation::Update { move_to: Some(_), .. });
+            for change in operation.changes().skip(usize::from(gone)) {
+                if !changes.contains(&change) {
+                    changes.push(change);
+                }
+            }
+        }
+        // Whole, because a hook need not run in the folder the patch starts from.
+        let root = self.file_root.clone().or_else(|| self.cwd.clone());
+        let root = root.or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+        changes
+            .iter()
+            .map(|(amounts_to, path)| HookCall {
+                tool_name: amounts_to.handler(),
+                tool_input: json!({ "path": root.join(path).to_string_lossy() }).to_string().into(),
+                patched: Some(PatchedFile { path: (*path).to_string(), of: changes.len() }),
+            })
+            .collect()
+    }
+
     fn run_commands(
         &self,
         event: HookEvent,
-        rules: &[HookRule],
-        tool_name: &str,
-        tool_input: &str,
+        rules: &[(HookRule, Vec<HookCall<'_>>)],
         tool_output: Option<&str>,
         is_error: bool,
         abort_signal: Option<&HookAbortSignal>,
-        mut reporter: Option<&mut dyn HookProgressReporter>,
     ) -> HookRunResult {
         if rules.is_empty() {
             return HookRunResult::allow(Vec::new());
@@ -663,86 +698,85 @@ impl HookRunner {
 
         if abort_signal.is_some_and(HookAbortSignal::is_aborted) {
             return HookRunResult {
-                denied: false,
-                failed: false,
                 cancelled: true,
                 messages: vec![format!(
                     "{} hook cancelled before execution",
                     event.as_str()
                 )],
-                additional_context: Vec::new(),
-                denial_reason: None,
-                permission_override: None,
-                permission_reason: None,
-                updated_input: None,
-                updated_output: None,
-                followup: None,
+                ..HookRunResult::empty()
             };
         }
 
-        let wire_input = core_types::tool_names::input_text_to_wire(tool_name, tool_input);
-        let tool_input = wire_input.as_deref().unwrap_or(tool_input);
-        let tool_name = core_types::tool_names::wire_tool_name(tool_name);
-        let payload = self.enriched_hook_payload(event, tool_name, tool_input, tool_output, is_error);
         let mut result = HookRunResult::allow(Vec::new());
         let default_timeout = self.config.hook_timeout().unwrap_or(DEFAULT_HOOK_TIMEOUT);
 
-        for (index, rule) in rules.iter().enumerate() {
+        for (index, (rule, calls)) in rules.iter().enumerate() {
             if !rule.is_enabled() {
                 continue;
             }
-            let command = rule.command();
             if rule.is_once() && !self.mark_once_fired(event, rule, &rules[..index]) {
                 continue;
             }
             let timeout = rule
                 .timeout_seconds()
                 .map_or(default_timeout, Duration::from_secs);
+            let in_background =
+                rule.is_async() && !matches!(event, HookEvent::PreToolUse | HookEvent::PermissionRequest);
+            let mut files_allowed = 0;
+            let mut ended = false;
 
-            if rule.is_async() && !matches!(event, HookEvent::PreToolUse | HookEvent::PermissionRequest) {
-                self.spawn_async_hook(
-                    command,
+            for call in calls {
+                let wire_input = input_text_to_wire(call.tool_name, &call.tool_input);
+                let tool_input = wire_input.as_deref().unwrap_or(&call.tool_input);
+                let tool_name = wire_tool_name(call.tool_name);
+                let payload = self.enriched_hook_payload(event, tool_name, tool_input, tool_output, is_error);
+                if in_background {
+                    self.spawn_async_hook(
+                        rule.command(),
+                        event,
+                        tool_name,
+                        tool_input,
+                        tool_output,
+                        is_error,
+                        &payload,
+                        timeout,
+                    );
+                    continue;
+                }
+
+                let mut outcome = Self::run_command(
+                    rule.command(),
                     event,
                     tool_name,
                     tool_input,
                     tool_output,
                     is_error,
                     &payload,
+                    abort_signal,
                     timeout,
+                    &self.env,
+                    self.cwd.as_deref(),
+                    self.session_id.as_deref(),
                 );
-                continue;
+                if let (Some(file), HookCommandOutcome::Allow { parsed }) = (&call.patched, &mut outcome) {
+                    hold_for_the_patch(parsed, rule, file.of, &mut files_allowed, &mut result);
+                }
+                let said_before = result.messages.len();
+                if apply_hook_command_outcome(outcome, event, &mut result) {
+                    if let Some(file) = call.patched.as_ref().filter(|_| !result.cancelled) {
+                        let did = if result.denied { "refused" } else { "failed on" };
+                        let named = format!("{event} hook {did} `{}`, a file of this patch", file.path);
+                        result.messages.insert(said_before, named);
+                    }
+                    // A file already written stays: the hook still hears of the
+                    // other files of the patch, and only the rules after it end.
+                    if event == HookEvent::PreToolUse || result.cancelled {
+                        return result;
+                    }
+                    ended = true;
+                }
             }
-
-            if let Some(reporter) = reporter.as_deref_mut() {
-                reporter.on_event(&HookProgressEvent::Started {
-                    event,
-                    tool_name: tool_name.to_string(),
-                    command: command.to_string(),
-                });
-            }
-
-            let outcome = Self::run_command(
-                command,
-                event,
-                tool_name,
-                tool_input,
-                tool_output,
-                is_error,
-                &payload,
-                abort_signal,
-                timeout,
-                &self.env,
-                self.cwd.as_deref(),
-                self.session_id.as_deref(),
-            );
-            if apply_hook_command_outcome(
-                outcome,
-                event,
-                tool_name,
-                command,
-                &mut reporter,
-                &mut result,
-            ) {
+            if ended {
                 return result;
             }
         }
@@ -787,9 +821,9 @@ impl HookRunner {
         payload.to_string()
     }
 
-    fn mark_once_fired(&self, event: HookEvent, rule: &HookRule, preceding: &[HookRule]) -> bool {
+    fn mark_once_fired(&self, event: HookEvent, rule: &HookRule, preceding: &[(HookRule, Vec<HookCall<'_>>)]) -> bool {
         use sha2::{Digest, Sha256};
-        let occurrence = preceding.iter().filter(|prior| prior.is_once()
+        let occurrence = preceding.iter().filter(|(prior, _)| prior.is_once()
             && prior.command() == rule.command() && prior.matcher() == rule.matcher()).count();
         let identity = serde_json::json!([event.as_str(), rule.matcher(), rule.command(), occurrence]);
         let key = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
@@ -882,8 +916,12 @@ impl HookRunner {
                 let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
                 let parsed = parse_hook_output(&stdout);
-                let primary_message = parsed.primary_message().map(ToOwned::to_owned);
                 match output.status.code() {
+                    // `continue: false` at the end of a turn asks for the end
+                    // it stands at: no word of it is the next input.
+                    Some(0) if parsed.ends_turn && event == HookEvent::TurnEnd => {
+                        HookCommandOutcome::Allow { parsed: ParsedHookOutput { followup: None, ..parsed } }
+                    }
                     Some(0) => {
                         if parsed.deny
                             || parsed.permission_override == Some(PermissionOverride::Deny)
@@ -910,20 +948,12 @@ impl HookRunner {
                             )),
                         }
                     }
-                    Some(code) => HookCommandOutcome::Failed {
-                        parsed: parsed.with_fallback_message(format_hook_failure(
-                            command,
-                            code,
-                            primary_message.as_deref(),
-                            stderr.as_str(),
-                        )),
-                    },
-                    None => HookCommandOutcome::Failed {
-                        parsed: parsed.with_fallback_message(format!(
-                            "{} hook `{command}` terminated by signal while handling `{}`",
-                            event.as_str(),
-                            tool_name
-                        )),
+                    // Any other status, or a signal.
+                    _ => HookCommandOutcome::Failed {
+                        parsed: ParsedHookOutput {
+                            messages: vec![format_hook_failure(command, output.status, &parsed.messages, stderr)],
+                            ..parsed
+                        },
                     },
                 }
             }
@@ -970,6 +1000,8 @@ struct ParsedHookOutput {
     additional_context: Vec<String>,
     denial_reason: Option<String>,
     deny: bool,
+    /// The hook printed `continue: false`.
+    ends_turn: bool,
     permission_override: Option<PermissionOverride>,
     permission_reason: Option<String>,
     updated_input: Option<String>,
@@ -983,10 +1015,6 @@ impl ParsedHookOutput {
             self.messages.push(fallback);
         }
         self
-    }
-
-    fn primary_message(&self) -> Option<&str> {
-        self.messages.first().map(String::as_str)
     }
 }
 
@@ -1013,49 +1041,61 @@ fn merge_parsed_hook_output(target: &mut HookRunResult, parsed: ParsedHookOutput
     }
 }
 
+/// Keep of what a hook said of one file only what holds for the whole patch. An
+/// allow does when the hook gave it for every file the patch changes. An input
+/// it rewrote is an `Edit`'s or a `Write`'s, and a patch has no place for it:
+/// an allow that came with one was for that input and does not count.
+fn hold_for_the_patch(
+    parsed: &mut ParsedHookOutput,
+    rule: &HookRule,
+    files_in_patch: usize,
+    files_allowed: &mut usize,
+    result: &mut HookRunResult,
+) {
+    let rewrote = parsed.updated_input.take().is_some();
+    if rewrote {
+        result.unapplied_input = Some(format!(
+            "A PreToolUse hook rewrote an `Edit` or `Write` input for a file of a patch. \
+             A patch has no such input and stays as it was written. The hook: `{}`",
+            rule.command()
+        ));
+    }
+    if parsed.permission_override == Some(PermissionOverride::Allow) {
+        *files_allowed += usize::from(!rewrote);
+        if *files_allowed < files_in_patch {
+            parsed.permission_override = None;
+            parsed.permission_reason = None;
+        }
+    }
+}
+
 fn apply_hook_command_outcome(
     outcome: HookCommandOutcome,
     event: HookEvent,
-    tool_name: &str,
-    command: &str,
-    reporter: &mut Option<&mut dyn HookProgressReporter>,
     result: &mut HookRunResult,
 ) -> bool {
-    let emit_completed = |reporter: &mut Option<&mut dyn HookProgressReporter>| {
-        if let Some(reporter) = reporter.as_deref_mut() {
-            reporter.on_event(&HookProgressEvent::Completed {
-                event,
-                tool_name: tool_name.to_string(),
-                command: command.to_string(),
-            });
-        }
-    };
     match outcome {
         HookCommandOutcome::Allow { parsed } => {
-            emit_completed(reporter);
             merge_parsed_hook_output(result, parsed);
             false
         }
         HookCommandOutcome::Deny { parsed } => {
-            emit_completed(reporter);
             merge_parsed_hook_output(result, parsed);
             result.denied = true;
             true
         }
         HookCommandOutcome::Failed { parsed } => {
-            emit_completed(reporter);
-            merge_parsed_hook_output(result, parsed);
             result.failed = true;
+            // The tool has run, and a hook that failed judged nothing: only
+            // what it said stays, and the hooks after it still run.
+            if matches!(event, HookEvent::PostToolUse | HookEvent::PostToolUseFailure) {
+                result.messages.extend(parsed.messages);
+                return false;
+            }
+            merge_parsed_hook_output(result, parsed);
             true
         }
         HookCommandOutcome::Cancelled { message } => {
-            if let Some(reporter) = reporter.as_deref_mut() {
-                reporter.on_event(&HookProgressEvent::Cancelled {
-                    event,
-                    tool_name: tool_name.to_string(),
-                    command: command.to_string(),
-                });
-            }
             result.cancelled = true;
             result.messages.push(message);
             true
@@ -1093,9 +1133,14 @@ fn parse_hook_output(stdout: &str) -> ParsedHookOutput {
             parsed.denial_reason = Some(message.to_string());
         }
     }
-    if root.get("continue").and_then(Value::as_bool) == Some(false) || decision == Some("block") {
-        parsed.deny = true;
+    if root.get("continue").and_then(Value::as_bool) == Some(false) {
+        parsed.ends_turn = true;
+        if let Some(reason) = root.get("stopReason").and_then(Value::as_str) {
+            parsed.messages.push(reason.to_string());
+            parsed.denial_reason.get_or_insert_with(|| reason.to_string());
+        }
     }
+    parsed.deny = parsed.ends_turn || decision == Some("block");
     // A `TurnEnd` (Stop) hook can ask the agent to keep working by returning a
     // `followupMessage`, accepted either at the root or under
     // `hookSpecificOutput` (the convention shared with the other camelCase
@@ -1206,7 +1251,7 @@ fn lifecycle_match_target(event: HookEvent, context: &Value) -> Option<&str> {
 /// the way a tool hook does — `Edit` with `file_path` — whichever spelling the
 /// session stores (`core_types::tool_names`, t-96186).
 fn lifecycle_context_to_wire(context: &Value) -> std::borrow::Cow<'_, Value> {
-    use core_types::tool_names::{input_text_to_wire, input_to_wire, wire_tool_name};
+    use core_types::tool_names::input_to_wire;
 
     let Some(name) = context.get("tool_name").and_then(Value::as_str) else {
         return std::borrow::Cow::Borrowed(context);
@@ -1284,16 +1329,17 @@ fn parse_tool_input(tool_input: &str) -> Value {
     serde_json::from_str(tool_input).unwrap_or_else(|_| json!({ "raw": tool_input }))
 }
 
-fn format_hook_failure(command: &str, code: i32, stdout: Option<&str>, stderr: &str) -> String {
-    let mut message = format!("Hook `{command}` exited with status {code}");
-    if let Some(stdout) = stdout.filter(|stdout| !stdout.is_empty()) {
-        message.push_str(": ");
-        message.push_str(stdout);
-    } else if !stderr.is_empty() {
-        message.push_str(": ");
-        message.push_str(stderr);
+/// How a hook failed and all it said: what it wrote to stderr, where most
+/// programs put the reason, then what it printed. The command comes last,
+/// since the end is what a cut takes and a command can be a whole script.
+fn format_hook_failure(command: &str, status: std::process::ExitStatus, printed: &[String], stderr: String) -> String {
+    let mut lines = vec![format!("Hook failed ({status})")];
+    if !stderr.is_empty() {
+        lines.push(stderr);
     }
-    message
+    lines.extend_from_slice(printed);
+    lines.push(format!("Command: {command}"));
+    lines.join("\n")
 }
 
 fn shell_command(command: &str) -> CommandWithStdin {
@@ -1672,22 +1718,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        shell_command, CommandExecution, HookAbortSignal, HookEvent, HookProgressEvent,
-        HookProgressReporter, HookRunResult, HookRunner,
+        shell_command, CommandExecution, HookAbortSignal, HookCall, HookEvent, HookRunResult, HookRunner,
     };
     use crate::config::{RuntimeFeatureConfig, RuntimeHookConfig};
     use crate::hook_test_shell::shell_snippet;
     use crate::permissions::PermissionOverride;
-
-    struct RecordingReporter {
-        events: Vec<HookProgressEvent>,
-    }
-
-    impl HookProgressReporter for RecordingReporter {
-        fn on_event(&mut self, event: &HookProgressEvent) {
-            self.events.push(event.clone());
-        }
-    }
 
     /// `ALL` is the one list the settings loader and `zo hooks` take the event
     /// names from. A variant declared but left out of it would have its hooks
@@ -2239,7 +2274,7 @@ mod tests {
     }
 
     #[test]
-    fn stops_running_failure_hooks_after_failure() {
+    fn a_failure_hook_that_fails_does_not_stop_the_next_one() {
         // given
         let runner = HookRunner::new(RuntimeHookConfig::new(
             Vec::new(),
@@ -2255,15 +2290,9 @@ mod tests {
             runner.run_post_tool_use_failure("bash", r#"{"command":"false"}"#, "command failed");
 
         // then
-        assert!(result.is_failed());
-        assert!(result
-            .messages()
-            .iter()
-            .any(|message| message.contains("broken failure hook")));
-        assert!(!result
-            .messages()
-            .iter()
-            .any(|message| message == "later failure hook"));
+        assert!(result.is_failed() && !result.is_denied());
+        assert!(result.messages()[0].contains("broken failure hook"), "{:?}", result.messages());
+        assert_eq!(result.messages()[1..], ["later failure hook"]);
     }
 
     #[test]
@@ -2277,54 +2306,15 @@ mod tests {
             Vec::new(),
             Vec::new(),
         ));
-        let mut reporter = RecordingReporter { events: Vec::new() };
 
         // when
-        let result = runner.run_pre_tool_use_with_context(
-            "Read",
-            r#"{"path":"README.md"}"#,
-            None,
-            Some(&mut reporter),
-        );
+        let result = runner.run_pre_tool_use("Read", r#"{"path":"README.md"}"#);
 
         // then
         assert_eq!(
             result,
             HookRunResult::allow(vec!["first".to_string(), "second".to_string()])
         );
-        assert_eq!(reporter.events.len(), 4);
-        assert!(matches!(
-            &reporter.events[0],
-            HookProgressEvent::Started {
-                event: HookEvent::PreToolUse,
-                command,
-                ..
-            } if command == &shell_snippet("printf 'first'")
-        ));
-        assert!(matches!(
-            &reporter.events[1],
-            HookProgressEvent::Completed {
-                event: HookEvent::PreToolUse,
-                command,
-                ..
-            } if command == &shell_snippet("printf 'first'")
-        ));
-        assert!(matches!(
-            &reporter.events[2],
-            HookProgressEvent::Started {
-                event: HookEvent::PreToolUse,
-                command,
-                ..
-            } if command == &shell_snippet("printf 'second'")
-        ));
-        assert!(matches!(
-            &reporter.events[3],
-            HookProgressEvent::Completed {
-                event: HookEvent::PreToolUse,
-                command,
-                ..
-            } if command == &shell_snippet("printf 'second'")
-        ));
     }
 
     #[test]
@@ -2352,7 +2342,7 @@ mod tests {
     }
 
     #[test]
-    fn abort_signal_cancels_long_running_hook_and_reports_progress() {
+    fn abort_signal_cancels_long_running_hook() {
         let runner = HookRunner::new(RuntimeHookConfig::new(
             vec![shell_snippet("sleep 5")],
             Vec::new(),
@@ -2360,7 +2350,6 @@ mod tests {
         ));
         let abort_signal = HookAbortSignal::new();
         let abort_signal_for_thread = abort_signal.clone();
-        let mut reporter = RecordingReporter { events: Vec::new() };
 
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
@@ -2371,24 +2360,9 @@ mod tests {
             "bash",
             r#"{"command":"sleep 5"}"#,
             Some(&abort_signal),
-            Some(&mut reporter),
         );
 
         assert!(result.is_cancelled());
-        assert!(reporter.events.iter().any(|event| matches!(
-            event,
-            HookProgressEvent::Started {
-                event: HookEvent::PreToolUse,
-                ..
-            }
-        )));
-        assert!(reporter.events.iter().any(|event| matches!(
-            event,
-            HookProgressEvent::Cancelled {
-                event: HookEvent::PreToolUse,
-                ..
-            }
-        )));
     }
 
     #[test]
@@ -2419,6 +2393,49 @@ mod tests {
         assert_eq!(result.permission_override(), Some(PermissionOverride::Deny));
         assert_eq!(result.denial_reason(), Some("policy forbid"));
         assert!(!result.messages().iter().any(|m| m.contains("second hook should not run")));
+    }
+
+    /// What a failing hook wrote to stderr is told beside what it printed, with
+    /// the status it ended with.
+    #[test]
+    fn a_failing_hook_tells_both_outputs_and_its_status() {
+        let runner = HookRunner::new(RuntimeHookConfig::new(
+            Vec::new(),
+            vec![shell_snippet("printf 'checking'; printf 'no such module' >&2; exit 7")],
+            Vec::new(),
+        ));
+        let result = runner.run_post_tool_use_with_context("Edit", "{}", "done", false, None);
+        assert!(result.is_failed());
+        let [message] = result.messages() else {
+            panic!("one message: {:?}", result.messages());
+        };
+        for part in ["7", "checking", "no such module"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    /// `continue: false` stops with its `stopReason`. At the end of a turn it
+    /// asks for that end, so the reason is not the next input, and neither is
+    /// that of a `decision` or a `followupMessage` beside it.
+    #[test]
+    fn a_stop_tells_its_reason_and_ends_a_turn() {
+        let runner = HookRunner::new(
+            RuntimeHookConfig::new(
+                vec![shell_snippet(r#"printf '{"continue":false,"stopReason":"build failed"}'"#)],
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_turn_end(vec![shell_snippet(
+                r#"printf '{"continue":false,"stopReason":"enough","decision":"block","reason":"go on","followupMessage":"more"}'"#,
+            )]),
+        );
+        let stopped = runner.run_pre_tool_use("Bash", "{}");
+        assert!(stopped.is_denied());
+        assert_eq!(stopped.denial_reason(), Some("build failed"));
+        assert_eq!(stopped.messages(), ["build failed"]);
+
+        let ended = runner.run_lifecycle_event(HookEvent::TurnEnd, &serde_json::json!({}));
+        assert!(!ended.is_denied() && ended.followup().is_none(), "{ended:?}");
     }
 
     #[test]
@@ -2462,16 +2479,16 @@ mod tests {
         runner.set_cwd(&dir);
         runner.set_session_context("sess-hook-1", Some(dir.join("transcript.jsonl")));
         runner.set_permission_mode("workspace-write");
-        let rules = vec![rule];
+        let told_of = |prompt: &'static str| {
+            let name = HookEvent::UserPromptSubmit.as_str();
+            [(rule.clone(), vec![HookCall { tool_name: name, tool_input: prompt.into(), patched: None }])]
+        };
 
         let first = runner.run_commands(
             HookEvent::UserPromptSubmit,
-            &rules,
-            HookEvent::UserPromptSubmit.as_str(),
-            r#"{"prompt":"hello"}"#,
+            &told_of(r#"{"prompt":"hello"}"#),
             None,
             false,
-            None,
             None,
         );
         let payload_text = first.messages().join("");
@@ -2483,15 +2500,153 @@ mod tests {
 
         let second = runner.run_commands(
             HookEvent::UserPromptSubmit,
-            &rules,
-            HookEvent::UserPromptSubmit.as_str(),
-            r#"{"prompt":"hello again"}"#,
+            &told_of(r#"{"prompt":"hello again"}"#),
             None,
             false,
             None,
-            None,
         );
         assert!(second.messages().is_empty(), "once:true rule must not fire twice");
+    }
+
+    /// A call of the patch tool with `operations`.
+    fn patch_call(operations: &str) -> String {
+        serde_json::json!({ "input": format!("*** Begin Patch\n{operations}\n*** End Patch") }).to_string()
+    }
+
+    /// Each run of a hook that prints what it was told, as the tool's name and
+    /// its input.
+    fn told(result: &HookRunResult) -> Vec<(String, serde_json::Value)> {
+        let read = |message: &String| {
+            let payload: serde_json::Value = serde_json::from_str(message).expect("the payload");
+            (payload["tool_name"].as_str().expect("a name").to_string(), payload["tool_input"].clone())
+        };
+        result.messages().iter().map(read).collect()
+    }
+
+    /// `apply_patch` is how some models make the change others make with `Edit`
+    /// or `Write`. A rule that knows only those hears of each file the patch
+    /// changes in that way, as the call that names it, and after the patch only
+    /// of the files that are there. A rule that knows the patch hears of it once.
+    #[test]
+    fn a_rule_for_edits_hears_of_each_file_a_patch_changes() {
+        let patch = patch_call(
+            "*** Add File: b.md\n+x\n*** Update File: a.rs\n-x\n+y\n*** Update File: a.rs\n-y\n+z\n\
+             *** Update File: old.rs\n*** Move to: new.rs\n-x\n+y\n*** Delete File: d.rs",
+        );
+        let folder = std::path::Path::new("work");
+        let of = |name: &str, path: &str| {
+            (name.to_string(), serde_json::json!({ "file_path": folder.join(path).to_string_lossy() }))
+        };
+        let whole = ("apply_patch".to_string(), serde_json::from_str::<serde_json::Value>(&patch).expect("json"));
+        let (added, edited, moved, put, deleted) =
+            (of("Write", "b.md"), of("Edit", "a.rs"), of("Edit", "old.rs"), of("Write", "new.rs"), of("Write", "d.rs"));
+        for (matcher, before, after) in [
+            (
+                "Edit|Write",
+                vec![added.clone(), edited.clone(), moved.clone(), put.clone(), deleted.clone()],
+                vec![added.clone(), edited.clone(), put.clone()],
+            ),
+            ("^Edit$", vec![edited.clone(), moved], vec![edited]),
+            ("write_file", vec![added.clone(), put.clone(), deleted], vec![added, put]),
+            ("Edit|apply_patch", vec![whole.clone()], vec![whole.clone()]),
+            ("*", vec![whole.clone()], vec![whole]),
+            ("Bash", Vec::new(), Vec::new()),
+        ] {
+            let command = shell_snippet("cat");
+            let runner = HookRunner::new(
+                RuntimeHookConfig::default()
+                    .with_pre_tool_use_rule(matcher, command.clone())
+                    .with_post_tool_use_rule(matcher, command.clone())
+                    .with_post_tool_use_failure_rule(matcher, command),
+            )
+            .with_cwd(folder);
+            assert_eq!(told(&runner.run_pre_tool_use("apply_patch", &patch)), before, "{matcher}");
+            let done = runner.run_post_tool_use_with_context("apply_patch", &patch, "patched", false, None);
+            assert_eq!(told(&done), after, "{matcher}");
+            // A patch that failed took no file away.
+            assert_eq!(told(&runner.run_post_tool_use_failure("apply_patch", &patch, "no")), before, "{matcher}");
+            let unreadable = serde_json::json!({ "input": "*** Update File: a.rs" }).to_string();
+            let heard = told(&runner.run_pre_tool_use("apply_patch", &unreadable)).len();
+            assert_eq!(heard, usize::from(matcher.contains("apply_patch") || matcher == "*"), "{matcher}");
+        }
+    }
+
+    /// A hook's allow of one file is not an allow of the patch: it holds when
+    /// the hook allowed every file the patch changes. A question about one file
+    /// is a question about the patch, whatever is said of the next.
+    #[cfg(unix)]
+    #[test]
+    fn a_patch_is_allowed_only_when_every_file_of_it_is() {
+        let says = |decision: &str| {
+            format!(r#"printf '{{"hookSpecificOutput":{{"permissionDecision":"{decision}","permissionDecisionReason":"said"}}}}'"#)
+        };
+        let script = format!(
+            r#"case "$HOOK_TOOL_INPUT" in *src/*) {};; *doc/*) {};; *out/*) {};; esac"#,
+            says("allow"),
+            says("ask"),
+            r#"printf '{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"file_path":"b"}}}'"#
+        );
+        let (src, doc, other) =
+            ("*** Update File: src/a.rs\n-x\n+y", "*** Update File: doc/a.md\n-x\n+y", "*** Update File: a\n-x\n+y");
+        let added = "*** Add File: src/b.rs\n+x";
+        for (matcher, files, decision) in [
+            ("Edit|Write", vec![src], Some(PermissionOverride::Allow)),
+            ("Edit|Write", vec![src, added], Some(PermissionOverride::Allow)),
+            ("Edit|Write", vec![src, other], None),
+            ("Edit|Write", vec![other, src], None),
+            ("Edit|Write", vec![doc, src], Some(PermissionOverride::Ask)),
+            // The rule is never told of the file the patch adds.
+            ("Edit", vec![src, added], None),
+            // The allow was for the input the hook rewrote, which is not taken.
+            ("Edit|Write", vec!["*** Update File: out/a.rs\n-x\n+y"], None),
+        ] {
+            let runner = HookRunner::new(RuntimeHookConfig::default().with_pre_tool_use_rule(matcher, script.clone()))
+                .with_cwd("work");
+            let result = runner.run_pre_tool_use("apply_patch", &patch_call(&files.join("\n")));
+            assert_eq!(result.permission_override(), decision, "{matcher}: {files:?}");
+            assert_eq!(result.permission_reason(), decision.map(|_| "said"), "{matcher}: {files:?}");
+        }
+    }
+
+    /// After the patch a refusal takes no file back, so the hook that refused one
+    /// is told of the next as well. Before it the first refusal settles it.
+    #[test]
+    fn a_hook_that_refuses_a_written_file_is_told_of_the_next() {
+        let patch = patch_call("*** Add File: a\n+x\n*** Add File: b\n+x");
+        let refuses = shell_snippet("printf 'lint' >&2; exit 2");
+        let runner = HookRunner::new(
+            RuntimeHookConfig::default()
+                .with_pre_tool_use_rule("Write", refuses.clone())
+                .with_post_tool_use_rule("Write", refuses)
+                .with_post_tool_use_rule("Write", shell_snippet("printf 'the rule after it'")),
+        );
+        let before = runner.run_pre_tool_use("apply_patch", &patch);
+        assert_eq!(before.messages(), ["PreToolUse hook refused `a`, a file of this patch", "lint"]);
+        let after = runner.run_post_tool_use_with_context("apply_patch", &patch, "patched", false, None);
+        assert!(after.is_denied());
+        assert_eq!(
+            after.messages(),
+            [
+                "PostToolUse hook refused `a`, a file of this patch",
+                "lint",
+                "PostToolUse hook refused `b`, a file of this patch",
+                "lint",
+            ]
+        );
+    }
+
+    /// `once` counts the rule: it runs for every file of the first patch, and
+    /// for none of the second.
+    #[test]
+    fn a_once_rule_hears_of_every_file_of_one_patch() {
+        let runner = HookRunner::new(RuntimeHookConfig::default());
+        let patch = patch_call("*** Add File: a\n+x\n*** Add File: b\n+x");
+        let rule = crate::config::HookRule::any(shell_snippet("cat")).with_once(true);
+        let rules = [(rule, runner.files_patched(HookEvent::PreToolUse, "apply_patch", &patch))];
+        for heard in [2, 0] {
+            let result = runner.run_commands(HookEvent::PreToolUse, &rules, None, false, None);
+            assert_eq!(told(&result).len(), heard);
+        }
     }
 
     #[test]
@@ -2517,15 +2672,17 @@ mod tests {
         };
         let rule = crate::config::HookRule::any(cmd).with_async(true);
         let runner = HookRunner::new(RuntimeHookConfig::default());
+        let call = HookCall {
+            tool_name: HookEvent::Notification.as_str(),
+            tool_input: r#"{"notification_type":"idle_prompt"}"#.into(),
+            patched: None,
+        };
         let start = Instant::now();
         let res = runner.run_commands(
             HookEvent::Notification,
-            &[rule],
-            HookEvent::Notification.as_str(),
-            r#"{"notification_type":"idle_prompt"}"#,
+            &[(rule, vec![call])],
             None,
             false,
-            None,
             None,
         );
         assert!(!res.is_denied());

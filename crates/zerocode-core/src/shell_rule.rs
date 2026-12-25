@@ -19,6 +19,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub mod check;
 mod classify;
+pub mod commands;
 pub mod kill;
 pub mod parse;
 mod read_list;
@@ -31,8 +32,8 @@ pub use classify::classify_command;
 pub use parse::split_command_segments;
 use parse::{extract_first_command, extract_sudo_inner, strip_command_wrappers};
 pub use read_list::{
-    GIT_CONSTRAINED, GIT_DIFF_HELPERS_OFF, GIT_DIFF_VERBS, branch_query, git_read_options,
-    remote_query,
+    GIT_CONSTRAINED, GIT_DIFF_HELPERS_OFF, GIT_DIFF_VERBS, Handed, branch_query, git_read_options,
+    handed, remote_query,
 };
 
 /// Result of validating a bash command before execution.
@@ -229,67 +230,73 @@ fn read_only_refusal(command: &str, reports: bool) -> Option<String> {
                 .to_string(),
         );
     }
-    for simple in read.pipelines.iter().flatten() {
-        if !simple.nested.is_empty() {
-            return Some(
-                "Command substitution is not allowed in read-only mode (the inner command cannot be verified)"
-                    .to_string(),
-            );
-        }
-        if simple.assigned {
-            return Some(
-                "A NAME=value before a command can change what it runs (GIT_EXTERNAL_DIFF, PATH), so it is not allowed in read-only mode"
-                    .to_string(),
-            );
-        }
-        if simple
-            .words
-            .iter()
-            .any(|word| !word.subs.is_empty() || word.arithmetic)
-        {
-            return Some(
-                "Command substitution is not allowed in read-only mode (the inner command cannot be verified)"
-                    .to_string(),
-            );
-        }
-        if let Some(name) = simple.words.iter().find_map(|word| word.params.first()) {
-            return Some(format!(
-                "'${name}' is filled in by the shell when it runs, so the command cannot be verified and is not allowed in read-only mode"
-            ));
-        }
-        if let Some(word) = simple.words.iter().find(|word| word.unread) {
-            return Some(format!(
-                "'{}' holds letters the shell decodes when it runs ($'\\x…', $\"…\"), so the command cannot be verified and is not allowed in read-only mode",
-                word.text
-            ));
-        }
-        if simple.filled {
-            return Some(
-                "What a redirection, here-string or here-document reads is filled in by the shell when it runs, so the command cannot be verified and is not allowed in read-only mode"
-                    .to_string(),
-            );
-        }
-        let words: Vec<read_list::Arg<'_>> = simple
-            .words
-            .iter()
-            .map(|word| read_list::Arg {
-                text: word.text.as_str(),
-                glob: word.glob,
-                splits: word.splits,
-            })
-            .collect();
-        if let Some(reason) = read_list::refusal(&words, reports) {
-            return Some(reason);
-        }
+    let refused = read
+        .pipelines
+        .iter()
+        .flatten()
+        .find_map(|simple| simple_refusal(simple, reports));
+    if refused.is_some() {
+        return refused;
     }
     // Last, so that a refusal with a plainer reason names it.
-    if read.unsure {
+    read.unsure.then(|| {
+        "bash or dash may read this command otherwise than it reads here (a carriage return, a `((`, an open quote, an end of a here-document or a substitution they do not agree on), so the command cannot be verified and is not allowed in read-only mode"
+            .to_string()
+    })
+}
+
+/// Why one simple command, read surely and sending nothing into a file, is not
+/// proven read-only.
+fn simple_refusal(simple: &script::Command, reports: bool) -> Option<String> {
+    if !simple.nested.is_empty() {
         return Some(
-            "bash or dash may read this command otherwise than it reads here (a carriage return, a `((`, an open quote, an end of a here-document or a substitution they do not agree on), so the command cannot be verified and is not allowed in read-only mode"
+            "Command substitution is not allowed in read-only mode (the inner command cannot be verified)"
                 .to_string(),
         );
     }
-    None
+    if simple.assigned {
+        return Some(
+            "A NAME=value before a command can change what it runs (GIT_EXTERNAL_DIFF, PATH), so it is not allowed in read-only mode"
+                .to_string(),
+        );
+    }
+    if simple
+        .words
+        .iter()
+        .any(|word| !word.subs.is_empty() || word.arithmetic)
+    {
+        return Some(
+            "Command substitution is not allowed in read-only mode (the inner command cannot be verified)"
+                .to_string(),
+        );
+    }
+    if let Some(name) = simple.words.iter().find_map(|word| word.params.first()) {
+        return Some(format!(
+            "'${name}' is filled in by the shell when it runs, so the command cannot be verified and is not allowed in read-only mode"
+        ));
+    }
+    if let Some(word) = simple.words.iter().find(|word| word.unread) {
+        return Some(format!(
+            "'{}' holds letters the shell decodes when it runs ($'\\x…', $\"…\"), so the command cannot be verified and is not allowed in read-only mode",
+            word.text
+        ));
+    }
+    if simple.filled {
+        return Some(
+            "What a redirection, here-string or here-document reads is filled in by the shell when it runs, so the command cannot be verified and is not allowed in read-only mode"
+                .to_string(),
+        );
+    }
+    let words: Vec<read_list::Arg<'_>> = simple
+        .words
+        .iter()
+        .map(|word| read_list::Arg {
+            text: word.text.as_str(),
+            glob: word.glob,
+            splits: word.splits,
+        })
+        .collect();
+    read_list::refusal(&words, reports)
 }
 
 /// Whether `command` is proven read-only by the same rule that gates

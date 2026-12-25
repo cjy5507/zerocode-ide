@@ -241,7 +241,7 @@ pub fn choice_from(env: Option<&str>, settings: &Path) -> ModeChoice {
         .or_else(|| {
             std::fs::read_to_string(settings)
                 .ok()
-                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|text| core_types::json::settings_value(&text).ok())
                 .and_then(|value| {
                     value
                         .get(SETTINGS_MODE_KEY)
@@ -677,13 +677,15 @@ pub struct Limits {
     pub parent_liveness_poll: Duration,
     /// How often the parent looks for a child's result file.
     pub result_poll: Duration,
-    /// Connect-and-answer budget for one call on a child's or parent's channel.
+    /// Connect-and-answer budget for one call on a child's or parent's channel,
+    /// but for an MCP call.
     pub channel_timeout: Duration,
     /// How long a parent waits for one pane turn to show progress — a line
     /// more on the child's transcript — before it ends the pane. Time spent
     /// working does not count against it, nor does time spent waiting on a
     /// person or on a tool call the child is running; time spent stuck does
-    /// (t-11458, t-12076).
+    /// (t-11458, t-12076). A child waits as long for its parent to answer an
+    /// MCP call, which the parent limits itself.
     pub pane_quiet: Duration,
     /// While a pane child is quiet, how often its parent asks it whether it
     /// is waiting on a person or running a tool call (the open questions and
@@ -769,7 +771,7 @@ impl Limits {
     pub fn load() -> Self {
         let settings = std::fs::read_to_string(crate::default_config_home().join("settings.json"))
             .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+            .and_then(|text| core_types::json::settings_value(&text).ok());
         Self::from_settings(settings.as_ref())
     }
 }

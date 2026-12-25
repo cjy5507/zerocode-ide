@@ -775,14 +775,11 @@ mod tests {
         assert_eq!(notices.get(), 0, "fail-fast must not schedule a backoff");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn rate_limit_cap_of_one_absorbs_a_burst_then_hands_over() {
         // One short capacity retry (a burst 429 is absorbed) and then the error
         // propagates so the caller can hand over — instead of the full
-        // wall-clock ladder (ten backoffs).
-        // Sleeps one real backoff: `rate_limit_backoff(0)` is a deterministic
-        // 3.75s (jitter offset is 0 at attempt 0), and the crate's tokio dev
-        // features do not include `test-util`, so there is no virtual clock.
+        // wall-clock ladder (ten backoffs). The paused clock jumps the wait.
         let attempts = std::cell::Cell::new(0u32);
         let notices = std::cell::Cell::new(0u32);
         let result: Result<(), String> = retry_async(
@@ -808,15 +805,12 @@ mod tests {
     /// [`RATE_LIMIT_MAX_ELAPSED`] account budget (t-5499: ten backoffs, 240 s,
     /// in front of a fallback that answered the same prompt in 4.6 s).
     ///
-    /// Sleeps two real rate-limit backoffs — the crate's tokio dev features do
-    /// not include `test-util`, so there is no virtual clock — which is why the
-    /// elapsed assertion is a ceiling well under the budget rather than an
-    /// equality.
-    #[tokio::test]
+    /// The paused clock jumps the two backoffs and still counts them.
+    #[tokio::test(start_paused = true)]
     async fn main_turn_capacity_burst_hands_over_on_the_third_capacity_error() {
         let attempts = std::cell::Cell::new(0u32);
         let notices = std::cell::Cell::new(0u32);
-        let started = Instant::now();
+        let started = tokio::time::Instant::now();
         let result: Result<(), String> = retry_async(
             "test",
             None,

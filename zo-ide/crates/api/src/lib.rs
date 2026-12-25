@@ -40,13 +40,12 @@ pub use model_price::{CivilDate, ModelPrice, SystemOneRate, model_price, systemo
 pub use error::{ApiError, CapacityScope, ProviderErrorClass, context_overflow_ceiling_tokens};
 pub use prompt_cache::{
     attempt_for_session, conversation_marker_ttl, conversation_markers,
-    warm_prefixes_for_session, WarmPrefix,
-    doctor_cache_summary, note_attempt, note_context_trim, note_context_trim_declined, read_break_ledger, ContextTrimQuote,
-    read_request_ledger, read_sweep_marker, CacheBreakEvent,
+    note_attempt, note_context_trim, note_context_trim_declined, ContextTrimQuote,
+    read_request_ledger, CacheBreakEvent,
     break_row_axis, summarize_cache_ledger, CacheBreakLedgerRow, CacheLedgerSummary,
     DivergedWireMessage, MarkerRecord, NoAxisBreakCause, PromptCache, PromptCacheConfig,
-    PromptCacheDoctorSummary, PromptCachePaths, PromptCacheRecord, PromptCacheStats,
-    RequestLedgerRow, SweepMarker, SUB_AGENT_ID_PREFIX,
+    PromptCachePaths, PromptCacheRecord, PromptCacheStats,
+    RequestLedgerRow, SUB_AGENT_ID_PREFIX,
     WireMessageShape, sent_prefix_labels,
     LOW_CACHE_HIT_STREAK_WARNING_THRESHOLD, MARKER_SLOT_ANCHOR, MARKER_SLOT_ROLLING,
     MARKER_SLOT_SYSTEM, NON_MESSAGE_MARKER_INDEX, PROMPT_CACHE_CAP_TRIM_MIN_IDLE_DAYS,
@@ -94,7 +93,7 @@ pub use providers::google_auth::{
     load_google_oauth_client_config,
 };
 pub use providers::openai_compat::{
-    OpenAiCompatClient, OpenAiCompatConfig, discover_models, discover_models_with_bearer,
+    OpenAiCompatClient, OpenAiCompatConfig, discover_models_with_bearer,
 };
 pub use providers::openai_oauth::{
     OPENAI_OAUTH_CALLBACK_PORT, account_id_from_id_token, exchange_openai_code,
@@ -105,14 +104,13 @@ pub use providers::{
     ANTHROPIC_FABLE_MODEL_ALIAS, ANTHROPIC_LATEST_MODEL_ALIAS,
     ANTHROPIC_OPUS_MODEL_ALIAS, GOOGLE_LATEST_MODEL_ALIAS,
     OPENAI_LATEST_MODEL_ALIAS, XAI_LATEST_MODEL_ALIAS,
-    BandDifficulty,
     CUSTOM_PROVIDERS_ENV, EXPERIMENTAL_PROVIDERS_ENV,
-    MODEL_CONTEXT_WINDOWS_ENV, MODEL_EFFORT_CEILINGS_ENV, ULTRA_BAND_ENV,
+    MODEL_CONTEXT_WINDOWS_ENV, MODEL_EFFORT_CEILINGS_ENV,
     CustomProviderUsability, EditToolForm, FinishRule, HarnessProfile, HarnessValueSource, KeySource, ModelClass, PromptSet, ToolSet,
     ProviderCatalogEntry, ProviderKind, ProviderMetadata, RouterPriors,
     WireRoute,
     CLAUDE_CODE_IDENTITY_LINE,
-    accepted_efforts, apply_non_anthropic_identity, band_difficulty_for_messages, band_difficulty_for_request, builtin_model_catalog_json, builtin_provider_catalog, catalog_family_id,
+    accepted_efforts, apply_non_anthropic_identity, builtin_model_catalog_json, builtin_provider_catalog, catalog_family_id,
     context_window_for_model, custom_provider_catalog, custom_provider_for_model, custom_providers_unreadable, own_fast_model_ref, metadata_for_model, custom_provider_usability_catalog, custom_provider_usable_catalog, declared_model_class, detect_provider_kind, format_provider_model_ref,
     family_alias_for, first_party_lineup, reasoning_passport, REASONING_PASSPORT_LABEL,
     effective_effort_for_model,
@@ -134,7 +132,6 @@ pub use providers::{
     find_service_keys_in_keychain, find_reference_keys_in_keychain, reference_key_in_window_keychain,
     ReferenceKey,
     preserved_thinking_generation, rejects_forced_tool_choice, resolve_catalog_alias,
-    resolve_effort_band,
     exact_model_reference, resolve_model_alias,
     refusal_fallback_candidates, refusal_fallback_model, refusal_route_candidates,
     resolve_registered_model_alias,

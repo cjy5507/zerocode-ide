@@ -362,7 +362,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Follow a leaf-symlink chain (bounded like Linux `MAXSYMLINKS`) to the file
 /// replacement actually targets. Mirrors the leaf-following half of
-/// `tools`' `resolve_for_boundary_check`; parent directories resolve through
+/// `core_types::paths::resolve_for_boundary_check`; parent directories resolve through
 /// the OS during the rename itself. A cycle (or an unreadable/absurdly long
 /// chain) refuses with the `ELOOP`-style error plain `fs::write` produced,
 /// instead of renaming the temp file over the link itself.
@@ -651,12 +651,6 @@ mod tests {
         assert_eq!(mode(), 0o700, "a folder that already stood");
         let _ = std::fs::remove_dir_all(root);
     }
-
-    /// `zo serve` rehydration enumerates only the in-tree `.zo/sessions/`
-    /// `*.jsonl` transcripts — never the ephemeral one-shot dir, never
-    /// non-session files. (`ZO_SESSION_ROOT` overrides the Project dir, so
-    /// this exercises the real path without touching the working tree.)
-
 
     #[test]
     fn empty_session_root_falls_back_to_scoped_zo_paths() {

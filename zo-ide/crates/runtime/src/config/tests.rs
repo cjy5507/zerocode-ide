@@ -4,7 +4,6 @@ use super::parsers::{
 use super::{
     merge_allow_always_rules, persist_allow_always_rules, ConfigLoader, ConfigSource, HookMatcher,
     HookRule, McpServerConfig, McpTransport, ResolvedPermissionMode, RuntimeHookConfig,
-    ZO_SETTINGS_SCHEMA_NAME,
 };
 use crate::json::JsonValue;
 use crate::sandbox::FilesystemIsolationMode;
@@ -645,7 +644,6 @@ fn loads_and_merges_zo_config_files_by_precedence() {
         .load()
         .expect("config should load");
 
-    assert_eq!(ZO_SETTINGS_SCHEMA_NAME, "SettingsSchema");
     assert_eq!(loaded.loaded_entries().len(), 3);
     assert_eq!(loaded.loaded_entries()[0].source, ConfigSource::User);
     assert_eq!(
@@ -3907,7 +3905,7 @@ fn hook_matcher_treats_hyphens_as_exact_and_parses_per_rule_options() {
         vec!["echo one".to_string()]
     );
     assert!(
-        !config.hooks().has_matching_rules(HookEvent::PostToolUse, Some("Read")),
+        config.hooks().matching_rules(HookEvent::PostToolUse, Some("Read")).is_empty(),
         "group-level enabled:false disables nested hook rules"
     );
 

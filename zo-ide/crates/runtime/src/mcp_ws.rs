@@ -18,7 +18,7 @@ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use crate::mcp_client::McpRemoteTransport;
 use crate::mcp_http_common::resolve_headers_helper;
 use crate::mcp_stdio::{
-    inbound_event_for_notification, InboundEvent, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
+    inbound_event_for_notification, notification_message, InboundEvent, JsonRpcId, JsonRpcRequest, JsonRpcResponse,
     McpInitializeParams, McpInitializeResult, McpListResourcesParams, McpListResourcesResult,
     McpListToolsParams, McpListToolsResult, McpReadResourceParams, McpReadResourceResult,
     McpToolCallParams, McpToolCallResult,
@@ -29,7 +29,6 @@ type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 /// An active WebSocket connection to a remote MCP server.
 #[derive(Debug)]
 pub struct McpWsProcess {
-    url: String,
     stream: WsStream,
     /// Inbound notifications (`tools/list_changed`) captured off the socket while
     /// reading responses, drained by [`Self::poll_inbound`] — the same lazy
@@ -44,6 +43,8 @@ impl McpWsProcess {
     /// OAuth-authenticated server). Unlike SSE/HTTP, a WebSocket carries auth only
     /// in the opening handshake — frames have no headers — so the bearer is
     /// attached here; an externally refreshed token is picked up on reconnect.
+    /// It is attached only if it was given at this `ws` address, and today
+    /// `zo mcp login` signs in to `http` and `sse` servers only.
     pub async fn connect(
         transport: &McpRemoteTransport,
         auth_server_name: Option<String>,
@@ -55,11 +56,11 @@ impl McpWsProcess {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
 
         let mut merged_headers = transport.headers.clone();
-        let helper_headers = resolve_headers_helper(transport.headers_helper.as_deref(), false)?;
+        let helper_headers = resolve_headers_helper(transport.headers_helper.as_deref(), false).await?;
         merged_headers.extend(helper_headers);
         if let Some(token) = auth_server_name
             .as_deref()
-            .and_then(crate::mcp_oauth::get_mcp_bearer_token)
+            .and_then(|name| crate::mcp_oauth::get_mcp_bearer_token(name, &transport.url))
         {
             merged_headers.insert("Authorization".to_string(), format!("Bearer {token}"));
         }
@@ -78,7 +79,6 @@ impl McpWsProcess {
         .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error))?;
 
         Ok(Self {
-            url: transport.url.clone(),
             stream,
             inbound_events: Vec::new(),
         })
@@ -149,12 +149,12 @@ impl McpWsProcess {
     }
 
     /// Send a JSON-RPC notification (no `id`, no response expected).
-    pub async fn send_notification(&mut self, method: &str) -> io::Result<()> {
-        let notification = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": method
-        });
-        let payload = serde_json::to_string(&notification)
+    pub async fn send_notification(
+        &mut self,
+        method: &str,
+        params: Option<serde_json::Value>,
+    ) -> io::Result<()> {
+        let payload = serde_json::to_string(&notification_message(method, params))
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         self.stream
             .send(Message::Text(payload))
@@ -198,11 +198,6 @@ impl McpWsProcess {
         self.stream.close(None).await.map_err(io::Error::other)
     }
 
-    #[must_use]
-    pub fn url(&self) -> &str {
-        &self.url
-    }
-
     async fn read_jsonrpc_response<TResult: DeserializeOwned>(
         &mut self,
         method: &str,
@@ -231,8 +226,7 @@ impl McpWsProcess {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         format!(
-                            "WebSocket stream for {} closed while waiting for {method} response to {expected_id:?}: {detail}",
-                            self.url
+                            "WebSocket stream closed while waiting for {method} response to {expected_id:?}: {detail}"
                         ),
                     ));
                 }
@@ -266,8 +260,7 @@ impl McpWsProcess {
         Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             format!(
-                "WebSocket stream for {} ended before returning {method} response to {expected_id:?}",
-                self.url
+                "WebSocket stream ended before returning {method} response to {expected_id:?}"
             ),
         ))
     }

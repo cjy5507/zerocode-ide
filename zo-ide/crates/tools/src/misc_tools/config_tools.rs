@@ -160,8 +160,8 @@ pub(crate) fn supported_config_setting(setting: &str) -> Option<ConfigSettingSpe
             options: Some(&["auto", "light", "dark"]),
         },
         // Free-form (no `options`): custom styles live in
-        // `.zo/output-styles/*.md`, so the valid set is open-ended —
-        // `/output-style` validates against the resolvable styles instead.
+        // `.zo/output-styles/*.md`, so the valid set is open-ended. A name no
+        // style has leaves the stock prompt.
         // Scope Settings (= `.zo/settings.local.json`): Claude Code parity,
         // the style choice is per-project.
         "outputStyle" => ConfigSettingSpec {
@@ -312,7 +312,7 @@ pub(crate) fn read_json_object(path: &Path) -> Result<serde_json::Map<String, Va
             if contents.trim().is_empty() {
                 return Ok(serde_json::Map::new());
             }
-            serde_json::from_str::<Value>(&contents)
+            core_types::json::settings_value(&contents)
                 .map_err(|error| error.to_string())?
                 .as_object()
                 .cloned()
@@ -330,11 +330,8 @@ pub(crate) fn write_json_object(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(value).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())
+    let contents = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    runtime::file_ops::replace_file_atomic(path, contents.as_bytes()).map_err(|error| error.to_string())
 }
 
 pub(crate) fn get_nested_value<'a>(
@@ -578,6 +575,24 @@ mod tests {
             format_plan_markdown("do X", Some("   ")).starts_with("# Plan\n"),
             "blank summary falls back to the default title"
         );
+    }
+
+    /// The settings file is replaced whole, never written over: the loader
+    /// takes no lock, and it must not meet half a document. A second name of
+    /// the old file still holds what it held.
+    #[cfg(unix)]
+    #[test]
+    fn a_changed_setting_replaces_the_file_in_one_step() {
+        const BEFORE: &str = r#"{"theme":"nord"}"#;
+        let dir = tempfile::tempdir().expect("a config home");
+        let (settings, second_name) = (dir.path().join("settings.json"), dir.path().join("second-name"));
+        std::fs::write(&settings, BEFORE).expect("the settings");
+        std::fs::hard_link(&settings, &second_name).expect("a second name");
+        let mut document = read_json_object(&settings).expect("read");
+        document.insert("theme".to_string(), Value::String("dracula".to_string()));
+        write_json_object(&settings, &document).expect("write");
+        assert_eq!(read_json_object(&settings).expect("read again"), document);
+        assert_eq!(std::fs::read_to_string(&second_name).expect("the old file"), BEFORE);
     }
 
     #[test]

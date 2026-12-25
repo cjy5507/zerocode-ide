@@ -41,8 +41,8 @@
 //! register nothing, so no mode puts that question to a person.
 //!
 //! The shell is not a second road to the store. `zo cron ensure` and
-//! `zo cron remove` are the person's own — typed by them, or sent by the
-//! window on their click — and a shell command of the model's that spells
+//! `zo cron remove` are the person's own — the window itself sends only
+//! `remove`, for a record an earlier build of it left — and a shell command of the model's that spells
 //! either out is refused and sent to the tool, where the question stands
 //! ([`refused_in_a_shell`]); `zo cron show` writes no schedule, and passes
 //! (opening the store, it sets aside an entry that does not read, as every

@@ -46,11 +46,11 @@ impl SmartTurnWiring {
 }
 
 /// What one turn brings to its Smart install: its size, the effort it
-/// starts on (floor, band ceiling) and where its route facts go (t-5872).
+/// starts on and where its route facts go (t-5872).
 #[derive(Clone, Copy)]
 pub(crate) struct SmartTurnInput<'a> {
     pub(crate) complexity: runtime::RouteTaskComplexity,
-    pub(crate) turn_effort: (Option<api::EffortLevel>, Option<api::EffortLevel>),
+    pub(crate) turn_effort: Option<api::EffortLevel>,
     pub(crate) route_fact: &'a super::route_fact::RouteFactSender,
 }
 
@@ -120,15 +120,14 @@ fn step_effort_config(
     inventory: &runtime::ModelInventory,
     main_model: &str,
     band: runtime::RouteTaskComplexity,
-    turn_effort: (Option<api::EffortLevel>, Option<api::EffortLevel>),
+    turn_effort: Option<api::EffortLevel>,
     route_fact: super::route_fact::RouteFactSender,
 ) -> Option<runtime::StepEffortConfig> {
     let word = tools::step_effort_word(cwd)?;
     if !word.governs() {
         return None;
     }
-    let (floor, ceiling) = turn_effort;
-    let floor = floor?;
+    let effort = turn_effort?;
     let held = held_on(api::detect_provider_kind(main_model));
     let asks = asks_on(word, held);
     let raised = asks && tools::step_effort_raised(cwd);
@@ -153,8 +152,7 @@ fn step_effort_config(
     let (heavier_model, cross_top_model) = rung_neighbours(inventory, main_model);
     Some(runtime::StepEffortConfig {
         applies: held.is_none() && word.applies_with(raised),
-        floor,
-        ceiling,
+        effort,
         band,
         heavier_model,
         lighter_model: api::starvation_demotion_model(main_model).map(|model| api::resolve_model_alias(&model)),

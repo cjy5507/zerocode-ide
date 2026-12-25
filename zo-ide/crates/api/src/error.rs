@@ -1062,11 +1062,14 @@ impl Display for ApiError {
                 last_error,
             } => {
                 write!(f, "api failed after {attempts} attempts: {last_error}")?;
-                let msg = last_error.to_string();
-                if msg.contains("429") || msg.contains("rate_limit") || msg.contains("529") {
+                // For this account's own limit only: a provider out of
+                // capacity has said so, with its own way out, in the refusal.
+                if last_error.is_rate_limit()
+                    && last_error.provider_error_class().capacity_scope() == Some(CapacityScope::Account)
+                {
                     write!(
                         f,
-                        "\n\n  Rate limited. Try:\n    1. /model sonnet  (lower rate limits)\n    2. Wait a minute and retry"
+                        "{HINT_SEPARATOR}Rate limited. Retry later, or choose another model with /model."
                     )?;
                 }
                 Ok(())
@@ -1551,7 +1554,7 @@ mod tests {
     /// 529 hint says "this is NOT your account's rate limit", the classifier
     /// matched `rate limit` inside that denial, and the whole scope split
     /// collapsed back to Account — 300 s of retries plus a 120 s account cool-down
-    /// on a 2 %-utilized window. The retry-exhaustion hint ("Rate limited. Try: …")
+    /// on a 2 %-utilized window. The retry-exhaustion hint ("Rate limited. …")
     /// carried the same hazard before the split existed.
     ///
     /// Asserted over the FULL `Display` output of each hint-carrying error, since
@@ -1620,6 +1623,26 @@ mod tests {
             classify_error_text(&unauthorized.to_string()),
             RetrySignal::Fatal
         );
+    }
+
+    /// The advice under spent retries is for this account's own limit: not for
+    /// a provider out of capacity, and not for a failure whose text happens to
+    /// hold the digits 429.
+    #[test]
+    fn only_the_accounts_own_limit_gets_the_rate_limit_advice() {
+        let spent = |status: u16, body: &str| {
+            ApiError::RetriesExhausted {
+                attempts: 3,
+                last_error: Box::new(api_error(StatusCode::from_u16(status).unwrap(), None, None, body, true)),
+            }
+            .to_string()
+        };
+        assert!(spent(429, "slow down").contains("Rate limited."));
+        for other in [spent(529, "busy"), spent(500, "failed: req_4291")] {
+            assert!(!other.contains("Rate limited."), "{other}");
+        }
+        let fault = api_error(StatusCode::INTERNAL_SERVER_ERROR, None, None, "failed: req_4291", true);
+        assert_eq!(fault.provider_error_class(), ProviderErrorClass::Transient);
     }
 
     /// The reported failure: an `overloaded_error` SSE frame on an HTTP 200

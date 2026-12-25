@@ -345,8 +345,7 @@ impl Scene {
         for path in [cwd, home, &store.join("sessions")] {
             std::fs::create_dir_all(path).expect("scene folders");
         }
-        std::fs::write(home.join("settings.json"), json!({"smart": {"autoClassifier": "off"}}).to_string())
-            .expect("settings");
+        std::fs::write(home.join("settings.json"), "{}").expect("settings");
     }
 
     fn command(&self, binary: &Path) -> Command {
@@ -889,11 +888,7 @@ fn prompt_input_for_a_new_session_leaves_no_files_in_home_across_success_failure
     let cwd = cwd.canonicalize().expect("canonical workspace");
     let settings_path = zo_home.join("settings.json");
     let skill_path = skill_dir.join("SKILL.md");
-    std::fs::write(
-        &settings_path,
-        json!({"smart": {"autoClassifier": "off"}}).to_string(),
-    )
-    .expect("settings");
+    std::fs::write(&settings_path, "{}").expect("settings");
     std::fs::write(
         &skill_path,
         "---\nname: scene-skill\ndescription: A skill the person installed.\n---\nSay hello.\n",
@@ -1509,7 +1504,6 @@ fn prompt_input_discovers_enabled_plugins_without_writing_home_and_matches_norma
     std::fs::write(
         &settings_path,
         json!({
-            "smart": {"autoClassifier": "off"},
             "plugins": {
                 "externalDirectories": [plugin_src.path()],
                 "enabled": { "ext-probe@external": true }

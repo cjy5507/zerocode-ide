@@ -118,7 +118,7 @@ fn a_request_carries_its_own_providers_output_cap_when_another_lists_the_same_id
     let request = empty_request();
     for (model, cap) in [("First/vendor/shared", 2048), ("Second/vendor/shared", 8192)] {
         let wire = zo_ide::session::runtime_bridge::build_message_request(
-            &request, model, false, None, &registry, None, None, None,
+            &request, model, false, None, &registry, None, None,
         );
         assert_eq!(wire.model, "vendor/shared");
         assert_eq!(wire.max_tokens, cap, "{model} carried another endpoint's output cap");
@@ -142,7 +142,7 @@ fn a_read_output_cap_above_the_default_does_not_raise_the_request() {
     let request = empty_request();
     for model in ["Fixture/vendor/model", "Fixture/vendor/routed"] {
         let wire = zo_ide::session::runtime_bridge::build_message_request(
-            &request, model, false, None, &registry, None, None, None,
+            &request, model, false, None, &registry, None, None,
         );
         assert_eq!(wire.max_tokens, 64_000, "{model}: a read ceiling raised the request");
         let cap = api::custom_models::custom_model_capabilities(model).expect("the person's model").max_output_tokens;

@@ -594,19 +594,27 @@ fn agent_input_cwd_threads_into_job() {
 }
 
 #[test]
-fn agent_hook_config_threads_into_job() {
+fn what_a_session_hands_on_reaches_the_job() {
     let _guard = env_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = temp_path("agent-hooks");
     std::env::set_var("ZO_AGENT_STORE", &dir);
-    let hook_config = runtime::RuntimeHookConfig::default()
-        .with_subagent_lifecycle(
-            vec!["echo start".to_string()],
-            vec!["echo stop".to_string()],
-        )
-        // Main-agent-only rule: must be stripped by the sub-agent view below.
-        .with_turn_end(vec!["echo stop-gate".to_string()]);
+    let handed_on = crate::HandedOn {
+        hooks: runtime::RuntimeHookConfig::default()
+            .with_subagent_lifecycle(
+                vec!["echo start".to_string()],
+                vec!["echo stop".to_string()],
+            )
+            // Main-agent-only rule: must be stripped by the sub-agent view below.
+            .with_turn_end(vec!["echo stop-gate".to_string()]),
+        permission_rules: vec![(
+            dir.clone(),
+            runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec!["Bash(git push:*)".to_string()], Vec::new()),
+        )],
+        agent_rules: false,
+        disabled_tools: ["WebSearch".to_string()].into(),
+    };
     let captured = Arc::new(Mutex::new(None::<AgentJob>));
     let captured_for_spawn = Arc::clone(&captured);
 
@@ -654,7 +662,7 @@ fn agent_hook_config_threads_into_job() {
             Ok(())
         },
         None,
-        Some(&hook_config),
+        Some(&handed_on),
     )
     .expect("Agent should succeed");
     std::env::remove_var("ZO_AGENT_STORE");
@@ -664,11 +672,13 @@ fn agent_hook_config_threads_into_job() {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
         .expect("spawn job should be captured");
-    assert_eq!(captured_job.hook_config.subagent_start().len(), 1);
-    assert_eq!(captured_job.hook_config.subagent_stop().len(), 1);
+    assert_eq!(captured_job.handed_on.hooks.subagent_start().len(), 1);
+    assert_eq!(captured_job.handed_on.hooks.subagent_stop().len(), 1);
     // The job carries the sub-agent VIEW of the parent hooks: Stop/TurnEnd is a
     // main-agent contract (CC parity), so it must not reach the sub-agent.
-    assert!(captured_job.hook_config.turn_end().is_empty());
+    assert!(captured_job.handed_on.hooks.turn_end().is_empty());
+    assert_eq!(captured_job.handed_on.permission_rules, handed_on.permission_rules);
+    assert_eq!(captured_job.handed_on.disabled_tools, handed_on.disabled_tools);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -1078,7 +1088,7 @@ fn subagent_runtime_executes_tool_loop_with_isolated_session() {
             input_path: path.display().to_string(),
         },
         SubagentToolExecutor::new(BTreeSet::from([String::from("read_file")])),
-        agent_permission_policy(runtime::PermissionMode::DangerFullAccess, None),
+        agent_permission_policy(runtime::PermissionMode::DangerFullAccess, None, None),
         vec![String::from("system prompt")],
     );
 
@@ -1116,7 +1126,7 @@ fn per_agent_permission_override_enforced_through_executor_policy() {
         vec!["bash(rm *)".to_string()],
         Vec::new(),
     );
-    let policy = agent_permission_policy(PermissionMode::ReadOnly, Some(&rules));
+    let policy = agent_permission_policy(PermissionMode::ReadOnly, Some(&rules), None);
     let enforcer = PermissionEnforcer::new(policy);
 
     // Denied by mode: read-only cannot satisfy the write tools' requirement.
@@ -1132,11 +1142,29 @@ fn per_agent_permission_override_enforced_through_executor_policy() {
     assert!(enforcer.is_allowed("bash", r#"{"command":"git diff"}"#));
 }
 
+/// An agent whose file refuses to edit (`permission: edit_file=deny`) changes a
+/// file by no tool, and still reads.
+#[test]
+fn an_agent_refused_to_edit_changes_a_file_by_no_tool() {
+    let rules = RuntimePermissionRuleConfig::new(Vec::new(), vec!["edit_file".to_string()], Vec::new());
+    let enforcer = PermissionEnforcer::new(agent_permission_policy(PermissionMode::DangerFullAccess, Some(&rules), None));
+    for (tool, input) in [
+        ("edit_file", json!({ "path": "a.rs" })),
+        ("write_file", json!({ "path": "a.rs" })),
+        ("MultiEdit", json!({ "path": "a.rs" })),
+        ("NotebookEdit", json!({ "notebook_path": "a.ipynb" })),
+        ("apply_patch", json!({ "input": "*** Begin Patch\n*** Add File: a.rs\n+x\n*** End Patch" })),
+    ] {
+        assert!(!enforcer.is_allowed(tool, &input.to_string()), "{tool}");
+    }
+    assert!(enforcer.is_allowed("read_file", r#"{"path":"a.rs"}"#));
+}
+
 /// A built-in sub-agent (no custom definition → both override fields `None`)
 /// must keep the historical policy: `DangerFullAccess`, zero rules.
 #[test]
 fn builtin_agent_policy_is_byte_identical_default() {
-    let with_defaults = agent_permission_policy(PermissionMode::DangerFullAccess, None);
+    let with_defaults = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
     assert_eq!(
         with_defaults.active_mode(),
         PermissionMode::DangerFullAccess

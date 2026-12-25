@@ -70,12 +70,13 @@ use crate::tool_cancel::{ToolCancelWatch, CANCELLED_TOOL_RESULT};
 /// 2. It stops *waiting*. The turn moves on from the synthetic result at once,
 ///    which is the behavior the user asked for.
 ///
-/// What it does **not** do is unwind a tool with no kill route — a hung MCP
-/// call, an in-flight HTTP request, a long local computation. Those keep running
+/// What it does **not** do is unwind a tool with no kill route — an in-flight
+/// HTTP request, a long local computation. A tool that waits on the same signal
+/// ends itself: an MCP call and `Advisor` do. The others keep running
 /// on their blocking thread until they finish on their own, and their eventual
 /// return value is dropped on the floor. That is a real cost and it is chosen
 /// deliberately: the alternative is the status quo, where the user's only exit
-/// from a wedged MCP tool is killing the whole turn. Side effects already
+/// from a wedged tool is killing the whole turn. Side effects already
 /// committed by such a tool (a file written, a request sent) stand — the
 /// synthetic result says "cancelled", not "did nothing".
 async fn await_cancellable_tool_dispatch(
@@ -521,10 +522,12 @@ where
 /// How long a turn waits for the network to come back before giving up —
 /// the length of a coffee break, a tunnel, a router reboot. Not a retry
 /// budget: nothing is re-sent while waiting, only a TCP probe.
-const NETWORK_WAIT_CEILING: Duration = Duration::from_secs(30 * 60);
+pub const NETWORK_WAIT_CEILING: Duration = Duration::from_secs(30 * 60);
 const DISABLE_NETWORK_WAIT_ENV: &str = "ZO_DISABLE_NETWORK_WAIT";
-const NETWORK_WAIT_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
-const NETWORK_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(15);
+/// The pause before the first probe of a wait; each later one is twice as
+/// long, up to [`NETWORK_WAIT_MAX_BACKOFF`].
+pub const NETWORK_WAIT_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+pub const NETWORK_WAIT_MAX_BACKOFF: Duration = Duration::from_secs(15);
 const NETWORK_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const NETWORK_RESTORED_INFO: &str = "connection restored — continuing (the interrupted answer starts over)";
 
@@ -538,6 +541,12 @@ fn network_wait_warn(host: &str, delay: Duration, waited: Duration, attempt: u32
     )
 }
 
+/// Whether the environment says a lost network ends the request at once.
+#[must_use]
+pub fn network_wait_is_off() -> bool {
+    std::env::var_os(DISABLE_NETWORK_WAIT_ENV).is_some_and(|value| value == "1")
+}
+
 /// Does the network carry a connection toward `host` right now? A completed
 /// or refused TCP connect says yes; DNS failure, no route, or a probe that
 /// times out says no (this machine's stealth firewall drops a closed port's
@@ -545,7 +554,7 @@ fn network_wait_warn(host: &str, delay: Duration, waited: Duration, attempt: u32
 /// live link to a dead port — which is why `port` is the one the request was
 /// going to). An empty host — an error that named none — is answered
 /// optimistically after one backoff, so the re-run itself becomes the probe.
-async fn network_reaches(host: &str, port: u16) -> bool {
+pub async fn network_reaches(host: &str, port: u16) -> bool {
     if host.is_empty() {
         return true;
     }
@@ -574,7 +583,7 @@ async fn await_network_return<F: std::future::Future<Output = bool>>(
     host: &str,
     mut probe: impl FnMut() -> F,
 ) -> bool {
-    if std::env::var_os(DISABLE_NETWORK_WAIT_ENV).is_some_and(|value| value == "1") {
+    if network_wait_is_off() {
         return false;
     }
     let started = std::time::Instant::now();
@@ -1230,6 +1239,9 @@ where
         // abort→re-issue→abort spin impossible no matter how fast the user
         // types.
         let mut steering_reissued = false;
+        // The last request failed on the way to a host the network reaches, and
+        // was asked again for it. Cleared by the next answer.
+        let mut asked_reached_host_again = false;
         // What the recall seat has heard of this turn (t-6264): where the
         // messages it has not seen begin, and whether the request that
         // carried the last recall was answered since. Told at each request's
@@ -1711,13 +1723,15 @@ where
                 ));
             }
             self.sent_to = self.request_destination(super::fallback::TurnLoop::Streaming);
+            self.note_sent_request(&request);
             // Drop the one-shot compaction/resume status reminder only once
             // this request crosses the actual dispatch boundary so pre-send
             // cancellations keep it for the next real request.
             self.drop_compaction_status_reminder();
             self.consume_invocation_iteration();
             let mut usage_recorded = false;
-            let events_for_build: Vec<AssistantEvent> =
+            // A sync client answers in one piece: its text is shown further down.
+            let (provider_result, replay_text) =
                 if let Some(async_client) = self.active_async_client() {
                     // Live async path (L7c seam) with retry on transient errors.
                     // `active_async_client` routes through the cross-provider
@@ -1980,7 +1994,7 @@ where
                         }
                     };
                     match stream_result {
-                        Ok(events) => events,
+                        Ok(events) => (Ok(events), false),
                         Err(crate::retry::RetryError::CancelledDuringBackoff(_)) => {
                             self.clear_empty_retry_reminder(empty_retries);
                             return Err(self.settle_streaming_abort(
@@ -1988,356 +2002,194 @@ where
                                 "turn stopped by abort signal",
                             ));
                         }
-                        Err(crate::retry::RetryError::Failed(error)) => {
-                            if !self.hook_abort_signal.is_aborted() {
-                                if error.provider_error_class()
-                                    == Some(crate::ProviderErrorClass::ContextOverflow)
-                                {
-                                    match self.next_overflow_step(&error) {
-                                        // A body over the provider's byte ceiling is
-                                        // mostly pictures, which a summary does not
-                                        // shrink: cut the oldest ones first.
-                                        OverflowStep::LeaveOutPictures { keep } => {
-                                            let _ = render_tx
-                                                .send(RenderBlock::System {
-                                                    id: id_gen.next(),
-                                                    level: SystemLevel::Warn,
-                                                    text: picture_overflow_notice(keep),
-                                                })
-                                                .await;
-                                            continue 'outer;
-                                        }
-                                        OverflowStep::Compact => {
-                                            // Learn the wire's real ceiling before
-                                            // compacting (see
-                                            // `adopt_provider_context_ceiling`): this
-                                            // session's thresholds are otherwise derived
-                                            // from a window the provider does not honor,
-                                            // and the next turn rebuilds to the same
-                                            // oversized shape.
-                                            if let Some(ceiling) =
-                                                ::api::context_overflow_ceiling_tokens(
-                                                    &error.to_string(),
-                                                )
-                                            {
-                                                self.adopt_provider_context_ceiling(ceiling);
-                                            }
-                                            let len_before_compaction = self.session.messages.len();
-                                            if let Some(event) = self
-                                                .recover_provider_context_overflow_streaming(
-                                                    &render_tx, &id_gen,
-                                                )
-                                                .await
-                                            {
-                                                rollback_boundary.rebase_after_compaction(
-                                                    len_before_compaction,
-                                                    &self.session.messages,
-                                                    event.removed_message_count,
-                                                );
-                                                auto_compaction.get_or_insert(event);
-                                                continue 'outer;
-                                            }
-                                        }
-                                        OverflowStep::GiveUp => {}
-                                    }
-                                }
-                                // Main model's quota window is exhausted (RateLimit
-                                // survived the retry budget): HOLD on the main model
-                                // when its window lifts within the wait band, else
-                                // swap to the cross-provider fallback — re-requesting
-                                // this turn either way rather than killing it.
-                                match self.decide_quota_escape(&error) {
-                                    QuotaEscape::Wait(wait) => {
-                                        let model = self.context_model.clone().unwrap_or_default();
-                                        let _ = render_tx
-                                            .send(RenderBlock::System {
-                                                id: id_gen.next(),
-                                                level: SystemLevel::Warn,
-                                                text: quota_wait_hold_warn(&model, wait),
-                                            })
-                                            .await;
-                                        tokio::time::sleep(wait).await;
-                                        continue 'outer;
-                                    }
-                                    QuotaEscape::Fallback(model) => {
-                                        let _ = render_tx
-                                            .send(RenderBlock::System {
-                                                id: id_gen.next(),
-                                                level: SystemLevel::Warn,
-                                                text: quota_fallback_swap_warn(&model),
-                                            })
-                                            .await;
-                                        continue 'outer;
-                                    }
-                                    // The provider shed this tier: re-request the same
-                                    // turn one tier down, same provider. The override is
-                                    // already recorded, so the retry picks it up through
-                                    // `assemble_request`.
-                                    QuotaEscape::Lighter(model) => {
-                                        let shed = self
-                                            .context_model
-                                            .clone()
-                                            .unwrap_or_else(|| "the main model".to_string());
-                                        let _ = render_tx
-                                            .send(RenderBlock::System {
-                                                id: id_gen.next(),
-                                                level: SystemLevel::Warn,
-                                                text: demotion_warn(&error, &shed, &model),
-                                            })
-                                            .await;
-                                        continue 'outer;
-                                    }
-                                    QuotaEscape::None => {}
-                                }
-                                if self
-                                    .answer_gateway_refusal(
-                                        &error,
-                                        recall_attached,
-                                        undispatched_from,
-                                        &render_tx,
-                                        &id_gen,
-                                    )
-                                    .await
-                                {
-                                    continue 'outer;
-                                }
-                                // The NETWORK failed, not the provider: wait for
-                                // the link to come back and re-run this call, for
-                                // as long as a person would wait ("인터넷이 끊겨도
-                                // 연결되면 자동으로 이어가야함", 2026-09-02). The
-                                // answer that was cut off restarts; nothing of it
-                                // ran, so nothing is done twice.
-                                if let Some((host, port)) =
-                                    core_types::retry_signal::network_outage_address(&error.to_string())
-                                {
-                                    if await_network_return(
-                                        &self.hook_abort_signal,
-                                        &render_tx,
-                                        &id_gen,
-                                        &host,
-                                        || network_reaches(&host, port),
-                                    )
-                                    .await
-                                    {
-                                        continue 'outer;
-                                    }
-                                }
-                            }
-                            // A refusal that ends the turn says which picture is the
-                            // newest and how big the rest of the request is.
-                            let error = self.explain_overflow(error);
-                            self.clear_empty_retry_reminder(empty_retries);
-                            self.record_turn_failed(iterations, &error);
-                            self.withdraw_undispatched_reminders_with_feedback(
-                                rollback_boundary.rollback_index(),
-                                &render_tx,
-                                &id_gen,
-                            )
-                            .await;
-                            return Err(StreamingTurnError::from(error));
-                        }
+                        Err(crate::retry::RetryError::Failed(error)) => (Err(error), false),
                     }
                 } else {
                     // Default legacy path: synchronous collect-then-replay.
-                    let events = match self.api_client.stream(request) {
-                        Ok(events) => events,
-                        Err(error) => {
-                            if !self.hook_abort_signal.is_aborted() {
-                                if error.provider_error_class()
-                                    == Some(crate::ProviderErrorClass::ContextOverflow)
-                                {
-                                    match self.next_overflow_step(&error) {
-                                        // A body over the provider's byte ceiling is
-                                        // mostly pictures, which a summary does not
-                                        // shrink: cut the oldest ones first.
-                                        OverflowStep::LeaveOutPictures { keep } => {
-                                            let _ = render_tx
-                                                .send(RenderBlock::System {
-                                                    id: id_gen.next(),
-                                                    level: SystemLevel::Warn,
-                                                    text: picture_overflow_notice(keep),
-                                                })
-                                                .await;
-                                            continue 'outer;
-                                        }
-                                        OverflowStep::Compact => {
-                                            // Learn the wire's real ceiling before
-                                            // compacting (see
-                                            // `adopt_provider_context_ceiling`): this
-                                            // session's thresholds are otherwise derived
-                                            // from a window the provider does not honor,
-                                            // and the next turn rebuilds to the same
-                                            // oversized shape.
-                                            if let Some(ceiling) =
-                                                ::api::context_overflow_ceiling_tokens(
-                                                    &error.to_string(),
-                                                )
-                                            {
-                                                self.adopt_provider_context_ceiling(ceiling);
-                                            }
-                                            let len_before_compaction = self.session.messages.len();
-                                            if let Some(event) = self
-                                                .recover_provider_context_overflow_streaming(
-                                                    &render_tx, &id_gen,
-                                                )
-                                                .await
-                                            {
-                                                rollback_boundary.rebase_after_compaction(
-                                                    len_before_compaction,
-                                                    &self.session.messages,
-                                                    event.removed_message_count,
-                                                );
-                                                auto_compaction.get_or_insert(event);
-                                                continue 'outer;
-                                            }
-                                        }
-                                        OverflowStep::GiveUp => {}
-                                    }
-                                }
-                                // Same escape as the async branch: a native sync-only
-                                // session either holds on the main model (wait band)
-                                // or swaps to the cross-provider fallback (reached
-                                // next iteration via `active_async_client`).
-                                match self.decide_quota_escape(&error) {
-                                    QuotaEscape::Wait(wait) => {
-                                        let model = self.context_model.clone().unwrap_or_default();
-                                        let _ = render_tx
-                                            .send(RenderBlock::System {
-                                                id: id_gen.next(),
-                                                level: SystemLevel::Warn,
-                                                text: quota_wait_hold_warn(&model, wait),
-                                            })
-                                            .await;
-                                        tokio::time::sleep(wait).await;
-                                        continue 'outer;
-                                    }
-                                    QuotaEscape::Fallback(model) => {
-                                        let _ = render_tx
-                                            .send(RenderBlock::System {
-                                                id: id_gen.next(),
-                                                level: SystemLevel::Warn,
-                                                text: quota_fallback_swap_warn(&model),
-                                            })
-                                            .await;
-                                        continue 'outer;
-                                    }
-                                    // The provider shed this tier: re-request the same
-                                    // turn one tier down, same provider. The override is
-                                    // already recorded, so the retry picks it up through
-                                    // `assemble_request`.
-                                    QuotaEscape::Lighter(model) => {
-                                        let shed = self
-                                            .context_model
-                                            .clone()
-                                            .unwrap_or_else(|| "the main model".to_string());
-                                        let _ = render_tx
-                                            .send(RenderBlock::System {
-                                                id: id_gen.next(),
-                                                level: SystemLevel::Warn,
-                                                text: demotion_warn(&error, &shed, &model),
-                                            })
-                                            .await;
-                                        continue 'outer;
-                                    }
-                                    QuotaEscape::None => {}
-                                }
-                                if self
-                                    .answer_gateway_refusal(
-                                        &error,
-                                        recall_attached,
-                                        undispatched_from,
-                                        &render_tx,
-                                        &id_gen,
-                                    )
-                                    .await
-                                {
+                    (self.api_client.stream(request), true)
+                };
+            let events_for_build: Vec<AssistantEvent> = match provider_result {
+                Ok(events) => {
+                    asked_reached_host_again = false;
+                    events
+                }
+                Err(error) => {
+                    if !self.hook_abort_signal.is_aborted() {
+                        if error.provider_error_class()
+                            == Some(crate::ProviderErrorClass::ContextOverflow)
+                        {
+                            match self.next_overflow_step(&error) {
+                                // A body over the provider's byte ceiling is
+                                // mostly pictures, which a summary does not
+                                // shrink: cut the oldest ones first.
+                                OverflowStep::LeaveOutPictures { keep } => {
+                                    let _ = render_tx
+                                        .send(RenderBlock::System {
+                                            id: id_gen.next(),
+                                            level: SystemLevel::Warn,
+                                            text: picture_overflow_notice(keep),
+                                        })
+                                        .await;
                                     continue 'outer;
                                 }
-                                // The NETWORK failed, not the provider: wait for
-                                // the link to come back and re-run this call, for
-                                // as long as a person would wait ("인터넷이 끊겨도
-                                // 연결되면 자동으로 이어가야함", 2026-09-02). The
-                                // answer that was cut off restarts; nothing of it
-                                // ran, so nothing is done twice.
-                                if let Some((host, port)) =
-                                    core_types::retry_signal::network_outage_address(&error.to_string())
-                                {
-                                    if await_network_return(
-                                        &self.hook_abort_signal,
-                                        &render_tx,
-                                        &id_gen,
-                                        &host,
-                                        || network_reaches(&host, port),
-                                    )
-                                    .await
+                                OverflowStep::Compact => {
+                                    // Learn the wire's real ceiling before
+                                    // compacting (see
+                                    // `adopt_provider_context_ceiling`): this
+                                    // session's thresholds are otherwise derived
+                                    // from a window the provider does not honor,
+                                    // and the next turn rebuilds to the same
+                                    // oversized shape.
+                                    if let Some(ceiling) =
+                                        ::api::context_overflow_ceiling_tokens(
+                                            &error.to_string(),
+                                        )
                                     {
+                                        self.adopt_provider_context_ceiling(ceiling);
+                                    }
+                                    let len_before_compaction = self.session.messages.len();
+                                    if let Some(event) = self
+                                        .recover_provider_context_overflow_streaming(
+                                            &render_tx, &id_gen,
+                                        )
+                                        .await
+                                    {
+                                        rollback_boundary.rebase_after_compaction(
+                                            len_before_compaction,
+                                            &self.session.messages,
+                                            event.removed_message_count,
+                                        );
+                                        auto_compaction.get_or_insert(event);
                                         continue 'outer;
                                     }
                                 }
+                                OverflowStep::GiveUp => {}
                             }
-                            // A refusal that ends the turn says which picture is the
-                            // newest and how big the rest of the request is.
-                            let error = self.explain_overflow(error);
-                            self.clear_empty_retry_reminder(empty_retries);
-                            self.record_turn_failed(iterations, &error);
-                            self.withdraw_undispatched_reminders_with_feedback(
-                                rollback_boundary.rollback_index(),
+                        }
+                        // Main model's quota window is exhausted (RateLimit
+                        // survived the retry budget): HOLD on the main model
+                        // when its window lifts within the wait band, else
+                        // swap to the cross-provider fallback — re-requesting
+                        // this turn either way rather than killing it.
+                        match self.decide_quota_escape(&error) {
+                            QuotaEscape::Wait(wait) => {
+                                let model = self.context_model.clone().unwrap_or_default();
+                                let _ = render_tx
+                                    .send(RenderBlock::System {
+                                        id: id_gen.next(),
+                                        level: SystemLevel::Warn,
+                                        text: quota_wait_hold_warn(&model, wait),
+                                    })
+                                    .await;
+                                tokio::time::sleep(wait).await;
+                                continue 'outer;
+                            }
+                            QuotaEscape::Fallback(model) => {
+                                let _ = render_tx
+                                    .send(RenderBlock::System {
+                                        id: id_gen.next(),
+                                        level: SystemLevel::Warn,
+                                        text: quota_fallback_swap_warn(&model),
+                                    })
+                                    .await;
+                                continue 'outer;
+                            }
+                            // The provider shed this tier: re-request the same
+                            // turn one tier down, same provider. The override is
+                            // already recorded, so the retry picks it up through
+                            // `assemble_request`.
+                            QuotaEscape::Lighter(model) => {
+                                let shed = self
+                                    .context_model
+                                    .clone()
+                                    .unwrap_or_else(|| "the main model".to_string());
+                                let _ = render_tx
+                                    .send(RenderBlock::System {
+                                        id: id_gen.next(),
+                                        level: SystemLevel::Warn,
+                                        text: demotion_warn(&error, &shed, &model),
+                                    })
+                                    .await;
+                                continue 'outer;
+                            }
+                            QuotaEscape::None => {}
+                        }
+                        if self
+                            .answer_gateway_refusal(
+                                &error,
+                                recall_attached,
+                                undispatched_from,
                                 &render_tx,
                                 &id_gen,
                             )
-                            .await;
-                            return Err(StreamingTurnError::from(error));
-                        }
-                    };
-
-                    if let Some(usage) = response_usage(&events) {
-                        self.usage_tracker.record(usage);
-                        usage_recorded = true;
-                    }
-
-                    // Replay events into RenderBlocks while preserving
-                    // them for `build_assistant_message`, which remains
-                    // the source of truth for the session bookkeeping.
-                    let replay_abort = self.hook_abort_signal.clone();
-                    let mut text_emitted = false;
-                    for event in &events {
-                        if let AssistantEvent::TextDelta(delta) = event {
-                            text_emitted = true;
-                            match until_answered_or_aborted(
-                                render_tx.send(RenderBlock::TextDelta {
-                                    id: text_block_id,
-                                    text: delta.clone(),
-                                    done: false,
-                                }),
-                                &replay_abort,
-                            )
                             .await
-                            {
-                                None => {
-                                    self.clear_empty_retry_reminder(empty_retries);
-                                    return Err(self.settle_streaming_abort(
-                                        iterations,
-                                        "turn cancelled during text streaming",
-                                    ));
-                                }
-                                Some(Err(_)) => {
-                                    self.clear_empty_retry_reminder(empty_retries);
-                                    return Err(self.cancel_streaming_turn(
-                                        iterations,
-                                        "render channel closed during text streaming",
-                                        message_count_before,
-                                    ));
-                                }
-                                Some(Ok(())) => {}
+                        {
+                            continue 'outer;
+                        }
+                        // The NETWORK failed, not the provider: wait for
+                        // the link to come back and re-run this call, for
+                        // as long as a person would wait ("인터넷이 끊겨도
+                        // 연결되면 자동으로 이어가야함", 2026-09-02). The
+                        // answer that was cut off restarts; nothing of it
+                        // ran, so nothing is done twice. A host the network
+                        // reaches is asked once more, for the link may have
+                        // come back during the probe. One that fails again — a
+                        // local provider that is not running refuses — has
+                        // failed by itself: that is its error.
+                        if let Some((host, port)) =
+                            core_types::retry_signal::network_outage_address(&error.to_string())
+                                .filter(|_| !network_wait_is_off())
+                        {
+                            let ask_again = if !host.is_empty() && network_reaches(&host, port).await {
+                                !std::mem::replace(&mut asked_reached_host_again, true)
+                            } else {
+                                await_network_return(
+                                    &self.hook_abort_signal,
+                                    &render_tx,
+                                    &id_gen,
+                                    &host,
+                                    || network_reaches(&host, port),
+                                )
+                                .await
+                            };
+                            if ask_again {
+                                continue 'outer;
                             }
                         }
                     }
-                    if text_emitted {
+                    // A refusal that ends the turn says which picture is the
+                    // newest and how big the rest of the request is.
+                    let error = self.explain_overflow(error);
+                    self.clear_empty_retry_reminder(empty_retries);
+                    self.record_turn_failed(iterations, &error);
+                    self.withdraw_undispatched_reminders_with_feedback(
+                        rollback_boundary.rollback_index(),
+                        &render_tx,
+                        &id_gen,
+                    )
+                    .await;
+                    return Err(StreamingTurnError::from(error));
+                }
+            };
+            if replay_text {
+                if let Some(usage) = response_usage(&events_for_build) {
+                    self.usage_tracker.record(usage);
+                    usage_recorded = true;
+                }
+
+                // Replay events into RenderBlocks while preserving
+                // them for `build_assistant_message`, which remains
+                // the source of truth for the session bookkeeping.
+                let replay_abort = self.hook_abort_signal.clone();
+                let mut text_emitted = false;
+                for event in &events_for_build {
+                    if let AssistantEvent::TextDelta(delta) = event {
+                        text_emitted = true;
                         match until_answered_or_aborted(
                             render_tx.send(RenderBlock::TextDelta {
                                 id: text_block_id,
-                                text: String::new(),
-                                done: true,
+                                text: delta.clone(),
+                                done: false,
                             }),
                             &replay_abort,
                         )
@@ -2347,22 +2199,51 @@ where
                                 self.clear_empty_retry_reminder(empty_retries);
                                 return Err(self.settle_streaming_abort(
                                     iterations,
-                                    "turn cancelled finalizing text",
+                                    "turn cancelled during text streaming",
                                 ));
                             }
                             Some(Err(_)) => {
                                 self.clear_empty_retry_reminder(empty_retries);
                                 return Err(self.cancel_streaming_turn(
                                     iterations,
-                                    "render channel closed finalizing text",
+                                    "render channel closed during text streaming",
                                     message_count_before,
                                 ));
                             }
                             Some(Ok(())) => {}
                         }
                     }
-                    events
-                };
+                }
+                if text_emitted {
+                    match until_answered_or_aborted(
+                        render_tx.send(RenderBlock::TextDelta {
+                            id: text_block_id,
+                            text: String::new(),
+                            done: true,
+                        }),
+                        &replay_abort,
+                    )
+                    .await
+                    {
+                        None => {
+                            self.clear_empty_retry_reminder(empty_retries);
+                            return Err(self.settle_streaming_abort(
+                                iterations,
+                                "turn cancelled finalizing text",
+                            ));
+                        }
+                        Some(Err(_)) => {
+                            self.clear_empty_retry_reminder(empty_retries);
+                            return Err(self.cancel_streaming_turn(
+                                iterations,
+                                "render channel closed finalizing text",
+                                message_count_before,
+                            ));
+                        }
+                        Some(Ok(())) => {}
+                    }
+                }
+            }
 
             if let (Some(sent), Some(message)) = (&notice, notice_message) {
                 self.session.push_message(message).map_err(|e| StreamingTurnError::runtime(e.to_string()))?;
@@ -3004,6 +2885,11 @@ where
                         __hook_t.elapsed().as_millis()
                     );
                 }
+                if let Some(text) = self.unapplied_input_warning(&pre_hook_result) {
+                    let _ = render_tx
+                        .send(RenderBlock::System { id: id_gen.next(), level: SystemLevel::Warn, text })
+                        .await;
+                }
                 let effective_input = pre_hook_result
                     .updated_input()
                     .map_or_else(|| input.clone(), ToOwned::to_owned);
@@ -3253,11 +3139,9 @@ where
             // in model order so hook order is kept.
             let mut precomputed: HashMap<usize, PrecomputedStreamingToolResult> = HashMap::new();
             let has_matching_post_hook = prepared.iter().any(|p| {
-                self.hook_runner
-                    .has_matching_rules(HookEvent::PostToolUse, Some(&p.tool_name))
-                    || self
-                        .hook_runner
-                        .has_matching_rules(HookEvent::PostToolUseFailure, Some(&p.tool_name))
+                [HookEvent::PostToolUse, HookEvent::PostToolUseFailure]
+                    .into_iter()
+                    .any(|event| self.hook_runner.matching_rule_count(event, &p.tool_name, &p.effective_input) > 0)
             });
             let waves = if !has_matching_post_hook
                 && !self.streaming_parallel_batch_has_repetition_risk(&prepared)
@@ -3922,6 +3806,34 @@ where
         Ok(())
     }
 
+    /// The person's warning that a hook after a tool failed: once, and again
+    /// only when its words changed or that tool's hooks worked in between. A
+    /// broken formatter fails after every edit.
+    fn failed_hook_warning(&mut self, told_name: &str, tool_failed: bool, hooks: &HookRunResult) -> Option<String> {
+        let after = (told_name.to_owned(), tool_failed);
+        if !hooks.is_failed() {
+            self.failed_hooks_told.remove(&after);
+            return None;
+        }
+        let text = format!(
+            "The hook after `{}` failed: {}",
+            core_types::tool_names::wire_tool_name(told_name),
+            core_types::text::truncate_on_char_boundary(&hooks.messages().join("; "), 300, "…"),
+        );
+        let told = self.failed_hooks_told.insert(after, text.clone());
+        (told.as_ref() != Some(&text)).then_some(text)
+    }
+
+    /// The person's warning that a patch did not take the input a hook rewrote:
+    /// once for each hook.
+    fn unapplied_input_warning(&mut self, hooks: &HookRunResult) -> Option<String> {
+        let text = core_types::text::truncate_on_char_boundary(hooks.unapplied_input()?, 300, "…");
+        self.failed_hooks_told
+            .insert((text.clone(), false), text.clone())
+            .is_none()
+            .then_some(text)
+    }
+
     async fn finalize_streaming_tool_result(
         &mut self,
         iterations: usize,
@@ -3968,9 +3880,15 @@ where
             self.run_post_tool_use_hook_async(&p.tool_name, &p.effective_input, &output, false)
                 .await
         };
-        let post_hook_is_error = post_hook_result.is_denied()
-            || post_hook_result.is_failed()
-            || post_hook_result.is_cancelled();
+        // A hook that failed judged nothing: the result stays, and the person
+        // reads that the hook is broken.
+        if let Some(text) = self.failed_hook_warning(&told_name, is_error, &post_hook_result) {
+            let _ = render
+                .render_tx
+                .send(RenderBlock::System { id: render.id_gen.next(), level: SystemLevel::Warn, text })
+                .await;
+        }
+        let post_hook_is_error = post_hook_result.is_denied() || post_hook_result.is_cancelled();
         if post_hook_is_error {
             is_error = true;
         } else if let Some(updated) = post_hook_result.updated_output() {

@@ -42,8 +42,8 @@
 //!
 //! By its two members as the envelope's own writer spells them: `"path"` and
 //! `"prompt"`, each with its JSON string. Every skill result is written by
-//! `serde_json`'s pretty printer (`Skill`, and `skill_load` and `skill_search`
-//! behind `CapabilityInvoke`, cut to the cap or not), so the same text of the
+//! `serde_json`'s pretty printer (`Skill`, and `skill_search` behind
+//! `CapabilityInvoke`, cut to the cap or not), so the same text of the
 //! same file is the same bytes wherever it stands, and no earlier result has
 //! to be parsed to be turned away. A result the trim cleared holds neither.
 
@@ -186,8 +186,8 @@ mod tests {
         assert!(line.starts_with("[skill] release-notes#L11-L35 · already loaded: "), "{line}");
     }
 
-    /// The text also stands when a list brought it: `skill_load` and
-    /// `skill_search` answer with the same member inside `skills`.
+    /// The text also stands when a list brought it: `skill_search` answers
+    /// with the same member inside `skills`.
     #[test]
     fn a_skill_a_list_already_brought_is_one_line() {
         let body = text(40);

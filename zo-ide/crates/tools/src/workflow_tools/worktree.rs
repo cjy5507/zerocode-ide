@@ -5,18 +5,25 @@
 //! [`WorktreeProvider`] for a fresh directory per agent and injects it as that
 //! agent's `cwd` (see [`crate::context::ToolContext::with_cwd`]); the returned
 //! [`WorktreeGuard`] removes the worktree when dropped (RAII), so cleanup
-//! survives early returns and panics.
+//! survives early returns and panics. A worktree that holds work the main tree
+//! did not get stays on disk.
 //!
 //! The trait is injected (`Option<&dyn WorktreeProvider>` on
 //! [`super::engine::RunOptions`]) so the engine's isolation logic is testable
 //! without spawning real `git` — unit tests use a temp-dir mock.
 
+use std::cell::Cell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const HARD_MIN_DISK_BYTES: u64 = 128 * 1024 * 1024;
+
+/// The folder all isolated worktrees stand in.
+pub(super) fn scratch_root() -> PathBuf {
+    std::env::temp_dir().join("zo-workflow-worktrees")
+}
 
 fn worktree_disk_refusal(available: u64, parent: &Path) -> Option<String> {
     (available < HARD_MIN_DISK_BYTES).then(|| {
@@ -60,7 +67,8 @@ pub(crate) trait WorktreeProvider {
     }
 }
 
-/// Handle to a live isolated directory; dropping it tears the worktree down.
+/// Handle to a live isolated directory; dropping it tears the worktree down,
+/// unless it holds work that nothing else has.
 ///
 /// `Send` so a still-live fan-out worker's guard can be moved to a background
 /// cleanup owner and dropped only after the worker physically exits.
@@ -76,12 +84,16 @@ pub(crate) trait WorktreeGuard: Send {
 
     /// Everything this agent changed in its worktree as a `git apply`-able
     /// patch, or `Ok(None)` when it left the tree clean. Called once after the
-    /// batch barrier and before teardown (so an agent's edits survive the RAII
-    /// drop only if they were collected first). The default reports a clean
-    /// tree, so a non-git guard never fabricates a change-set.
+    /// batch barrier and before teardown. The default reports a clean tree, so
+    /// a non-git guard never fabricates a change-set.
     fn collect_patch(&self) -> Result<Option<String>, String> {
         Ok(None)
     }
+
+    /// What the merge-back made of this directory. `true`: the collected patch
+    /// is in the main tree and the agent has ended, so the directory may go.
+    /// `false`: the report names this directory, so it stays.
+    fn settle(&self, _merged: bool) {}
 }
 
 /// Production provider: real `git worktree add --detach` off the current repo
@@ -101,8 +113,8 @@ impl GitWorktreeProvider {
     /// `Err` (not a repo / git missing) lets the caller fall back honestly
     /// instead of failing the whole workflow.
     pub(crate) fn new() -> Result<Self, String> {
-        let probe = Command::new("git")
-            .args(["--no-optional-locks", "rev-parse", "--is-inside-work-tree"])
+        let probe = git_at(Path::new("."))
+            .args(["rev-parse", "--is-inside-work-tree"])
             .output()
             .map_err(|e| format!("git not available: {e}"))?;
         if !probe.status.success() {
@@ -113,8 +125,8 @@ impl GitWorktreeProvider {
         }
         // The main work tree top level, resolved once. Merge-back runs `git apply`
         // here regardless of the process cwd within the repo.
-        let top = Command::new("git")
-            .args(["--no-optional-locks", "rev-parse", "--show-toplevel"])
+        let top = git_at(Path::new("."))
+            .args(["rev-parse", "--show-toplevel"])
             .output()
             .map_err(|e| format!("git rev-parse failed: {e}"))?;
         if !top.status.success() {
@@ -129,7 +141,7 @@ impl GitWorktreeProvider {
         // fatal. Pairs with the non-force [`GitWorktreeGuard::drop`], which leaves
         // a *dirty* worktree on disk rather than destroying unsaved agent work.
         let _ = git_at(&repo_root).args(["worktree", "prune"]).output();
-        let root = std::env::temp_dir().join("zo-workflow-worktrees");
+        let root = scratch_root();
         std::fs::create_dir_all(&root)
             .map_err(|e| format!("cannot create worktree scratch root: {e}"))?;
         Ok(Self {
@@ -226,9 +238,15 @@ impl Drop for ScratchIndex {
     }
 }
 
+/// Git in `repo`, which alone says what repository that is. An inherited
+/// `GIT_DIR` or `GIT_WORK_TREE` would turn what is meant for a worktree, the
+/// reset at its end included, on the person's own checkout.
 fn git_at(repo: &Path) -> Command {
     let mut command = Command::new("git");
     command.current_dir(repo).arg("--no-optional-locks");
+    for redirect in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        command.env_remove(redirect);
+    }
     command
 }
 
@@ -279,6 +297,7 @@ impl WorktreeProvider for GitWorktreeProvider {
             warning,
             repo_root: self.repo_root.clone(),
             graph_snapshot: self.current_workspace,
+            settled: Cell::new(None),
         }))
     }
 
@@ -321,7 +340,8 @@ impl WorktreeProvider for GitWorktreeProvider {
 }
 
 /// RAII guard: removes the worktree on drop, best-effort (a failed teardown is
-/// a leaked scratch dir, never a workflow failure).
+/// a leaked scratch dir, never a workflow failure), and leaves one that holds
+/// work nothing else has.
 struct GitWorktreeGuard {
     path: PathBuf,
     /// Commit the worktree was checked out at — the diff base for merge-back.
@@ -329,6 +349,31 @@ struct GitWorktreeGuard {
     warning: Option<String>,
     repo_root: PathBuf,
     graph_snapshot: bool,
+    /// The answer of [`WorktreeGuard::settle`]; `None` while there was none.
+    settled: Cell<Option<bool>>,
+}
+
+impl GitWorktreeGuard {
+    /// Whether the index, which the patch was made from, holds everything here:
+    /// no later edit, and no file that git ignores and the patch therefore lacks.
+    fn is_all_staged(&self) -> bool {
+        git_at(&self.path)
+            .args(["status", "--porcelain", "--untracked-files=normal", "--ignored"])
+            .output()
+            .is_ok_and(|out| {
+                out.status.success()
+                    && out.stdout.split(|byte| *byte == b'\n')
+                        .all(|line| line.get(1).is_none_or(|unstaged| *unstaged == b' '))
+            })
+    }
+
+    /// Whether the agent committed. Its commits are on no branch and its tree
+    /// is clean, so git would remove them with the worktree.
+    fn has_commits(&self) -> bool {
+        let mut command = git_at(&self.path);
+        command.args(["rev-parse", "HEAD"]);
+        git_output(command).is_ok_and(|head| head != self.base)
+    }
 }
 
 impl WorktreeGuard for GitWorktreeGuard {
@@ -351,9 +396,13 @@ impl WorktreeGuard for GitWorktreeGuard {
             return Err("could not stage the graph worker changes for merge-back".to_string());
         }
         // The legacy path keeps its old patch format. Graph visits include
-        // ASCII-encoded binary patches and reject non-UTF-8 textual diffs.
+        // ASCII-encoded binary patches. Neither takes a non-UTF-8 textual diff:
+        // with its characters replaced it would merge as if nothing was lost.
+        // The prefixes are the ones `git apply` takes off: with the person's
+        // `diff.noprefix` a new file would land one folder up and count as merged.
         let mut command = git_at(&self.path);
-        command.args(["-c", "diff.autoRefreshIndex=false", "diff", "--cached", "--no-ext-diff", "--no-textconv"]);
+        command.args(["-c", "diff.autoRefreshIndex=false", "diff", "--cached", "--no-ext-diff", "--no-textconv",
+            "--src-prefix=a/", "--dst-prefix=b/"]);
         if self.graph_snapshot {
             // Git's binary patches are ASCII encoded, not raw file bytes.
             command.args(["--binary", "--full-index"]);
@@ -369,25 +418,36 @@ impl WorktreeGuard for GitWorktreeGuard {
         }
         if out.stdout.is_empty() {
             Ok(None)
-        } else if self.graph_snapshot {
-            String::from_utf8(out.stdout).map(Some)
-                .map_err(|_| "graph patch contains non-UTF-8 text; merge-back refused".to_string())
         } else {
-            Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()))
+            String::from_utf8(out.stdout).map(Some)
+                .map_err(|_| "the patch contains non-UTF-8 text; merge-back refused".to_string())
         }
+    }
+
+    fn settle(&self, merged: bool) {
+        self.settled.set(Some(merged));
     }
 }
 
 impl Drop for GitWorktreeGuard {
     fn drop(&mut self) {
+        let settled = self.settled.get();
+        if settled == Some(true) && self.is_all_staged() {
+            // The main tree has all of it. Once it is taken back here, the
+            // removal below finds a clean tree, and still refuses what no patch
+            // carries, such as a repository the agent made inside this one.
+            let _ = git_at(&self.path).args(["reset", "--hard", "-q"]).output();
+        } else if settled == Some(false) || self.has_commits() {
+            return;
+        }
         // Deliberately **no** `--force`: non-force `git worktree remove` cleanly
         // removes an idle, clean worktree and *refuses* one with modified/untracked
         // files (exit 128). That protects the real hazard — a straggler that
         // overran the phase timeout while actively writing leaves a dirty tree, so
         // forcing here would `rm -rf` its uncommitted work (the P1-1 data-loss
         // case). NOTE: git has no process/open-handle "in use" guard — a *clean*
-        // but still-live straggler (read-only agent, pre-first-write, or
-        // post-commit) is still removed, but by definition it has no unsaved tree
+        // but still-live straggler (read-only agent or pre-first-write) is
+        // still removed, but by definition it has no unsaved tree
         // edits to lose. A refused removal just leaks a scratch dir under the OS
         // temp root, which the next provider's `git worktree prune` reaps once the
         // dir is gone.
@@ -494,6 +554,77 @@ mod tests {
         provider.apply_patch(&patch).unwrap();
         assert_eq!(std::fs::read(provider.repo_root.join("binary.bin")).unwrap(), bytes);
         assert_eq!(std::fs::read(provider.repo_root.join(".git/index")).unwrap(), index);
+    }
+
+    #[test]
+    fn a_worktree_whose_agent_committed_stays_when_nothing_was_merged() {
+        let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = tempfile::tempdir().unwrap();
+        let provider = graph_provider(root.path());
+        let worker = provider.create("commits").unwrap();
+        let folder = worker.path().to_path_buf();
+        std::fs::write(folder.join("tracked.txt"), "committed work\n").unwrap();
+        git(&folder, &["commit", "-qam", "work"]);
+        drop(worker);
+        assert_eq!(std::fs::read_to_string(folder.join("tracked.txt")).unwrap(), "committed work\n");
+
+        let reader = provider.create("reads").unwrap();
+        let folder = reader.path().to_path_buf();
+        drop(reader);
+        assert!(!folder.exists(), "a worktree nobody changed goes");
+    }
+
+    #[test]
+    fn a_settled_worktree_goes_only_when_the_main_tree_has_all_of_it() {
+        let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = tempfile::tempdir().unwrap();
+        let provider = graph_provider(root.path());
+        let stays = |label: &str, merged: bool, later: &dyn Fn(&Path)| {
+            let worker = provider.create(label).unwrap();
+            let folder = worker.path().to_path_buf();
+            std::fs::write(folder.join("tracked.txt"), "work\n").unwrap();
+            std::fs::write(folder.join("new.txt"), "work\n").unwrap();
+            worker.collect_patch().unwrap().expect("a change");
+            later(&folder);
+            worker.settle(merged);
+            drop(worker);
+            folder.exists()
+        };
+        assert!(!stays("merged", true, &|_| {}));
+        assert!(!stays("merged-commit", true, &|folder| {
+            git(folder, &["commit", "-qm", "work"]);
+        }));
+        assert!(stays("written-after-the-patch", true, &|folder| {
+            std::fs::write(folder.join("tracked.txt"), "more work\n").unwrap();
+        }));
+        assert!(stays("ignored-by-git", true, &|folder| {
+            std::fs::write(folder.join("ignored.tmp"), "not in the patch\n").unwrap();
+        }));
+        assert!(stays("named", false, &|_| {}));
+        assert!(stays("named-commit", false, &|folder| {
+            git(folder, &["commit", "-qm", "work"]);
+        }));
+    }
+
+    #[test]
+    fn a_patch_lands_where_it_was_made_whatever_prefix_git_is_set_to() {
+        let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = tempfile::tempdir().unwrap();
+        let provider = graph_provider(root.path());
+        git(&provider.repo_root, &["config", "diff.noprefix", "true"]);
+        let worker = provider.create("nested").unwrap();
+        std::fs::create_dir(worker.path().join("nested")).unwrap();
+        std::fs::write(worker.path().join("nested/new.txt"), "work\n").unwrap();
+        provider.apply_patch(&worker.collect_patch().unwrap().expect("a change")).unwrap();
+        assert!(provider.repo_root.join("nested/new.txt").exists());
+    }
+
+    #[test]
+    fn an_inherited_git_dir_does_not_reach_a_worktree_command() {
+        let command = git_at(Path::new("."));
+        for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+            assert!(command.get_envs().any(|(key, value)| key == name && value.is_none()), "{name}");
+        }
     }
 
     #[test]

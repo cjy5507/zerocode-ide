@@ -1,11 +1,16 @@
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
+use std::num::IntErrorKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonValue {
     Null,
     Bool(bool),
     Number(i64),
+    /// A number that is no whole `i64` (`0.5`, `1e3`), as it was written.
+    /// Nothing that reads this type asks for one; [`render`](Self::render)
+    /// gives it back unchanged.
+    Decimal(String),
     String(String),
     Array(Vec<JsonValue>),
     Object(BTreeMap<String, JsonValue>),
@@ -97,6 +102,7 @@ impl JsonValue {
             Self::Null => rendered.push_str("null"),
             Self::Bool(value) => rendered.push_str(if *value { "true" } else { "false" }),
             Self::Number(value) => rendered.push_str(&value.to_string()),
+            Self::Decimal(value) => rendered.push_str(value),
             Self::String(value) => render_string_into(rendered, value),
             Self::Array(values) => {
                 rendered.push('[');
@@ -123,6 +129,9 @@ impl JsonValue {
         }
     }
 
+    /// Read `source`. Besides JSON it takes what a person's file may hold: a
+    /// comma after the last entry, a line break or a tab inside a string, and
+    /// zeros before a whole number.
     pub fn parse(source: &str) -> Result<Self, JsonError> {
         let mut parser = Parser::new(source);
         let value = parser.parse_value()?;
@@ -173,6 +182,22 @@ impl JsonValue {
             _ => None,
         }
     }
+}
+
+/// `source`, the text of a settings file, for a reader that works on
+/// `serde_json`'s value. What [`JsonValue::parse`] takes besides JSON is taken
+/// here too, so a file zo starts with is one its other readers can read.
+///
+/// # Errors
+///
+/// The text is not JSON, and [`JsonValue::parse`] does not take it either.
+pub fn settings_value(source: &str) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str(source).or_else(|error| {
+        JsonValue::parse(source)
+            .ok()
+            .and_then(|value| serde_json::from_str(&value.render()).ok())
+            .ok_or(error)
+    })
 }
 
 fn render_string_into(rendered: &mut String, value: &str) {
@@ -235,7 +260,7 @@ impl<'a> Parser<'a> {
             Some('"') => self.parse_string().map(JsonValue::String),
             Some('[') => self.parse_array(),
             Some('{') => self.parse_object(),
-            Some('-' | '0'..='9') => self.parse_number().map(JsonValue::Number),
+            Some('-' | '0'..='9') => self.parse_number(),
             Some(other) => Err(JsonError::new(format!("unexpected character: {other}"))),
             None => Err(JsonError::new("unexpected end of input")),
         }
@@ -282,6 +307,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unicode_escape(&mut self) -> Result<char, JsonError> {
+        let mut value = self.parse_four_hex_digits()?;
+        // A character past `\uffff`, an emoji say, is written as two escapes,
+        // each of them half of it. A half by itself is no character.
+        if (0xD800..0xDC00).contains(&value) && self.try_consume('\\') && self.try_consume('u') {
+            let low = self.parse_four_hex_digits()?;
+            if (0xDC00..0xE000).contains(&low) {
+                value = 0x1_0000 + ((value - 0xD800) << 10) + (low - 0xDC00);
+            }
+        }
+        char::from_u32(value).ok_or_else(|| JsonError::new("invalid unicode scalar value"))
+    }
+
+    fn parse_four_hex_digits(&mut self) -> Result<u32, JsonError> {
         let mut value = 0_u32;
         for _ in 0..4 {
             let Some(ch) = self.next() else {
@@ -291,7 +329,7 @@ impl<'a> Parser<'a> {
                 | ch.to_digit(16)
                     .ok_or_else(|| JsonError::new("invalid unicode escape"))?;
         }
-        char::from_u32(value).ok_or_else(|| JsonError::new("invalid unicode scalar value"))
+        Ok(value)
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, JsonError> {
@@ -334,24 +372,26 @@ impl<'a> Parser<'a> {
         Ok(JsonValue::Object(entries))
     }
 
-    fn parse_number(&mut self) -> Result<i64, JsonError> {
+    fn parse_number(&mut self) -> Result<JsonValue, JsonError> {
         let mut value = String::new();
-        if self.try_consume('-') {
-            value.push('-');
-        }
-
-        while let Some(ch @ '0'..='9') = self.peek() {
+        while let Some(ch @ ('0'..='9' | '-' | '+' | '.' | 'e' | 'E')) = self.peek() {
             value.push(ch);
             self.index += 1;
         }
 
-        if value.is_empty() || value == "-" {
-            return Err(JsonError::new("invalid number"));
+        if value.contains(['.', 'e', 'E']) {
+            // What is rendered here is read again by `serde_json`, so it must
+            // be a number there.
+            return match serde_json::from_str::<f64>(&value) {
+                Ok(_) => Ok(JsonValue::Decimal(value)),
+                Err(_) => Err(JsonError::new("invalid number")),
+            };
         }
 
-        value
-            .parse::<i64>()
-            .map_err(|_| JsonError::new("number out of range"))
+        value.parse::<i64>().map(JsonValue::Number).map_err(|error| match error.kind() {
+            IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => JsonError::new("number out of range"),
+            _ => JsonError::new("invalid number"),
+        })
     }
 
     fn expect(&mut self, expected: char) -> Result<(), JsonError> {
@@ -430,6 +470,41 @@ mod tests {
         ]);
 
         assert_eq!(value.render(), r#"[1,{"message":"ok"}]"#);
+    }
+
+    /// A settings file may hold any JSON number, under a key nothing here
+    /// reads too. It parses, and is written back as it was.
+    #[test]
+    fn a_decimal_and_an_exponent_come_back_as_they_were_written() {
+        let source = r#"{"a":0.5,"b":-1.25e-3,"c":1E+3,"d":7}"#;
+        let value = JsonValue::parse(source).expect("a JSON number parses");
+        assert_eq!(value.render(), source);
+        let object = value.as_object().expect("object");
+        assert_eq!((object["a"].as_i64(), object["d"].as_i64()), (None, Some(7)));
+        for refused in ["1.", "1e", "01.5", "1e999", "-", "-.5", "1-2", "99999999999999999999"] {
+            assert!(JsonValue::parse(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_escape_in_two_halves_is_one_character() {
+        let parsed = JsonValue::parse(r#""\ud83d\ude00 \uD83C\uDF31\u00e9""#);
+        assert_eq!(parsed, Ok(JsonValue::String("😀 🌱é".to_string())));
+        for half in [r#""\ud83d""#, r#""\ud83dx""#, r#""\ud83d\n""#, r#""\ud83d\ud83d""#, r#""\ude00""#] {
+            assert!(JsonValue::parse(half).is_err(), "{half}");
+        }
+    }
+
+    /// What `serde_json` refuses and this parser has always taken: a person's
+    /// settings file that holds one of these must go on loading.
+    #[test]
+    fn a_trailing_comma_a_raw_line_break_and_leading_zeros_are_read() {
+        let source = "{\"list\":[1,2,],\"text\":\"a\n\tb\",\"count\":007,}";
+        let value = JsonValue::parse(source).expect("a hand-written file parses");
+        assert_eq!(value.render(), r#"{"count":7,"list":[1,2],"text":"a\n\tb"}"#);
+        let read = super::settings_value(source).expect("and so does the other reader");
+        assert_eq!(read, serde_json::json!({"count": 7, "list": [1, 2], "text": "a\n\tb"}));
+        assert!(super::settings_value("{\"list\":[1,2,]").is_err(), "a cut-off file is refused");
     }
 
     #[test]

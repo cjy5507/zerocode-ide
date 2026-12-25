@@ -742,14 +742,12 @@ where
         );
     }
 
-    /// Settle one tool result: fold its verified-state facts into the session
+    /// Settle one tool result: fold its verified-state facts into the turn's
     /// ledger, and trace it.
     ///
     /// `tool_input` is the EFFECTIVE input the executor ran (post-`PreToolUse`
     /// hook), which is where a bash command's text comes from — the tool RESULT
-    /// carries only the exit shape. Both turn loops have it in scope at this
-    /// call, which is why the ledger can record here at all: the turn-end fold
-    /// it replaces had to join `tool_use` inputs by id after the fact.
+    /// carries only the exit shape.
     pub(super) fn record_tool_finished(
         &mut self,
         iteration: usize,
@@ -795,9 +793,7 @@ where
 
     pub(super) fn record_turn_completed(&mut self, summary: &TurnSummary) {
         // Close the verified-state turn. The facts themselves were recorded at
-        // the tool-result seam as they settled (`record_tool_finished`), so this
-        // only advances the ledger's turn counter — folding the summary here as
-        // well would record every check of this turn a second time.
+        // the tool-result seam as they settled (`record_tool_finished`).
         self.note_verified_state_turn_boundary();
 
         // Externalize the turn into the durable, compaction-proof trace under
