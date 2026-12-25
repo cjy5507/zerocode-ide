@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use super::{read_env_non_empty, refresh_gate};
 use crate::credential::CredentialMiss;
 use crate::error::ApiError;
-use crate::prompt_cache::{PromptCache, PromptCacheRecord, PromptCacheStats};
+use crate::prompt_cache::{message_hash, ConversationEfforts, PromptCache, PromptCacheRecord, PromptCacheStats};
 
 use crate::sse::SseParser;
 use crate::types::{
@@ -432,6 +432,9 @@ struct WireBody {
     /// The effort its answer is written at ([`effort_in_force`]), for the
     /// request ledger.
     effort: Option<String>,
+    /// How the body spells its conversation's effort, for the session's next
+    /// process ([`PromptCache::last_efforts`]).
+    efforts: Option<ConversationEfforts>,
     payload: Bytes,
 }
 
@@ -634,15 +637,6 @@ struct EffortMarks {
     conversations: Vec<ConversationEfforts>,
 }
 
-#[derive(Debug, Clone)]
-struct ConversationEfforts {
-    first_message: u64,
-    /// The top-level effort every request of the conversation sends: its first.
-    anchor: String,
-    /// Each change: an effort-only message before `messages[at]`.
-    marks: Vec<(usize, String)>,
-}
-
 fn effort_message(effort: &str) -> Value {
     serde_json::json!({ "role": "system", "content": [], "output_config": { "effort": effort } })
 }
@@ -665,7 +659,7 @@ impl EffortMarks {
         let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
             return false;
         };
-        let Some(first_message) = messages.first().map(message_digest) else {
+        let Some(first_message) = messages.first().map(message_hash) else {
             return false;
         };
         let conversation = self.record(first_message, effort, messages.len(), ends_with_new_user_input(messages));
@@ -709,23 +703,26 @@ impl EffortMarks {
     }
 }
 
-/// The [`EffortMarks`] of `session_id`, shared by every live client of it.
-/// zo builds a session's client again on each model or effort pick and on a
-/// credential rotation; the marks belong to the conversation, so the new
-/// client must send the prefix the old one did. Held weakly: they last as
-/// long as some client of the session does.
-fn session_effort_marks(session_id: &str) -> Arc<Mutex<EffortMarks>> {
+/// The [`EffortMarks`] of `prompt_cache`'s session, shared by every live
+/// client of it. zo builds a session's client again on each model or effort
+/// pick and on a credential rotation; the marks belong to the conversation, so
+/// the new client must send the prefix the old one did. Held weakly: they last
+/// as long as some client of the session does. The first client after that
+/// goes on from what the session's last turn sent.
+fn session_effort_marks(prompt_cache: &PromptCache) -> Arc<Mutex<EffortMarks>> {
     static SESSIONS: OnceLock<Mutex<HashMap<String, Weak<Mutex<EffortMarks>>>>> = OnceLock::new();
     let mut sessions = SESSIONS
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some(marks) = sessions.get(session_id).and_then(Weak::upgrade) {
+    let session_id = prompt_cache.session_id();
+    if let Some(marks) = sessions.get(&session_id).and_then(Weak::upgrade) {
         return marks;
     }
     sessions.retain(|_, marks| marks.strong_count() > 0);
-    let marks = Arc::default();
-    sessions.insert(session_id.to_owned(), Arc::downgrade(&marks));
+    let conversations = prompt_cache.last_efforts().into_iter().collect();
+    let marks = Arc::new(Mutex::new(EffortMarks { conversations }));
+    sessions.insert(session_id, Arc::downgrade(&marks));
     marks
 }
 
@@ -742,36 +739,6 @@ fn ends_with_new_user_input(messages: &[Value]) -> bool {
                 _ => false,
             }
     })
-}
-
-/// A wire message's digest, blind to cache breakpoints: those move from one
-/// request to the next while the message stays the same.
-fn message_digest(message: &Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-
-    fn feed(value: &Value, hasher: &mut std::collections::hash_map::DefaultHasher) {
-        match value {
-            Value::Object(fields) => {
-                for (key, inner) in fields.iter().filter(|(key, _)| key.as_str() != "cache_control") {
-                    key.hash(hasher);
-                    feed(inner, hasher);
-                }
-            }
-            Value::Array(items) => {
-                items.len().hash(hasher);
-                for item in items {
-                    feed(item, hasher);
-                }
-            }
-            Value::String(text) => text.hash(hasher),
-            Value::Number(number) => number.to_string().hash(hasher),
-            Value::Bool(flag) => flag.hash(hasher),
-            Value::Null => 0_u8.hash(hasher),
-        }
-    }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    feed(message, &mut hasher);
-    hasher.finish()
 }
 
 /// What a refresh that did not go says about the next one.
@@ -1096,7 +1063,7 @@ impl AnthropicClient {
 
     #[must_use]
     pub fn with_prompt_cache(mut self, prompt_cache: PromptCache) -> Self {
-        self.effort_marks = session_effort_marks(&prompt_cache.session_id());
+        self.effort_marks = session_effort_marks(&prompt_cache);
         self.prompt_cache = Some(prompt_cache);
         self
     }
@@ -1841,21 +1808,22 @@ impl AnthropicClient {
         // An effort change rides in the conversation instead of moving the
         // top-level effort, which the cached messages are keyed on.
         let overridden = self.request_profile.extra_body.contains_key("messages");
+        let mut efforts = None;
         let effort_marked = if overridden {
             self.mark_effort_changes(&request.model, gateway.is_some(), &mut request_body)
         } else {
             if Self::can_mark_effort(&request.model, gateway.is_some(), &request_body) {
-                if let (Some(effort), Some(first)) = (sent_effort(&request_body), history.first()) {
-                    let digest = message_digest(&serde_json::to_value(first)?);
+                if let (Some(effort), Some(first)) = (sent_effort(&request_body), request.messages.first()) {
                     let new_input = history.last().is_some_and(|message| {
                         message.role == "user" && message.content.iter().any(|block| {
                             !matches!(block, crate::types::InputContentBlock::ToolResult { .. })
                         })
                     });
                     let mut state = self.effort_marks.lock().unwrap_or_else(PoisonError::into_inner);
-                    let conversation = state.record(digest, effort.to_owned(), history.len(), new_input);
+                    let conversation = state.record(message_hash(first), effort.to_owned(), history.len(), new_input);
                     request_body["output_config"]["effort"] = Value::String(conversation.anchor.clone());
                     messages.marks.clone_from(&conversation.marks);
+                    efforts = Some(conversation.clone());
                 }
             }
             !messages.marks.is_empty()
@@ -1878,6 +1846,7 @@ impl AnthropicClient {
             bind_thinking,
             effort_marked,
             effort,
+            efforts,
             payload: payload.into(),
         })
     }
@@ -1921,7 +1890,7 @@ impl AnthropicClient {
         // every attempt, as before: a retry's deposit keeps its place among
         // the few the ledger holds.
         if let Some(prompt_cache) = &self.prompt_cache {
-            prompt_cache.note_sent_payload(request, &body.payload, body.effort.as_deref());
+            prompt_cache.note_sent_payload(request, &body.payload, body.effort.as_deref(), body.efforts.as_ref());
         }
         let refused = self.refused_bodies(&request.model, body.gateway.is_some());
         // Preflight the body against the endpoint's declared byte ceiling. This

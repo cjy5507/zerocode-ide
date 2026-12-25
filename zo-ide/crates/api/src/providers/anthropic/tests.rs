@@ -2879,6 +2879,108 @@ async fn sonnet_5_5_escalates_effort_via_per_message_system_mark_even_with_disco
     );
 }
 
+/// A home of its own for the records a test's sessions leave. Its fields go in
+/// this order, so the lock is held to the end.
+struct RecordsHome {
+    _vars: [EnvVarGuard; 2],
+    _folder: tempfile::TempDir,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl RecordsHome {
+    fn new() -> Self {
+        let lock = env_lock();
+        let folder = tempfile::tempdir().expect("a home");
+        Self {
+            _vars: [
+                EnvVarGuard::set("ZO_CONFIG_HOME", folder.path().to_str()),
+                EnvVarGuard::set(super::super::MODEL_EFFORT_CEILINGS_ENV, None),
+            ],
+            _folder: folder,
+            _lock: lock,
+        }
+    }
+}
+
+/// `turns` user messages, the first of them `opening`, each but the last answered.
+fn conversation(opening: &str, turns: usize) -> Vec<InputMessage> {
+    let mut messages = vec![InputMessage::user_text(opening)];
+    for turn in 1..turns {
+        messages.push(InputMessage { role: "assistant".to_string(), ..InputMessage::user_text("done") });
+        messages.push(InputMessage::user_text(format!("turn {turn}")));
+    }
+    messages
+}
+
+/// The body `request` goes out with from a client that knows of `session` what
+/// its records say, as after a restart.
+async fn sent_after_a_restart(session: &str, request: &MessageRequest) -> serde_json::Value {
+    let (addr, server) = spawn_capture_server(1).await;
+    let client = AnthropicClient::new("test-key")
+        .with_base_url(format!("http://{addr}"))
+        .with_prompt_cache(crate::PromptCache::new(session));
+    let mut stream = client.stream_message(request).await.expect("the stream starts");
+    while stream.next_event().await.expect("the event parses").is_some() {}
+    server.await.expect("the request arrives").remove(0).1
+}
+
+/// The top-level effort of a body, and each change with the place it stands at.
+fn efforts_of(body: &serde_json::Value) -> (&str, Vec<(usize, &str)>) {
+    let messages = body["messages"].as_array().expect("messages");
+    let changes = messages.iter().enumerate().filter_map(|(at, message)| Some((at, super::sent_effort(message)?)));
+    (super::sent_effort(body).expect("a top-level effort"), changes.collect())
+}
+
+/// The cached messages are keyed on the top-level effort and on where each
+/// change stands, so neither may move when zo is started again.
+#[tokio::test]
+async fn a_conversation_opened_again_keeps_its_effort_and_the_place_of_each_change() {
+    let _home = RecordsHome::new();
+    let session = "opened-again";
+    let turn = |effort, turns| sonnet_request_at(effort, conversation("hi", turns));
+
+    let first = sent_after_a_restart(session, &turn(crate::types::EffortLevel::Xhigh, 1)).await;
+    let raised = sent_after_a_restart(session, &turn(crate::types::EffortLevel::Max, 2)).await;
+    let later = sent_after_a_restart(session, &turn(crate::types::EffortLevel::Max, 3)).await;
+
+    assert_eq!(efforts_of(&first), ("xhigh", vec![]));
+    assert_eq!(efforts_of(&raised), ("xhigh", vec![(3, "max")]));
+    assert_eq!(efforts_of(&later), efforts_of(&raised), "the change stays where it was placed");
+}
+
+/// Up to 1.1.243 a conversation's top-level effort was kept in its ledger rows
+/// alone. The first request after the update opens with it all the same.
+#[tokio::test]
+async fn the_first_request_after_an_update_keeps_the_effort_the_older_zo_sent() {
+    let _home = RecordsHome::new();
+    let session = "opened-by-an-older-zo";
+    let turn = |effort, turns| sonnet_request_at(effort, conversation("hi", turns));
+    sent_after_a_restart(session, &turn(crate::types::EffortLevel::Max, 1)).await;
+    let state = crate::PromptCachePaths::for_session(session).session_state_path;
+    let mut stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state).expect("the state")).expect("the state is JSON");
+    assert!(stored.as_object_mut().expect("an object").remove("efforts").is_some(), "{stored}");
+    std::fs::write(&state, stored.to_string()).expect("the older state");
+
+    let next = sent_after_a_restart(session, &turn(crate::types::EffortLevel::Xhigh, 2)).await;
+
+    assert_eq!(efforts_of(&next), ("max", vec![(3, "xhigh")]));
+}
+
+/// A compaction replaces the messages, and with them what their effort was
+/// kept for.
+#[tokio::test]
+async fn a_conversation_that_begins_with_another_message_starts_at_the_effort_asked_for() {
+    let _home = RecordsHome::new();
+    let session = "compacted-before-the-restart";
+    let turn = |effort, opening| sonnet_request_at(effort, conversation(opening, 2));
+    sent_after_a_restart(session, &turn(crate::types::EffortLevel::Max, "hi")).await;
+
+    let next = sent_after_a_restart(session, &turn(crate::types::EffortLevel::Xhigh, "a summary")).await;
+
+    assert_eq!(efforts_of(&next), ("xhigh", vec![]));
+}
+
 #[test]
 fn body_has_thinking_on_rejects_disabled_and_between_tools_and_allows_omitted() {
     // Every per_message_effort model in the catalog (Fable 5.1, Opus 5.5,
@@ -2968,7 +3070,7 @@ fn a_refresh_failure_stops_every_refresh_only_when_the_request_itself_is_refused
 mod effort_marks {
     use super::super::{is_per_message_effort_unsupported, session_effort_marks, EffortMarks};
     use std::sync::Arc;
-    use crate::ApiError;
+    use crate::{ApiError, PromptCache};
     use serde_json::{json, Value};
 
     fn body(effort: &str, messages: &[Value]) -> Value {
@@ -3112,31 +3214,33 @@ mod effort_marks {
 
     #[test]
     fn a_client_built_again_for_a_session_finds_its_marks() {
-        let first = session_effort_marks("effort-marks-unit-rebuilt");
+        let _home = super::RecordsHome::new();
+        let first = session_effort_marks(&PromptCache::new("rebuilt"));
 
-        let rebuilt = session_effort_marks("effort-marks-unit-rebuilt");
+        let rebuilt = session_effort_marks(&PromptCache::new("rebuilt"));
 
         assert!(Arc::ptr_eq(&first, &rebuilt));
     }
 
     #[test]
     fn two_sessions_keep_their_own_marks() {
-        let one = session_effort_marks("effort-marks-unit-one");
+        let _home = super::RecordsHome::new();
+        let one = session_effort_marks(&PromptCache::new("one"));
 
-        let other = session_effort_marks("effort-marks-unit-other");
+        let other = session_effort_marks(&PromptCache::new("other"));
 
         assert!(!Arc::ptr_eq(&one, &other));
     }
 
     #[test]
-    fn a_session_whose_clients_are_all_gone_starts_without_marks() {
-        let session = "effort-marks-unit-ended";
-        session_effort_marks(session)
+    fn a_session_that_recorded_no_turn_starts_without_marks() {
+        let _home = super::RecordsHome::new();
+        session_effort_marks(&PromptCache::new("ended"))
             .lock()
             .expect("marks")
             .apply(&mut body("high", &[user("plan it")]));
 
-        let reopened = session_effort_marks(session);
+        let reopened = session_effort_marks(&PromptCache::new("ended"));
 
         assert!(reopened.lock().expect("marks").conversations.is_empty());
     }

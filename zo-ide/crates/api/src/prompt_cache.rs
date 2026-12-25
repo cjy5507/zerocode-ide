@@ -730,12 +730,14 @@ impl PromptCache {
     /// ([`sent_prefixes`]), how long working that out took, and the effort
     /// the payload carried (`output_config.effort` after the client resolved
     /// it). The request recorded as this same request ([`sent_request_key`])
-    /// withdraws it onto its ledger row.
+    /// withdraws it onto its ledger row, and `efforts` into the session's
+    /// state ([`Self::last_efforts`]).
     pub(crate) fn note_sent_payload(
         &self,
         request: &MessageRequest,
         payload: &[u8],
         effort: Option<&str>,
+        efforts: Option<&ConversationEfforts>,
     ) {
         let started = std::time::Instant::now();
         let Some(key) = sent_request_key(request) else {
@@ -755,8 +757,27 @@ impl PromptCache {
             prefixes,
             hash_micros,
             effort: effort.unwrap_or_default().to_string(),
+            efforts: efforts.cloned(),
             transformations: None,
         });
+    }
+
+    /// The efforts this session's last turn went out with, for the process
+    /// that sends its next one. A state without them was written by a zo
+    /// before 1.1.244, which kept a conversation's top-level effort in its
+    /// ledger rows alone.
+    pub(crate) fn last_efforts(&self) -> Option<ConversationEfforts> {
+        let inner = self.lock();
+        let previous = inner.previous.as_ref()?;
+        previous.efforts.clone().or_else(|| {
+            let ledger = fs::read_to_string(&inner.paths.requests_path).ok()?;
+            let row: RequestLedgerRow = serde_json::from_str(ledger.lines().next_back()?).ok()?;
+            (!row.sent_effort.is_empty()).then_some(ConversationEfforts {
+                first_message: *previous.message_hashes.first()?,
+                anchor: row.sent_effort,
+                marks: Vec::new(),
+            })
+        })
     }
 
     /// Deposit what the response's `message_start` said the server did to
@@ -1009,6 +1030,24 @@ struct TrackedPromptState {
     /// so an older state file loads with none, which compares nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sent_prefixes: Vec<String>,
+    /// How this request spelled its conversation's effort, for the next
+    /// process ([`PromptCache::last_efforts`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    efforts: Option<ConversationEfforts>,
+}
+
+/// How the requests of one conversation spell its effort. The cached messages
+/// are keyed on both parts, so a conversation opened again must send them as
+/// it did before.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConversationEfforts {
+    /// [`message_hash`] of the conversation's first message, which stays the
+    /// same until a compaction replaces the history.
+    pub(crate) first_message: u64,
+    /// The top-level effort every request of the conversation sends: its first.
+    pub(crate) anchor: String,
+    /// Each change: an effort-only message before `messages[at]`.
+    pub(crate) marks: Vec<(usize, String)>,
 }
 
 impl TrackedPromptState {
@@ -1053,6 +1092,7 @@ impl TrackedPromptState {
             conversation_ttl: conversation_marker_ttl(&request.messages),
             // Filled by the recorder from what the client sent, when it said.
             sent_prefixes: Vec::new(),
+            efforts: None,
         }
     }
 }
@@ -1350,10 +1390,15 @@ pub fn conversation_marker_ttl(messages: &[InputMessage]) -> String {
 /// [`detect_cache_break`] misfiled genuinely *unexpected* token drops under
 /// the expected "message payload changed" reason. Stripping the markers makes
 /// the fingerprint track what the provider cache actually keys on.
-fn stripped_message(message: &InputMessage) -> serde_json::Value {
+fn stripped_message(message: &impl Serialize) -> serde_json::Value {
     let mut value = serde_json::to_value(message).unwrap_or_default();
     strip_cache_control(&mut value);
     value
+}
+
+/// The hash [`TrackedPromptState::message_hashes`] keeps of `message`.
+pub(crate) fn message_hash(message: &impl Serialize) -> u64 {
+    hash_serializable(&stripped_message(message))
 }
 
 fn strip_cache_control(value: &mut serde_json::Value) {
@@ -2918,6 +2963,7 @@ struct SentRequest {
     prefixes: Vec<SentPrefix>,
     hash_micros: u64,
     effort: String,
+    efforts: Option<ConversationEfforts>,
     transformations: Option<crate::sse::InputTransformations>,
 }
 
@@ -3000,6 +3046,7 @@ fn judge_cache_break(
         return (cache_break, SentColumns::default());
     };
     current.sent_prefixes = sent.prefixes.iter().map(SentPrefix::label).collect();
+    current.efforts.clone_from(&sent.efforts);
     let changed_at =
         previous.and_then(|previous| first_changed_prefix(&previous.sent_prefixes, &current.sent_prefixes));
     if let Some(event) = cache_break.as_mut().filter(|event| event.reason == PURE_APPEND_MISS) {
@@ -3970,8 +4017,8 @@ mod tests {
             .into_bytes()
         };
 
-        cache.note_sent_payload(&refresh, &payload("b"), Some("high"));
-        cache.note_sent_payload(&next, &payload("c"), Some("max"));
+        cache.note_sent_payload(&refresh, &payload("b"), Some("high"), None);
+        cache.note_sent_payload(&next, &payload("c"), Some("max"), None);
         cache.record_refresh(&refresh, &plain_usage(0, 50_000, 2));
         let _ = cache.record_usage(&next, &plain_usage(0, 50_000, 2));
 
@@ -6317,6 +6364,7 @@ mod tests {
             marker_roles: Vec::new(),
             conversation_ttl: String::new(),
             sent_prefixes: Vec::new(),
+            efforts: None,
         };
         let row_for = |event: &super::CacheBreakEvent| CacheBreakLedgerRow {
             seq: 1,
