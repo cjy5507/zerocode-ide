@@ -104,6 +104,16 @@ pub(crate) fn fork_session(source: &Session, source_path: &Path, name: Option<&s
             crate::write_atomic(&handle.path.with_extension(extension), &data).map_err(|e| e.to_string())?;
         }
     }
+    // Its cached messages are keyed on how that conversation spells its effort,
+    // so the fork spells it the same way and reads them. An open conversation
+    // keeps that under the name of its file.
+    let cache_of = |path: &Path| Some(api::PromptCachePaths::for_session(path.file_stem()?.to_str()?));
+    if let (Some(from), Some(to)) = (cache_of(source_path), cache_of(&handle.path)) {
+        if from.session_state_path.is_file() {
+            std::fs::create_dir_all(&to.session_dir).map_err(|e| e.to_string())?;
+            std::fs::copy(&from.session_state_path, &to.session_state_path).map_err(|e| e.to_string())?;
+        }
+    }
     // A fork goes on with the conversation it came from, so it opens on that
     // conversation's own model and effort, not on the default for new ones.
     if let Some(selection) = crate::resume::load_session_selection(source_path) {
@@ -147,10 +157,11 @@ mod tests {
         assert_eq!(load_session_selection(&child).as_ref(), Some(&selection));
     }
 
-    /// A fork replays the prompt its source stored, so it takes the tool list
-    /// that prompt was built for with it.
+    /// A fork's first request is its source's next one: the stored prompt with
+    /// the tool list it was built for, and the effort the cached messages are
+    /// keyed on.
     #[test]
-    fn a_fork_keeps_the_stored_prompt_and_the_tool_list_it_was_built_for() {
+    fn a_fork_keeps_what_the_cached_conversation_is_read_with() {
         let _lock = crate::test_env_lock();
         let home = crate::support::IsolatedHome::new();
         let cwd = home.zo_home.join("workspace");
@@ -164,10 +175,16 @@ mod tests {
         for (extension, body) in stored {
             std::fs::write(source_path.with_extension(extension), body).expect("parent record");
         }
+        let state = |id: &str| api::PromptCachePaths::for_session(id).session_state_path;
+        let cached = state("parent");
+        std::fs::create_dir_all(cached.parent().expect("a folder")).expect("the cache's folder");
+        std::fs::write(&cached, r#"{"efforts":"as sent"}"#).expect("parent state");
 
         let child = super::fork_session(&source, &source_path, None, &cwd).expect("fork");
         for (extension, body) in stored {
             assert_eq!(std::fs::read_to_string(child.with_extension(extension)).ok().as_deref(), Some(body), "{extension}");
         }
+        let forked = child.file_stem().and_then(|id| id.to_str()).expect("the fork's id");
+        assert_eq!(std::fs::read_to_string(state(forked)).ok().as_deref(), Some(r#"{"efforts":"as sent"}"#));
     }
 }
