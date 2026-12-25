@@ -20,9 +20,10 @@
 //! and a `last` job only fills a slot nothing else wants. A `solo` job (a whole
 //! suite, an e2e run) takes the first slot only; a `quiet` job (a measurement)
 //! runs alone: from its turn until the machine is empty nothing new starts.
-//! Nothing starts while the line is paused, the disk is below its floor or the
-//! system says that its memory runs short. The window reads the records and
-//! never writes them: its buttons run `zo line`.
+//! Nothing starts while the line is paused or the system says that its memory
+//! runs short, and a job the disk has too little room for stands aside for those
+//! behind it that have theirs. The window reads the records and never writes
+//! them: its buttons run `zo line`.
 
 use std::collections::HashMap;
 use std::io::{self, Read as _};
@@ -48,7 +49,7 @@ const RECORD_BYTES_MAX: u64 = 64 * 1024;
 pub const ENDED_KEPT: usize = 400;
 /// How long a job may run when its writer named no cap.
 pub const CAP_DEFAULT_SECS: u32 = 30 * 60;
-/// The disk floor when the person's settings name none, in GiB (`runner10.sh`'s).
+/// The free disk a job waits for when its writer named none, in GiB (`runner10.sh`'s).
 pub const DISK_FLOOR_DEFAULT_GIB: u64 = 16;
 /// The slot every job may take; the others take all but solo and quiet jobs.
 pub const FIRST_SLOT: u32 = 0;
@@ -199,6 +200,10 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub solo: bool,
     pub cap_secs: u32,
+    /// The free disk its writer had it wait for, in whole GiB, `0` for none
+    /// ([`Job::floor`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_gib: Option<u64>,
     pub command: Vec<String>,
     /// Where the ledger is told how it ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -236,6 +241,21 @@ pub struct Job {
     /// Who took it out or stopped it, when not its owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_by: Option<String>,
+}
+
+impl Job {
+    /// The free disk it waits for, in whole GiB.
+    #[must_use]
+    pub fn floor(&self) -> u64 {
+        self.floor_gib.unwrap_or(DISK_FLOOR_DEFAULT_GIB)
+    }
+
+    /// Whether `free` bytes of disk are what it waits for. A disk nobody could
+    /// read holds nothing back.
+    #[must_use]
+    pub fn has_room(&self, free: Option<u64>) -> bool {
+        free.is_none_or(|free| free >= self.floor().saturating_mul(1 << 30))
+    }
 }
 
 /// The line stands still: nothing new starts. `until` names a build whose run,
@@ -484,8 +504,8 @@ pub struct Machine {
     pub taken: Vec<u32>,
     /// How many slots the machine has.
     pub slots: u32,
-    /// Free disk below the floor: nothing starts.
-    pub disk_low: bool,
+    /// The bytes free on the disk, when it could be read ([`Job::has_room`]).
+    pub disk_free: Option<u64>,
     /// The system's memory runs short ([`memory_is_short`]): nothing starts.
     pub memory_short: bool,
     pub paused: bool,
@@ -495,6 +515,7 @@ pub struct Machine {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Hold {
     Paused,
+    /// No job whose turn it could be has the disk it waits for.
     DiskLow,
     MemoryShort,
     /// A quiet job waits for the machine to empty.
@@ -542,9 +563,6 @@ pub fn next_up<'jobs>(
     if machine.paused {
         return Err(Hold::Paused);
     }
-    if machine.disk_low {
-        return Err(Hold::DiskLow);
-    }
     if machine.memory_short {
         return Err(Hold::MemoryShort);
     }
@@ -566,6 +584,12 @@ pub fn next_up<'jobs>(
             continue;
         }
         heads.entry(job.owner.as_str()).or_insert(job);
+    }
+    // Only now: an owner's later job never goes before its oldest one.
+    let some_wait = !heads.is_empty();
+    heads.retain(|_, job| job.has_room(machine.disk_free));
+    if some_wait && heads.is_empty() {
+        return Err(Hold::DiskLow);
     }
     let pick = |class: Class, fits: &dyn Fn(&Job) -> bool| -> Option<&'jobs Job> {
         heads
@@ -672,8 +696,8 @@ impl Line {
 /// Where a waiting job stands: 1 for the next to start, by the same rule read
 /// over and over as if each one before it had started. When nothing more
 /// starts beside what runs — a quiet job's turn, or an owner it keeps busy —
-/// what runs is counted ended and the reading goes on. Ended and running jobs
-/// have no place.
+/// what runs is counted ended and the reading goes on. The disk is not asked: a
+/// job that waits for room keeps its place. Ended and running jobs have none.
 #[must_use]
 pub fn places(jobs: &[Job], last_end: &dyn Fn(&str) -> i64, turn: u64) -> HashMap<String, usize> {
     let mut left: Vec<Job> = jobs.to_vec();
@@ -838,6 +862,7 @@ mod tests {
             quiet: false,
             solo: false,
             cap_secs: 60,
+            floor_gib: None,
             command: vec!["true".into()],
             notify: None,
             notify_run: None,
@@ -896,6 +921,7 @@ mod tests {
             quiet: false,
             solo: false,
             cap_secs: CAP_DEFAULT_SECS,
+            floor_gib: None,
             command: vec!["true".to_owned()],
             notify: None,
             notify_run: None,
@@ -1033,7 +1059,7 @@ mod tests {
             ..machine(2)
         };
         let low = Machine {
-            disk_low: true,
+            disk_free: Some((DISK_FLOOR_DEFAULT_GIB << 30) - 1),
             ..machine(2)
         };
         assert_eq!(next_up(&jobs, 0, &paused, &never, 0), Err(Hold::Paused));
@@ -1048,6 +1074,35 @@ mod tests {
         let mut asked = job("s", "w-3", 0);
         asked.stop_asked = true;
         assert_eq!(next(&[out, asked], 0, &machine(2), 0), None);
+    }
+
+    #[test]
+    fn a_job_the_disk_has_no_room_for_stands_aside_for_those_that_have_theirs() {
+        let free = |gib: u64| Machine {
+            disk_free: Some(gib << 30),
+            ..machine(2)
+        };
+        let mut big = job("big", "w-1", 1);
+        big.floor_gib = Some(23);
+        let mut its_next = job("next", "w-1", 2);
+        its_next.floor_gib = Some(0);
+        let other = job("other", "w-2", 3);
+        let mut jobs = vec![big, its_next, other];
+        assert_eq!(next(&jobs, 0, &free(23), 0), Some("j-big"), "in its turn");
+        assert_eq!(next(&jobs, 0, &free(22), 0), Some("j-other"));
+        assert_eq!(
+            next_up(&jobs[..2], 0, &free(22), &never, 0),
+            Err(Hold::DiskLow),
+            "its owner's later job waits behind it"
+        );
+        jobs[0].quiet = true;
+        assert_eq!(
+            next(&jobs, 1, &free(22), 0),
+            Some("j-other"),
+            "a quiet one keeps no slot while it waits for room"
+        );
+        assert!(jobs[1].has_room(Some(0)), "no floor asks for nothing");
+        assert!(jobs[0].has_room(None), "nor does a disk nobody could read");
     }
 
     #[test]

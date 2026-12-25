@@ -44,11 +44,12 @@ zo line forget <job> · zo line restore <job>
   too) and --last ones only fill a slot nothing else wants. --solo takes the
   first slot only (a whole suite); --quiet runs alone (a measurement): from
   its turn nothing new starts until the machine is empty. Nothing starts while
-  the line is paused, the disk is below its floor or macOS says that memory
-  runs short (`list` says the last two as `held`); near the floor, the folders
-  of idle slots go first. The floor is 16 GiB free, or the whole GiB that
-  ZO_LINE_DISK_FLOOR_GIB names in the environment of the zo that put the job
-  in (0 for none). Cargo builds in the slot's own folder (zo's home,
+  the line is paused or macOS says that memory runs short. A job waits for
+  16 GiB of free disk, or the whole GiB that ZO_LINE_DISK_FLOOR_GIB names in
+  the environment of the zo that puts it in (0 for none); while the disk has
+  less, the jobs behind it that have their room go first, and near its floor
+  the folders of idle slots go. `list` says as `held` what memory holds, and on
+  a job what the disk does. Cargo builds in the slot's own folder (zo's home,
   build-slots/targets/<slot>), the job's workspace crates removed from it
   before and after, so only registry crates carry over; a job that names its
   CARGO_TARGET_DIR builds there, untouched. `run` exits as its
@@ -78,10 +79,10 @@ const WAITER_ENV: &str = "ZO_LINE_WAITER";
 const WAITER_START: Duration = Duration::from_secs(2);
 /// How often that process looks whether it does.
 const WAITER_LOOK: Duration = Duration::from_millis(10);
-/// The variable that names the line's disk floor in whole GiB, `0` for none
-/// (`floor_gib`). A job's waiter has the environment of the `zo` that put the
-/// job in, so the floor is that one's. The line's own integration tests give
-/// their line none: below 17 GiB free they said `skipped:` and passed in no
+/// The variable that names the free disk a job put in waits for, in whole GiB,
+/// `0` for none (`named_floor_gib`). The job's record keeps it: every waiter
+/// decides by the others' floors too. The line's own integration tests give
+/// their jobs none: below 17 GiB free they said `skipped:` and passed in no
 /// time (t-119309).
 const FLOOR_ENV: &str = "ZO_LINE_DISK_FLOOR_GIB";
 /// How long after a job is put in its waiter may still be taking its lock:
@@ -113,6 +114,7 @@ struct Put {
     solo: bool,
     quiet: bool,
     cap_secs: Option<u32>,
+    floor_gib: Option<u64>,
     owner: Option<String>,
     notify: Option<String>,
     command: Vec<String>,
@@ -238,8 +240,11 @@ fn cap_secs(word: &str) -> Result<u32, String> {
 ///
 /// One sentence a person reads: why nothing was done.
 pub fn run(args: &[String], cwd: &Path) -> Result<Ended, String> {
-    let verb = parse(args)?;
-    let floor_gib = floor_gib(std::env::var_os(FLOOR_ENV).as_deref())?;
+    let mut verb = parse(args)?;
+    let floor_gib = named_floor_gib(std::env::var_os(FLOOR_ENV).as_deref())?;
+    if let Verb::Run(put) | Verb::Add(put) = &mut verb {
+        put.floor_gib = floor_gib;
+    }
     let home = line::zo_home().ok_or_else(|| "no home folder to keep the line in".to_owned())?;
     let line = Line::at(&home);
     line.make().map_err(|error| error.to_string())?;
@@ -254,7 +259,6 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Ended, String> {
     let machine = MachineRules {
         slots,
         at_once,
-        floor_gib,
         look_every: LOOK_EVERY,
         env: |name| std::env::var_os(name),
         free: free_bytes,
@@ -281,30 +285,7 @@ pub fn run(args: &[String], cwd: &Path) -> Result<Ended, String> {
         Verb::Wait(id) => wait(&line, &machine, &id, std::env::var_os(WAITER_ENV).as_deref()).map(Ended::Ran),
         Verb::List { all, history } => listing(&line, &machine, cwd, all, history),
         Verb::Log(id) => log_tail(&line, &id),
-        Verb::Retry(id) => {
-            let old = line.job(&id).map_err(|error| error.to_string())?;
-            let now = now_ms();
-            let again = Job {
-                id: line::new_id(now, salt(now)),
-                state: JobState::Waiting,
-                queued_ms: now,
-                started_ms: None,
-                ended_ms: None,
-                rc: None,
-                slot: None,
-                pid: None,
-                retry_of: Some(old.id.clone()),
-                stop_asked: false,
-                ended_by: None,
-                // An end the first could not tell is the first's: the window tells it once (t-131644).
-                notify_failed: None,
-                ..old
-            };
-            // A new job's end, bound by the pane that puts it in again, in the run its first was told in.
-            let again = put_with_waiter(&line, &machine, bound_to_this_pane(again))?;
-            // A retry keeps its job's cap: a job that ended past it is told so before it runs into it again.
-            put_receipt(&line, &again, json!({ "job": again.id, "retry_of": id }))
-        }
+        Verb::Retry(id) => retry(&line, &machine, &id, floor_gib),
         Verb::Withdraw(id) => change(&line, &id, |job| {
             if job.state != JobState::Waiting {
                 return Err(format!("{id} is not waiting; `zo line stop` stops a running job"));
@@ -532,6 +513,7 @@ fn job_of(put: &Put, cwd: &Path) -> Job {
         quiet: put.quiet,
         solo: put.solo,
         cap_secs: put.cap_secs.unwrap_or(line::CAP_DEFAULT_SECS),
+        floor_gib: put.floor_gib,
         command: put.command.clone(),
         notify: put.notify.clone(),
         notify_run: None,
@@ -586,6 +568,34 @@ fn put_receipt(line: &Line, job: &Job, mut receipt: serde_json::Value) -> Result
         receipt["warning"] = json!(warning);
     }
     said(&receipt)
+}
+
+/// The job `id` put in again as a new one: what it runs and its rules are the
+/// first's, but for a floor named now.
+fn retry(line: &Line, machine: &MachineRules, id: &str, floor_gib: Option<u64>) -> Result<Ended, String> {
+    let old = line.job(id).map_err(|error| error.to_string())?;
+    let now = now_ms();
+    let again = Job {
+        id: line::new_id(now, salt(now)),
+        state: JobState::Waiting,
+        queued_ms: now,
+        started_ms: None,
+        ended_ms: None,
+        rc: None,
+        slot: None,
+        pid: None,
+        retry_of: Some(old.id.clone()),
+        stop_asked: false,
+        ended_by: None,
+        // An end the first could not tell is the first's: the window tells it once (t-131644).
+        notify_failed: None,
+        floor_gib: floor_gib.or(old.floor_gib),
+        ..old
+    };
+    // A new job's end, bound by the pane that puts it in again, in the run its first was told in.
+    let again = put_with_waiter(line, machine, bound_to_this_pane(again))?;
+    // A retry keeps its job's cap: a job that ended past it is told so before it runs into it again.
+    put_receipt(line, &again, json!({ "job": again.id, "retry_of": id }))
 }
 
 /// Changes job `id` under the line's lock.
@@ -684,7 +694,6 @@ fn waiter_stands(path: &Path) -> bool {
 struct MachineRules {
     slots: PathBuf,
     at_once: u32,
-    floor_gib: u64,
     look_every: Duration,
     /// The environment a job runs in: this process's.
     env: fn(&str) -> Option<OsString>,
@@ -844,7 +853,7 @@ fn turn_of(line: &Line, machine: &MachineRules, id: &str, ended: &mut Vec<Job>) 
     let (free, taken) = slot_files(machine)?;
     let running_slots: Vec<u32> = jobs.iter().filter(|job| job.state == JobState::Running).filter_map(|job| job.slot).collect();
     let disk_free = (machine.free)(line.root());
-    if slot_target::near_floor(disk_free, machine.floor_gib) {
+    if slot_target::near_floor(disk_free, mine.floor()) {
         // No job runs in a slot this process holds: its folder can go, and is removed outside the lock.
         let idle: Vec<u32> = free.iter().map(|(slot, _)| *slot).collect();
         slot_target::let_idle_go(&machine.slots, &idle, now_ms());
@@ -852,7 +861,7 @@ fn turn_of(line: &Line, machine: &MachineRules, id: &str, ended: &mut Vec<Job>) 
     let state = Machine {
         taken: taken.into_iter().filter(|slot| !running_slots.contains(slot)).collect(),
         slots: machine.at_once,
-        disk_low: disk_low(disk_free, machine.floor_gib),
+        disk_free,
         memory_short: (machine.memory_is_short)(),
         paused: pause.is_some(),
     };
@@ -1046,22 +1055,17 @@ fn alive(_pid: u32) -> bool {
     true
 }
 
-/// The disk floor in GiB that `value` of `FLOOR_ENV` names: the line's default
-/// when it is unset or empty, `0` for none. A word that is no whole number of
-/// GiB is refused, never read as the default — a floor someone set and the
-/// line ignored would hold or start jobs nobody expected.
-fn floor_gib(value: Option<&OsStr>) -> Result<u64, String> {
+/// The disk floor in GiB that `value` of `FLOOR_ENV` names, `0` for none, and
+/// nothing when it is unset or empty. A word that is no whole number of GiB is
+/// refused, never read as unset — a floor someone set and the line ignored
+/// would hold or start jobs nobody expected.
+fn named_floor_gib(value: Option<&OsStr>) -> Result<Option<u64>, String> {
     let Some(value) = value.filter(|value| !value.is_empty()) else {
-        return Ok(line::DISK_FLOOR_DEFAULT_GIB);
+        return Ok(None);
     };
-    value.to_str().and_then(|word| word.parse().ok()).ok_or_else(|| {
+    value.to_str().and_then(|word| word.parse().ok()).map(Some).ok_or_else(|| {
         format!("{FLOOR_ENV} takes a whole number of GiB, 0 for no floor — not `{}`", value.to_string_lossy())
     })
-}
-
-/// `free` bytes of disk below `floor_gib`.
-fn disk_low(free: Option<u64>, floor_gib: u64) -> bool {
-    free.is_some_and(|free| free < floor_gib.saturating_mul(1 << 30))
 }
 
 #[cfg(unix)]
@@ -1416,14 +1420,15 @@ fn listing(line: &Line, machine: &MachineRules, cwd: &Path, all: bool, history: 
     ended.sort_by_key(|job| std::cmp::Reverse(job.ended_ms.unwrap_or(job.queued_ms)));
     let older = if history { 0 } else { ended.len().saturating_sub(LIST_ENDED_SHOWN) };
     let last_ended: Vec<&str> = ended.iter().take(LIST_ENDED_SHOWN).map(|job| job.id.as_str()).collect();
+    let disk_free = (machine.free)(line.root());
     let shown: Vec<serde_json::Value> = ours
         .iter()
         .filter(|job| history || !job.state.ended() || last_ended.contains(&job.id.as_str()))
-        .map(|job| listed(job, places.get(&job.id).copied()))
+        .map(|job| listed(job, places.get(&job.id).copied(), disk_free))
         .collect();
     let mut answer = json!({ "paused": line.pause(), "jobs": shown });
-    if let Some(why) = held_by_the_machine(line, machine) {
-        answer["held"] = json!(why);
+    if (machine.memory_is_short)() {
+        answer["held"] = json!("macOS says that memory runs short");
     }
     if older > 0 {
         answer["olderEndedJobs"] = json!(older);
@@ -1434,23 +1439,18 @@ fn listing(line: &Line, machine: &MachineRules, cwd: &Path, all: bool, history: 
     said(&answer)
 }
 
-/// What the machine holds the line for, in words: nothing starts while it stands.
-fn held_by_the_machine(line: &Line, machine: &MachineRules) -> Option<String> {
-    if disk_low((machine.free)(line.root()), machine.floor_gib) {
-        return Some(format!("the disk has less than its floor of {} GiB free", machine.floor_gib));
-    }
-    (machine.memory_is_short)().then(|| "macOS says that memory runs short".to_owned())
-}
-
 /// One job as `zo line list` shows it, with its place when it waits. A waiting
 /// job's pid is its waiter's — the process that runs it when its turn comes —
 /// and is listed as `waiter`, beside the job: a job's own `pid` is its runner's.
-fn listed(job: &Job, place: Option<usize>) -> serde_json::Value {
+fn listed(job: &Job, place: Option<usize>, disk_free: Option<u64>) -> serde_json::Value {
     let mut job = job.clone();
     let waiter = if job.state == JobState::Waiting { job.pid.take() } else { None };
     let mut row = json!({ "job": job, "place": place });
     if let Some(waiter) = waiter {
         row["waiter"] = json!(waiter);
+    }
+    if job.state == JobState::Waiting && !job.has_room(disk_free) {
+        row["held"] = json!(format!("the disk has less than its floor of {} GiB free", job.floor()));
     }
     row
 }
@@ -1545,6 +1545,7 @@ mod tests {
                 solo: true,
                 quiet: false,
                 cap_secs: Some(900),
+                floor_gib: None,
                 owner: None,
                 notify: Some("run:run-4275".to_owned()),
                 command: words(&["./gradlew", ":payment:integrationTest", "--tests", "*IT"]),
@@ -1573,7 +1574,6 @@ mod tests {
         MachineRules {
             slots: slots.to_path_buf(),
             at_once: 2,
-            floor_gib: 0,
             look_every: Duration::from_millis(20),
             // The job names its own build folder unless a test says otherwise: these runs make none.
             env: |name| (name == "CARGO_TARGET_DIR").then(|| OsString::from("own")),
@@ -2063,11 +2063,11 @@ mod tests {
     fn a_list_names_a_waiting_jobs_waiter_apart_from_a_runner() {
         let mut job = job_of(&Put { command: words(&["true"]), ..Put::default() }, Path::new("/"));
         job.pid = Some(GIVEN);
-        let row = listed(&job, Some(1));
+        let row = listed(&job, Some(1), None);
         assert_eq!(row["waiter"], GIVEN, "{row}");
         assert!(row["job"].get("pid").is_none(), "{row}");
         job.state = JobState::Running;
-        let row = listed(&job, None);
+        let row = listed(&job, None, None);
         assert_eq!(row["job"]["pid"], GIVEN, "{row}");
         assert!(row.get("waiter").is_none(), "{row}");
     }
@@ -2354,7 +2354,7 @@ mod tests {
         let line = Line::at(home.path());
         line.make().expect("folders");
         let slots = home.path().join(SLOTS_FOLDER);
-        let machine = MachineRules { floor_gib: 16, free: |_| Some(17 << 30), ..rules(&slots) };
+        let machine = MachineRules { free: |_| Some(17 << 30), ..rules(&slots) };
         for slot in [0, 1] {
             write(&slot_target::folder(&slots, slot).join("debug/deps/libserde-3333.rlib"), "");
         }
@@ -2362,6 +2362,28 @@ mod tests {
         assert_eq!(run_job(&line, &machine, &job.id, false), Ok(0));
         let left: Vec<_> = std::fs::read_dir(slots.join("targets")).expect("the folders' folder").collect();
         assert!(left.is_empty(), "both idle slots' folders went: {left:?}");
+    }
+
+    /// Each waiter reads the others' floors in their records: a job behind one that waits for disk goes first
+    /// when it has its own room.
+    #[cfg(unix)]
+    #[test]
+    fn a_job_behind_one_that_waits_for_disk_goes_first() {
+        let home = tempfile::tempdir().expect("a zo home");
+        let cwd = tempfile::tempdir().expect("a folder");
+        let line = Line::at(home.path());
+        line.make().expect("folders");
+        let slots = home.path().join(SLOTS_FOLDER);
+        std::fs::create_dir_all(&slots).expect("the slots' folder");
+        let front = Put { owner: Some("w-1".to_owned()), floor_gib: Some(23), command: words(&["echo front"]), ..Put::default() };
+        let front = put_in(&line, &front, cwd.path()).expect("put in");
+        let behind = put(&line, cwd.path(), "w-2", &["echo behind"]);
+
+        let machine = MachineRules { free: |_| Some(22 << 30), ..rules(&slots) };
+        assert!(matches!(take_turn(&line, &machine, &front.id), Ok(Turn::Wait)));
+        assert_eq!(run_job(&line, &machine, &behind.id, false), Ok(0));
+        let room = MachineRules { free: |_| Some(23 << 30), ..rules(&slots) };
+        assert_eq!(run_job(&line, &room, &front.id, false), Ok(0));
     }
 
     /// A job whose turn has come waits while memory runs short, and the list says what holds it.
@@ -2375,39 +2397,36 @@ mod tests {
         let slots = home.path().join(SLOTS_FOLDER);
         std::fs::create_dir_all(&slots).expect("the slots' folder");
         let job = put(&line, cwd.path(), "w-1", &["echo ran"]);
-        let held = |machine: &MachineRules| {
+        let list = |machine: &MachineRules| {
             let Ok(Ended::Said(text)) = listing(&line, machine, cwd.path(), true, false) else {
                 panic!("a listing");
             };
-            serde_json::from_str::<serde_json::Value>(&text).expect("json")["held"].clone()
+            serde_json::from_str::<serde_json::Value>(&text).expect("json")
         };
 
         let short = MachineRules { memory_is_short: || true, ..rules(&slots) };
         assert!(matches!(take_turn(&line, &short, &job.id), Ok(Turn::Wait)));
-        assert_eq!(held(&short), "macOS says that memory runs short");
-        let full = MachineRules { floor_gib: 16, free: |_| Some(1 << 30), ..rules(&slots) };
-        assert_eq!(held(&full), "the disk has less than its floor of 16 GiB free");
+        assert_eq!(list(&short)["held"], "macOS says that memory runs short");
+        let full = MachineRules { free: |_| Some(1 << 30), ..rules(&slots) };
+        assert_eq!(list(&full)["jobs"][0]["held"], "the disk has less than its floor of 16 GiB free");
 
-        assert!(held(&rules(&slots)).is_null());
+        let calm = list(&rules(&slots));
+        assert!(calm["held"].is_null() && calm["jobs"][0]["held"].is_null(), "{calm}");
         assert_eq!(run_job(&line, &rules(&slots), &job.id, false), Ok(0));
     }
 
-    /// The line's floor is its default unless `ZO_LINE_DISK_FLOOR_GIB` names
-    /// another in whole GiB, 0 for none; a word that is no such number is
-    /// refused, not read as the default (t-119309). No floor holds nothing
-    /// back, a full disk too.
+    /// `ZO_LINE_DISK_FLOOR_GIB` names a job's floor in whole GiB, 0 for none; a
+    /// word that is no such number is refused, not read as unset (t-119309).
     #[test]
-    fn a_floor_the_environment_names_is_the_lines_and_a_word_that_is_none_is_refused() {
-        assert_eq!(floor_gib(None), Ok(line::DISK_FLOOR_DEFAULT_GIB));
-        assert_eq!(floor_gib(Some(OsStr::new(""))), Ok(line::DISK_FLOOR_DEFAULT_GIB), "set empty is unset");
-        assert_eq!(floor_gib(Some(OsStr::new("0"))), Ok(0));
-        assert_eq!(floor_gib(Some(OsStr::new("24"))), Ok(24));
+    fn a_floor_the_environment_names_is_the_jobs_and_a_word_that_is_none_is_refused() {
+        assert_eq!(named_floor_gib(None), Ok(None));
+        assert_eq!(named_floor_gib(Some(OsStr::new(""))), Ok(None), "set empty is unset");
+        assert_eq!(named_floor_gib(Some(OsStr::new("0"))), Ok(Some(0)));
+        assert_eq!(named_floor_gib(Some(OsStr::new("24"))), Ok(Some(24)));
         for word in ["-1", "16GiB", "1.5", " 8", "lots"] {
-            let refused = floor_gib(Some(OsStr::new(word))).expect_err(word);
+            let refused = named_floor_gib(Some(OsStr::new(word))).expect_err(word);
             assert!(refused.contains(FLOOR_ENV) && refused.contains(&format!("`{word}`")), "{refused}");
         }
-        assert!(!disk_low(Some(0), 0), "no floor holds nothing back, whatever the disk holds");
-        assert!(disk_low(Some((1 << 30) - 1), 1));
         assert!(USAGE.contains(FLOOR_ENV), "{USAGE}");
     }
 
