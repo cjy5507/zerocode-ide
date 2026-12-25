@@ -2047,7 +2047,7 @@ mod read_image_tests {
 #[cfg(test)]
 mod boundary_tests {
     use super::{
-        enforce_read_before_write, record_file_observation, resolve_for_boundary_check, restore_workspace_checkpoint,
+        enforce_read_before_write, record_file_observation, restore_workspace_checkpoint,
         run_apply_patch, run_edit_file, run_grep_search, run_read_file, run_write_file,
         ApplyPatchInput, EditFileInput, ReadFileInput, WriteFileInput,
     };
@@ -2563,7 +2563,7 @@ mod boundary_tests {
             paths.extend(longer);
         }
         for path in paths {
-            let resolved = resolve_for_boundary_check(&path);
+            let resolved = super::resolve_for_boundary_check(&path);
             if let Ok(opened) = path.canonicalize() {
                 assert_eq!(resolved, opened, "{}", path.display());
             }
