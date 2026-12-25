@@ -127,7 +127,7 @@ fn of_powershell(line: &str) -> Vec<CommandRead> {
         return Vec::new();
     }
     let plain = !line.contains(|c: char| ";&|<>`$(){}\r\n".contains(c));
-    let runs = powershell::programs(line);
+    let (runs, all) = powershell::programs(line);
     // `> file`, `2>> file`, `>file`.
     let written = |run: &[String]| {
         let target = |at: usize| {
@@ -138,7 +138,7 @@ fn of_powershell(line: &str) -> Vec<CommandRead> {
     };
     let into = runs.iter().flat_map(|run| written(run)).collect();
     let runs = runs.into_iter().map(|words| Run { words, typed: String::new() }).collect();
-    vec![CommandRead { typed: line.to_string(), plain, runs, into, ..CommandRead::default() }]
+    vec![CommandRead { typed: line.to_string(), plain, runs, into, more: !all, ..CommandRead::default() }]
 }
 
 /// The name of the program that `word`, the first of a run, starts.

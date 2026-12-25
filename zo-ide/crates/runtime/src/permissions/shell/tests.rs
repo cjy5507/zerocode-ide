@@ -259,6 +259,11 @@ fn a_powershell_line_is_held_to_its_rules_too() {
     assert_eq!(line("PowerShell(git status; ls)=allow", "git status; ls"), "allow");
     assert_eq!(line("PowerShell(remove-item:*)=deny", "cd x; Remove-Item y"), "deny");
     assert_eq!(line("PowerShell(Remove-Item *)=deny", "cd x; REMOVE-ITEM y"), "deny");
+    assert_eq!(line("PowerShell(git push *)=deny", "$out = git push 2>&1"), "deny");
+    assert_eq!(line("PowerShell(git push *)=deny", "pwsh -c 'git push'"), "deny");
+    assert_eq!(line("PowerShell(git push *)=deny", "$text = 'git push'"), "nothing");
+    assert_eq!(line("PowerShell(pwsh *)=allow", "pwsh -c 'git push'"), "nothing");
+    assert_eq!(line("PowerShell(git push *)=deny", &"\"$(".repeat(20_000)), "deny");
 }
 
 /// With no rule that names a command or a file, a line is one act and is not
