@@ -6411,7 +6411,7 @@ registerI18nCatalog("es", {
     "computerUse.backgroundActive": "Solo se permite la entrada en segundo plano",
     "computerUse.sharedActive": "Se permite la entrada en el escritorio compartido",
     "computerUse.inputPolicyUnknown": "No se pudo confirmar la política de entrada actual.",
-    "computerUse.confirmAbout": "Cuando el agente va a pulsar un botón de pago, transferencia o borrado en una aplicación o en el navegador integrado, la ventana pregunta en una línea y solo pulsa después de que lo permitas. Lo reconoce por las palabras del botón, así que no puede preguntar por un botón sin palabras, ni por uno con palabras que no conoce, ni por lo que hace un script. En la web no pregunta por lo que solo abre otra página o solo elige una opción, ni por las páginas de este equipo (localhost) ni por los botones web de una receta guardada. Apagado significa que no pregunta.",
+    "computerUse.confirmAbout": "Cuando el agente va a pulsar un botón de pago, transferencia o borrado en una aplicación o en el navegador integrado, la ventana pregunta en una línea y solo pulsa después de que lo permitas. Lo reconoce por las palabras del botón, así que no puede preguntar por un botón sin palabras, ni por uno con palabras que no conoce, ni por lo que hace un script. En la web no pregunta por lo que solo abre otra página o solo elige una opción, ni por las páginas de este equipo (localhost). Una receta guardada se detiene ante un botón así y te lo deja a ti; solo se pulsa el paso de dinero en la web cuya transacción está confirmada. Apagado significa que no pregunta.",
     "computerUse.confirmPayment": "Pago, compra, pedido",
     "computerUse.confirmTransfer": "Transferencia, envío de dinero",
     "computerUse.confirmDelete": "Borrar, eliminar",

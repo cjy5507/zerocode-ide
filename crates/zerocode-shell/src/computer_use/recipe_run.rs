@@ -995,8 +995,8 @@ pub fn verdict_of(report: &Value) -> Option<(bool, Option<String>)> {
 /// failed.
 fn stop_for(tool: RecipeTool, code: &str, check: bool) -> RecipeStop {
     match (tool, code) {
-        // A browser press a walk nobody is watching left to the person
-        // (`browser_envelope`): theirs, as a desktop press handed back is.
+        // A browser press left to the person (`browser_envelope`): theirs, as
+        // a desktop press handed back is.
         (RecipeTool::Browser, error_code::CONFIRMATION_REQUIRED) => RecipeStop::PersonsLastStep,
         // Browser and emulator checks are judged in the oracle pass;
         // a refusal in the ordinary steps means that step failed.
@@ -1025,7 +1025,7 @@ fn browser_envelope(answer: &TeamAnswer) -> Value {
         json!({ "ok": true, "result": result })
     } else {
         // One refusal is not a failed step: a press the door left to the
-        // person on a walk nobody is watching. It says so in a fixed clause
+        // person. It says so in a fixed clause
         // (`WALK_HELD_PRESS_SAID`), and the walk reads the step as the
         // person's last step — so it goes on after that step and not from it.
         let message = answer.stderr.trim();
@@ -1469,8 +1469,10 @@ fn walk_lines(
             {
                 observed["retry"] = json!({"name": name, "step": line.step, "cwd": cwd});
             }
-            let answer = crate::run_evidence::observing(observed, || {
-                step(tool, argv, &recipe_line_argv(tool, &line.argv, framed))
+            let mut send = || step(tool, argv, &recipe_line_argv(tool, &line.argv, framed));
+            let answer = crate::run_evidence::observing(observed, || match gate_ms {
+                Some(_) => super::confirm::past_the_gate(send),
+                None => send(),
             });
             phases.act = elapsed().saturating_sub(acting);
             let envelope = match tool {
@@ -2442,8 +2444,8 @@ mod tests {
         }
     }
 
-    /// A browser press the door left to the person — a walk nobody is
-    /// watching reached a control that says it pays — stops the walk as the
+    /// A browser press the door left to the person — the walk reached a
+    /// control that says it pays — stops the walk as the
     /// person's last step, and the walk goes on AFTER it, as after a desktop
     /// press handed back. Read as any refused step, `next` named the held
     /// step itself, and running again from it pressed the payment with no
@@ -4314,6 +4316,59 @@ mod tests {
         let (pressed, report) = walk("TXN-3", absent, "seen");
         assert!(pressed, "{report}");
         assert_eq!(report["money"]["state"], "acted", "{report}");
+    }
+
+    /// A web page leaves a press that says it pays to the person — but not the
+    /// money step its gate has just let through: that goes once, and its
+    /// outcome is the ledger's. One before the gate stops the walk with
+    /// nothing written.
+    #[test]
+    fn a_confirmed_money_step_is_pressed_though_its_button_says_it_pays() {
+        use crate::computer_use::confirm::{hold_press, may_ask};
+        use zerocode_core::computer_use::WALK_HELD_PRESS_SAID;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pay.md").display().to_string();
+        let spec = money_flow(Policy::Guarded, Confirm::Person);
+        let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
+        let given = bench::command(&["--params", PARAMS, "--confirm", "TXN-1"]);
+        let walk = |text: &str| {
+            let bank = Bank::new(dir.path(), true, true);
+            let report = run(
+                &pay(&given, text, &file, dir.path()),
+                |_, argv, _| {
+                    let on_the_page = async {
+                        let mut request = json!({});
+                        hold_press(&mut request);
+                        if argv[0] == "click" && request["held"].is_array() {
+                            browser_refused(WALK_HELD_PRESS_SAID)
+                        } else {
+                            bank.road(argv)
+                        }
+                    };
+                    tauri::async_runtime::block_on(may_ask(None, on_the_page)).0
+                },
+                |_, _, _| {},
+                |_| {},
+                bench.desk(false, None),
+                || true,
+            )
+            .expect("walked");
+            (bank.pressed.get(), bank.ledger_lines(), report)
+        };
+
+        let ordering = money_doc(&spec).replace("type browser-1 #recipient", "click browser-1");
+        let (pressed, ledger, report) = walk(&ordering);
+        assert!(!pressed && ledger.is_empty(), "{report}");
+        assert_eq!(report["stop"]["kind"], "persons_last_step", "{report}");
+        assert_eq!(report["next"], 2, "{report}");
+
+        let (pressed, ledger, report) = walk(&money_doc(&spec));
+        assert!(pressed && report["done"] == true, "{report}");
+        assert_eq!(
+            ledger.iter().map(|row| row.state).collect::<Vec<_>>(),
+            [State::Confirmed, State::Acting, State::Acted]
+        );
     }
 
     /// The ledger line comes before the hand: `acting` is on disk when the

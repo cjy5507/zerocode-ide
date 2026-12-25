@@ -42469,7 +42469,8 @@ fn a_scheduled_flow_with_no_agent_is_walked_through_the_windows_own_door() {
                 "|| command.method == zerocode_core::computer_use::ComputerMethod::Walk;"
             )
             && roads.contains("if guards_pages {\n")
-            && roads.contains("asking.guards(computer_use::confirm::policy()),"),
+            && roads.contains("asking.guards(computer_use::confirm::policy()),")
+            && roads.contains("computer_use::confirm::may_ask(None, stepping),"),
         "a browser step of a walk is run as any other"
     );
     let door = include_str!("cmd/browser.rs");

@@ -4009,8 +4009,9 @@ pub(super) async fn computer_loop(
                             Asking::HandBack
                         };
                         // A goal walk chooses its own presses: its page's are
-                        // guarded as its desktop's are. A recipe's were
-                        // written down, and only a job's are.
+                        // guarded as its desktop's are, and so are a job's. A
+                        // recipe's were written down: its page leaves to the
+                        // person what it would ask about for an agent's own.
                         let guards_pages = unwatched
                             || command.method == zerocode_core::computer_use::ComputerMethod::Walk;
                         // One set of roads for both walks: a recipe's steps
@@ -4053,7 +4054,10 @@ pub(super) async fn computer_loop(
                                             ),
                                         )
                                     } else {
-                                        tauri::async_runtime::block_on(stepping)
+                                        tauri::async_runtime::block_on(
+                                            computer_use::confirm::may_ask(None, stepping),
+                                        )
+                                        .0
                                     }
                                 }
                                 zerocode_core::computer_recipe::RecipeTool::Emulator => {
