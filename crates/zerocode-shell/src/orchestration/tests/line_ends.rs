@@ -14,8 +14,11 @@
 //! And only a binding filed before the job was put in (review t-131848): a
 //! pane reads a job's id off the line once the job is in it, and the pane that
 //! put it in bound its end before that.
+//!
+//! A pane in no run binds its own address, which goes with its window: its end
+//! is told where the pane its conversation goes on in reads its mail.
 
-use super::restore::{Restoring, a_run, a_worker, row};
+use super::restore::{Restoring, a_run, a_worker, row, say};
 use super::*;
 use std::path::Path;
 use zerocode_core::line::{Job, Line};
@@ -318,6 +321,144 @@ fn an_end_the_line_could_not_tell_is_told_once_by_the_ledger() {
     );
     for pane in [WORKER, LEADER] {
         crate::agent_teams::forget_term(pane);
+    }
+}
+
+/// A window whose panes an agent runs in, as a room's letters ask, and whose
+/// returned pane goes on with another's conversation ([`Restoring`]).
+struct WithAgents(Restoring);
+
+impl Host for WithAgents {
+    fn agent_of(&self, _term: u32) -> Option<String> {
+        Some("claude".to_string())
+    }
+    fn actor_for(&self, term: u32) -> Option<String> {
+        self.0.actor_for(term)
+    }
+    fn worktree_of(&self, term: u32) -> Option<std::path::PathBuf> {
+        self.0.worktree_of(term)
+    }
+    fn split(
+        &self,
+        team: &str,
+        leader_term: u32,
+        from_term: u32,
+        pane: &str,
+        direction: zerocode_core::agent_teams::Direction,
+        command: &str,
+        token: &str,
+    ) -> Option<u32> {
+        self.0.split(
+            team,
+            leader_term,
+            from_term,
+            pane,
+            direction,
+            command,
+            token,
+        )
+    }
+    fn send(&self, term: u32, text: &str) -> bool {
+        self.0.send(term, text)
+    }
+    fn capture(&self, term: u32) -> Option<String> {
+        self.0.capture(term)
+    }
+    fn focus(&self, term: u32) -> bool {
+        self.0.focus(term)
+    }
+    fn close(&self, term: u32) {
+        self.0.close(term);
+    }
+}
+
+/// A pane in no run binds its jobs' ends to itself, in its project's room. A
+/// restart retires that address, and the ledger tells each end where the pane
+/// the conversation goes on in reads its mail — not before that pane is back,
+/// at its address in the room, once, and in the run it chairs once it has one.
+#[test]
+fn an_end_a_pane_bound_to_itself_is_told_in_the_pane_its_conversation_goes_on_in() {
+    const PEER: u32 = 1_971_920;
+    const OLD: u32 = 1_971_921;
+    const NEW: u32 = 1_971_922;
+    let _window = the_window();
+    let _turn = one_beat_at_a_time();
+    let checkout = tempfile::tempdir().expect("the project");
+    let host = WithAgents(Restoring::new(
+        checkout.path(),
+        NEW + 1,
+        (NEW, test_actor(OLD)),
+    ));
+    let json = |team: &str, line: &str| -> serde_json::Value {
+        serde_json::from_str(&say(&host, team, line)).expect("a JSON answer")
+    };
+    let (peer, old, new) = ("team-end-peer", "team-end-old", "team-end-new");
+    let at = |team: &str| format!("pane:{team}/{}", zerocode_core::agent_teams::LEADER_PANE);
+    seat_a_team(peer, PEER);
+    seat_a_team(old, OLD);
+    // The first letter opens the project's room.
+    json(
+        old,
+        &format!("send --to {} --type status --body hello", at(peer)),
+    );
+    let bound = |n: u32| {
+        let id = zerocode_core::line::new_id(ENDED_MS - 700_000, n);
+        let said = json(
+            old,
+            &format!(
+                "line-notify --job {id} --to {} --retry-request zo-line-notify-{id}",
+                at(old)
+            ),
+        );
+        assert_eq!(said["to"], at(old), "{said}");
+        said["run"].as_str().expect("the room").to_string()
+    };
+    let room = bound(51);
+    assert_eq!(bound(52), room);
+    let (_home, line) = a_line();
+    let first = an_end(&line, 51, checkout.path(), &at(old), &room, Some(true));
+
+    // The restart: the pane is gone, and the window's memory of it.
+    crate::agent_teams::forget_term(OLD);
+    crate::orchestration::project_scope::forget_seat_conversations_for_tests();
+    super::super::line_ends::sweep_line(&line, clock());
+    assert!(
+        letters_of_ends(&room).is_empty(),
+        "an end was told with no pane to read it"
+    );
+
+    seat_a_team(new, NEW);
+    tick(&host, &[], clock());
+    for _ in 0..2 {
+        super::super::line_ends::sweep_line(&line, clock());
+    }
+    assert_eq!(
+        told_to(&letters_of_ends(&room)),
+        [(told_as(&first), at(new))]
+    );
+    let read = json(new, "check");
+    assert!(
+        read["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| message["subject"] == told_as(&first)),
+        "the pane did not read its end: {read}"
+    );
+
+    let since = json(new, "run-create --name since")["runId"]
+        .as_str()
+        .expect("a run id")
+        .to_string();
+    let second = an_end(&line, 52, checkout.path(), &at(old), &room, Some(true));
+    super::super::line_ends::sweep_line(&line, clock());
+    assert_eq!(
+        told_to(&letters_of_ends(&since)),
+        [(told_as(&second), format!("run:{since}"))]
+    );
+    assert_eq!(letters_of_ends(&room).len(), 1);
+    for term in [PEER, NEW] {
+        crate::agent_teams::forget_term(term);
     }
 }
 

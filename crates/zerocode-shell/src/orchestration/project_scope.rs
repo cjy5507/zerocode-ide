@@ -605,6 +605,25 @@ fn continued() -> &'static Mutex<std::collections::HashSet<(String, String)>> {
     TOLD.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
+/// The pane the conversation that wrote from the seat `old` goes on in, once
+/// the beat saw it there ([`continue_seat`]) and while that pane stands. The
+/// pairs are let go before the pane table is asked: [`continuing`] takes the
+/// two the other way round.
+pub(super) fn goes_on_at(old: &str) -> Option<String> {
+    let seats: Vec<String> = continued()
+        .lock()
+        .unwrap_or_else(|held| held.into_inner())
+        .iter()
+        .filter(|(was, _)| was == old)
+        .map(|(_, now)| now.clone())
+        .collect();
+    let teams = crate::agent_teams::teams();
+    seats.into_iter().find(|seat| {
+        seat.split_once('/')
+            .is_some_and(|(team, _)| teams.contains_key(team))
+    })
+}
+
 /// The ledger is told that `one`'s conversation goes on in its new pane
 /// ([`zerocode_core::orchestration::Ledger::seat_continued`]), and the seat
 /// book learns the new pane beside the old one — the old row still names the

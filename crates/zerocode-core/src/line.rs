@@ -205,7 +205,9 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor_gib: Option<u64>,
     pub command: Vec<String>,
-    /// Where the ledger is told how it ended.
+    /// Where the ledger is told how it ended: as asked, or — for the address of
+    /// the pane that put the job in — where the window said that pane reads its
+    /// mail (`line-notify`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
     /// The run the pane that put the job in stood in, when `notify` names an

@@ -401,8 +401,9 @@ pub(super) const BUDGET_SPENT: &str =
 /// [`WAKES_PER_HAND`] other room letters since the person last typed there.
 ///
 /// `None` the moment one waiting letter is not a room's: a `worker_done`, a
-/// coordinator's word or the ledger's news of the run behind a held room copy
-/// is pointed at as it always was. The ledger's notices to a pane no run holds
+/// coordinator's word, the end of the pane's own build line job or the
+/// ledger's news of the run behind a held room copy is pointed at as it always
+/// was. The ledger's notices to a pane no run holds
 /// that hang on no room letter's thread are passed over.
 /// `None` too for a room letter the budget still covers — counted here, once
 /// per letter (the newest of them), so a pointer said again for the same
@@ -625,6 +626,38 @@ mod tests {
         );
         person_at(TERM);
         assert_eq!(held(&ledger, &room, &to, TERM), None);
+    }
+
+    /// The end of a pane's own build line job is no other pane's letter: it
+    /// wakes the pane though the room letters have spent its budget, and those
+    /// wait on as they did.
+    #[test]
+    fn the_end_of_a_panes_own_build_job_wakes_it_past_the_budget() {
+        const TERM: u32 = 71_046;
+        const END: &str = "zo-line-j-1795663698796-00a1";
+        let mut ledger = Ledger::new();
+        let mut team = Team::new("team-room-s", "token", 7);
+        let own = pane("team-room-s", "%8");
+        let mut waits = None;
+        for at in 0..=WAKES_PER_HAND {
+            let news = letter(&own, "news");
+            typed(
+                &mut ledger,
+                &mut team,
+                "%9",
+                &words(&news),
+                1_000 + at as i64,
+            );
+            let room = ledger.room_of(A).expect("a room").to_string();
+            waits = held(&ledger, &room, &own, TERM);
+        }
+        assert_eq!(waits, Some(BUDGET_SPENT));
+
+        let mut end = letter(&own, "passed");
+        end.extend(["--subject", END].map(str::to_string));
+        typed(&mut ledger, &mut team, "%8", &words(&end), 1_010);
+        let room = ledger.room_of(A).expect("a room").to_string();
+        assert_eq!(held(&ledger, &room, &own, TERM), None);
     }
 
     /// A room reply wakes nobody — the asker has it as its tool's answer —

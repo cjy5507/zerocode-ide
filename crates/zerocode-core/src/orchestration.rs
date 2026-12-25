@@ -4506,9 +4506,10 @@ impl Run {
             /* A room is where panes that never spoke write first ([`room`]):
              * any pane of its project is answerable there, and the window
              * holds the address to that project before the letter is
-             * filed. */
+             * filed. And the pane that writes is one: its note to itself
+             * is the first word it speaks. */
             return Some(
-                match self.is_room() || self.answers_at(to) || from == LEDGER_ITSELF {
+                match self.is_room() || self.answers_at(to) || [LEDGER_ITSELF, to].contains(&from) {
                     true => Ok(vec![to.to_string()]),
                     false => Err(format!(
                         "unroutable address: {to} — a seat is answerable once it has spoken"
@@ -21676,8 +21677,8 @@ pub const VERBS: &[(&str, &str, Doing)] = &[
     ),
     (
         line_notify::VERB,
-        "--job <id> --to <worker:…|run:…> [--run <id>] · `zo line add`'s own call: binds a build \
-         line job's end to this pane before it puts the job in, under --retry-request \
+        "--job <id> --to <worker:…|run:…|pane:…> [--run <id>] · `zo line add`'s own call: binds a \
+         build line job's end to this pane before it puts the job in, under --retry-request \
          zo-line-notify-<id>, held to a send's project boundary; when a window restart leaves \
          the line no pane to tell the end from, the ledger tells it there itself, and only \
          then — it writes no letter now, and tells no end bound after its job went in",
@@ -23139,7 +23140,13 @@ fn send_in_run(
     let mut answer = serde_json::json!({ "messageId": id });
     if let Some((there, copy)) = copy {
         let held = ledger
-            .post_acting(&there, copy, seat, run_id, now_ms)
+            .post_signed(
+                &there,
+                copy,
+                (!by_the_line).then_some(seat),
+                Some(run_id),
+                now_ms,
+            )
             .map_err(|refused| copy_refused(&id, &there, &refused))?;
         answer["deliveredTo"] = serde_json::json!({ "runId": there, "messageId": held });
     }
@@ -27009,6 +27016,7 @@ fn plan_inner(
          * nothing else is written. */
         line_notify::VERB => said(line_notify::bind(
             ledger,
+            launcher,
             team,
             pane,
             &words,

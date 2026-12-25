@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use zerocode_core::agent_shims;
 use zerocode_core::line::{self, Class, Hold, Job, JobState, Line, Machine, NotifyFailed, Pause, Until};
-use zerocode_core::orchestration::{line_notify, WORKER_ADDRESS_PREFIX};
+use zerocode_core::orchestration::{line_notify, PANE_ADDRESS_PREFIX, WORKER_ADDRESS_PREFIX};
 use zerocode_core::process_tree::{self, Ran};
 use zerocode_core::shell_rule::kill::WINDOW_PID_ENV;
 
@@ -397,17 +397,18 @@ fn put_with_waiter(line: &Line, machine: &MachineRules, mut job: Job) -> Result<
 }
 
 /// `job`, its end bound by the window to this process's pane when the ledger
-/// could tell it at its address — a worker, a run's chair (`line-notify`,
-/// t-131644): a window restart leaves the line no pane to tell an end from, and
-/// the ledger tells only an end its pane bound. Told in the run this pane
-/// stands in when its address is one another run cannot find — a worker, a
-/// pane (`notify_run`, t-119309): the run the binding answers, else
-/// `run-current`'s. A window that cannot bind costs one warning line on
-/// stderr and the patience at most, never the put; one that does not answer at
-/// all is not asked its run as well. Asked before the line's lock is taken,
-/// and the job is queued from when the asking is over: the ledger tells only
-/// an end bound no later than its job was put in, since another pane can read
-/// the job's id off the line once it is in it (review t-131848).
+/// could tell it at its address — a worker, a run's chair, this pane
+/// (`line-notify`, t-131644): a window restart leaves the line no pane to tell
+/// an end from, and the ledger tells only an end its pane bound. Told at the
+/// address the binding answers — for this pane's own, the one it reads its mail
+/// at — in the run this pane stands in when that is an address another run
+/// cannot find — a worker, a pane (`notify_run`, t-119309): the run the binding
+/// answers, else `run-current`'s. A window that cannot bind costs one warning
+/// line on stderr and the patience at most, never the put; one that does not
+/// answer at all is not asked its run as well. Asked before the line's lock is
+/// taken, and the job is queued from when the asking is over: the ledger tells
+/// only an end bound no later than its job was put in, since another pane can
+/// read the job's id off the line once it is in it (review t-131848).
 fn bound_to_this_pane(mut job: Job) -> Job {
     let Some(to) = job.notify.clone() else {
         return job;
@@ -417,12 +418,11 @@ fn bound_to_this_pane(mut job: Job) -> Job {
     let in_a_run = to.starts_with(RUN_ADDRESS);
     // Whether this pane's run is still to be asked: an address another run cannot find, no run yet.
     let mut ask_run = !in_a_run && job.notify_run.is_none();
-    if in_a_run || to.starts_with(WORKER_ADDRESS_PREFIX) {
+    if [RUN_ADDRESS, WORKER_ADDRESS_PREFIX, PANE_ADDRESS_PREFIX].iter().any(|kind| to.starts_with(kind)) {
         match bind(&job.id, &to, job.notify_run.as_deref(), until) {
-            Ok(run) => {
-                if !in_a_run {
-                    job.notify_run = Some(run);
-                }
+            Ok((read_at, run)) => {
+                job.notify_run = (!read_at.starts_with(RUN_ADDRESS)).then_some(run);
+                job.notify = Some(read_at);
                 ask_run = false;
             }
             Err(unbound) => {
@@ -459,17 +459,20 @@ struct Unbound {
 }
 
 /// Asks the window to bind job `id`'s end at `to` to this process's pane, in
-/// `run` when one is named, by `until`: the run the binding is told in, or
-/// why not.
-fn bind(id: &str, to: &str, run: Option<&str>, until: Instant) -> Result<String, Unbound> {
+/// `run` when one is named, by `until`: the address and the run the end is told
+/// at, or why not.
+fn bind(id: &str, to: &str, run: Option<&str>, until: Instant) -> Result<(String, String), Unbound> {
     let mut asked = ledger_command();
     asked.args(bind_args(id, to, run)).stdout(Stdio::piped()).stderr(Stdio::piped());
     match process_tree::run_bounded_until(process_tree::as_a_question(&mut asked), until) {
         Ran::Ended { code: Some(0), stdout, .. } => stdout
             .as_deref()
             .and_then(|said| serde_json::from_str::<serde_json::Value>(said).ok())
-            .and_then(|said| said["run"].as_str().filter(|run| !run.is_empty()).map(str::to_owned))
-            .ok_or_else(|| Unbound { why: "the window answered no run".to_owned(), answered: true }),
+            .and_then(|said| {
+                let named = |key: &str| said[key].as_str().filter(|word| !word.is_empty()).map(str::to_owned);
+                Some((named("to")?, named("run")?))
+            })
+            .ok_or_else(|| Unbound { why: "the window answered no address or no run".to_owned(), answered: true }),
         Ran::Ended { code, stderr, .. } => Err(Unbound {
             why: format!(
                 "exit {} — {}",
