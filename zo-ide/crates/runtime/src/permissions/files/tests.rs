@@ -49,6 +49,8 @@ fn project() -> (tempfile::TempDir, PathBuf) {
 /// meant, an allow as it stands.
 #[test]
 fn the_forms_of_a_rule_about_files() {
+    // `~` is the home folder, which other tests move.
+    let _still = crate::test_env_lock();
     let (_kept, folder) = project();
     let home = user_home().map(|home| home.join("notes/a.md").to_string_lossy().into_owned());
     // Rule, path, whether it is refused, whether it is allowed.
