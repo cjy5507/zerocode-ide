@@ -155,6 +155,19 @@ fn record_transient_failure(
     }
 }
 
+/// The variables that send requests by a proxy, as the HTTP client reads them.
+const PROXY_VARIABLES: [&str; 6] =
+    ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+
+/// Whether the environment sends requests by a proxy. The probe of a lost
+/// network opens a connection of its own, straight to the provider. Behind a
+/// proxy that one may never come about, whatever the network carries.
+fn behind_a_proxy() -> bool {
+    PROXY_VARIABLES
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|address| !address.is_empty()))
+}
+
 /// Maximum number of token samples kept per agent. 64 samples covers the
 /// typical 20-30 turn ceiling with headroom while staying well under the
 /// sidebar Sparkline's visual width (~16 cells with truncation).
@@ -591,7 +604,8 @@ impl ProviderRuntimeClient {
     /// that an outage spends neither the transient budget nor a fallback
     /// model. `true`: the network was gone and is back, send again. `false`:
     /// treat `error` as any other failure, because the network carries
-    /// connections, the wait is off or over, or the agent was cancelled.
+    /// connections, a proxy hides whether it does, the wait is off or over, or
+    /// the agent was cancelled.
     /// `ends` is where the waits of one request end, set by the first.
     async fn outlast_a_network_outage(
         &self,
@@ -603,7 +617,10 @@ impl ProviderRuntimeClient {
         else {
             return false;
         };
-        if runtime::network_wait_is_off() || runtime::network_reaches(&host, port).await {
+        if runtime::network_wait_is_off()
+            || behind_a_proxy()
+            || runtime::network_reaches(&host, port).await
+        {
             return false;
         }
         let ends = *ends.get_or_insert_with(|| {
@@ -2389,6 +2406,7 @@ mod tests {
 
         let env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _wait = crate::tests::Var::unset(&env, "ZO_DISABLE_NETWORK_WAIT");
+        let _proxies = super::PROXY_VARIABLES.map(|name| crate::tests::Var::unset(&env, name));
         let _quota = crate::tests::isolated_quota();
         let (dir, manifest_path) = temp_tail_manifest("network");
         let driver = tokio::runtime::Builder::new_multi_thread()
@@ -2425,6 +2443,42 @@ mod tests {
         let error = answer.expect_err("nobody answered").to_string();
         assert!(said, "the helper did not wait for the network: {error}");
         assert!(error.contains("agent cancelled"), "{error}");
+    }
+
+    /// Behind a proxy a helper takes a lost connection as any other failure, as
+    /// the probe cannot tell it when the network is back.
+    #[test]
+    fn a_helper_behind_a_proxy_waits_for_no_network() {
+        let env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _wait = crate::tests::Var::unset(&env, "ZO_DISABLE_NETWORK_WAIT");
+        let _proxies = super::PROXY_VARIABLES.map(|name| crate::tests::Var::unset(&env, name));
+        let driver = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let mut agent = super::ProviderRuntimeClient::for_tests(
+            api::ProviderClient::Anthropic(api::AnthropicClient::from_auth(
+                api::AuthSource::ApiKey("synthetic-key".to_string()),
+            )),
+            "claude-opus-5-5",
+            std::collections::BTreeSet::new(),
+            driver.handle().clone(),
+        );
+        // Whatever wait begins is over at once.
+        agent.deadline = Some(std::time::Instant::now());
+        let lost = api::ApiError::Io(std::io::Error::other(
+            "error sending request for url (http://nonexistent.invalid/v1/messages)",
+        ));
+        let waits = || {
+            let mut ends = None;
+            driver.block_on(agent.outlast_a_network_outage(&lost, &mut ends));
+            ends.is_some()
+        };
+        assert!(waits(), "a lost network is waited for");
+        for name in super::PROXY_VARIABLES {
+            let _proxy = crate::tests::Var::set(&env, name, "http://127.0.0.1:9");
+            assert!(!waits(), "{name}");
+        }
     }
 
     #[test]
