@@ -98,7 +98,7 @@ pub use bash::{
     BashCommandOutput, CommandEnding, BASH_TRANSPORT_MAX_BYTES,
 };
 #[cfg(unix)]
-pub use bash::{end_terminal_background_groups, track_terminal_background_groups};
+pub use bash::{end_foreground_commands, end_terminal_background_groups, track_terminal_background_groups};
 #[cfg(windows)]
 pub use bash::end_process_tree_command;
 pub use bash::TOOL_CHILD_ENV;

@@ -68,7 +68,11 @@ fn main() -> ExitCode {
     let mut process_exit = zo_ide::session::process_lifecycle::install();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut json_output = argv_requests_json(&argv);
-    match run(&argv, &mut process_exit, &mut json_output) {
+    let ended = run(&argv, &mut process_exit, &mut json_output);
+    // A helper still at work ends with the process, and so does its command.
+    #[cfg(unix)]
+    runtime::end_foreground_commands();
+    match ended {
         Ok((reason, code)) => {
             process_exit.finish(reason);
             ExitCode::from(code)
@@ -798,24 +802,8 @@ fn run_frontend(
             zo_ide::autonomy::limits::HEADLESS_LOOP_EXIT_DONE,
         ));
     }
-    if let Some(headless_loop) = headless_loop {
-        let outcome = tokio_rt.block_on(run_loop::run_headless_loop(
-            session,
-            render,
-            last_message,
-            headless_loop,
-        ))?;
-        return Ok((outcome.reason, outcome.exit_code));
-    }
-    let reason = tokio_rt.block_on(run_loop::run_with_last_message(
-        session,
-        render,
-        last_message,
-    ))?;
-    Ok((
-        reason,
-        zo_ide::autonomy::limits::HEADLESS_LOOP_EXIT_DONE,
-    ))
+    let outcome = tokio_rt.block_on(Box::pin(run_loop::run_frontend(session, render, last_message, headless_loop)))?;
+    Ok((outcome.reason, outcome.exit_code))
 }
 
 /// IDE 이벤트 채널을 열고 프로세스 전역에 놓는다.

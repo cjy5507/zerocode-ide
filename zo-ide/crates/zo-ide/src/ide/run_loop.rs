@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use runtime::message_stream::{BlockIdGen, PermissionDecision, RenderBlock, SystemLevel, ToolCallStatus};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::args::{HeadlessLoop, HeadlessLoopTrigger, RenderFlags};
 #[cfg(test)]
@@ -40,6 +40,9 @@ const PASTE_MODE_ON: &str = "\u{1b}[?2004h";
 const PASTE_MODE_OFF: &str = "\u{1b}[?2004l";
 /// 유휴 상태에서 Ctrl-C 두 번이 이 간격 안에 오면 종료.
 const DOUBLE_INTERRUPT_WINDOW: Duration = Duration::from_secs(1);
+/// How long a run has to leave once a SIGTERM came.
+#[cfg(unix)]
+const SIGTERM_GRACE: Duration = Duration::from_secs(5);
 
 /// Restores bracketed-paste mode (`PASTE_MODE_OFF`) on every exit path when
 /// plain mode enabled it, including errors returned by `finalize_run`.
@@ -84,6 +87,38 @@ struct CtrlC {
     signal: Option<tokio::signal::unix::Signal>,
     #[cfg(windows)]
     signal: Option<tokio::signal::windows::CtrlC>,
+    /// [`hear_sigterm`].
+    sigterm: watch::Receiver<bool>,
+}
+
+/// Turns `true` with the first SIGTERM: an interrupt after which the run
+/// opens no further turn and leaves. This process and the commands it waits
+/// for, a helper's included, do not outlive [`SIGTERM_GRACE`]. A second signal
+/// says nothing new: `timeout` always sends two, one to the process and one to
+/// its group.
+fn hear_sigterm() -> watch::Receiver<bool> {
+    let (heard, sigterm) = watch::channel(false);
+    #[cfg(unix)]
+    if let Ok(own) = tokio::runtime::Builder::new_current_thread().enable_io().build() {
+        // Registered before this returns: a signal from here on is heard.
+        let listener = {
+            let _inside = own.enter();
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        };
+        // A thread and a runtime of its own: the run's may be what hangs, and
+        // it hears nothing any more once it is being shut down.
+        std::thread::spawn(move || {
+            if listener.is_ok_and(|mut listener| own.block_on(listener.recv()).is_some()) {
+                let _ = heard.send(true);
+                std::thread::sleep(SIGTERM_GRACE);
+                runtime::end_foreground_commands();
+                std::process::exit(143);
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    drop(heard);
+    sigterm
 }
 
 impl CtrlC {
@@ -93,30 +128,42 @@ impl CtrlC {
             signal: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
             #[cfg(windows)]
             signal: tokio::signal::windows::ctrl_c().ok(),
+            sigterm: hear_sigterm(),
         }
     }
 
     #[cfg(test)]
-    const fn disabled() -> Self {
+    fn disabled() -> Self {
         Self {
             #[cfg(any(unix, windows))]
             signal: None,
+            sigterm: watch::channel(false).1,
         }
     }
 
+    /// Whether a SIGTERM came: the run is on its way out.
+    fn terminated(&self) -> bool {
+        *self.sigterm.borrow()
+    }
+
+    /// The next Ctrl-C, or the first SIGTERM.
     async fn wait(&mut self) {
         #[cfg(any(unix, windows))]
-        {
-            if let Some(signal) = self.signal.as_mut() {
-                if signal.recv().await.is_some() {
+        let signal = &mut self.signal;
+        let interrupt = async {
+            #[cfg(any(unix, windows))]
+            if let Some(listener) = signal.as_mut() {
+                if listener.recv().await.is_some() {
                     return;
                 }
-                self.signal = None;
+                *signal = None;
             }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            () = interrupt => {}
+            Ok(()) = self.sigterm.changed() => {}
         }
-        #[cfg(not(any(unix, windows)))]
-        let _ = self;
-        std::future::pending::<()>().await;
     }
 }
 
@@ -184,18 +231,6 @@ pub struct HeadlessRunOutcome {
     pub reason: ExitReason,
     pub exit_code: u8,
 }
-
-/// 세션을 받아 REPL 을 끝까지 돈다. 호출자는 tokio 멀티스레드 런타임 안에서
-/// 이 future 를 `block_on` 한다(세션은 그 **밖**에서 열어야 한다 — 런타임
-/// 빌드가 ambient 런타임 안에서는 패닉한다).
-#[allow(clippy::too_many_lines)] // 유휴 select!와 종료 훅까지 한 생애인 frontend loop.
-pub async fn run(
-    session: PlainSession,
-    flags: RenderFlags,
-) -> Result<ExitReason, Box<dyn std::error::Error>> {
-    Box::pin(run_with_last_message(session, flags, None)).await
-}
-
 
 /// Nobody is at the keyboard — stdin is not a terminal, or it has already
 /// closed — so a parked prompt must be decided by policy rather than waited
@@ -587,35 +622,18 @@ pub fn write_last_message(path: Option<&std::path::Path>, answer: &str) {
     }
 }
 
-/// [`run`] 에 `--last-message` 의 목적지를 더한 것.
+/// 세션을 받아 REPL 을 끝까지 돈다. 호출자는 tokio 멀티스레드 런타임 안에서
+/// 이 future 를 `block_on` 한다(세션은 그 **밖**에서 열어야 한다 — 런타임
+/// 빌드가 ambient 런타임 안에서는 패닉한다).
 ///
-/// 종료할 때 마지막으로 완성된 어시스턴트 답변 하나를 그 파일에 쓴다 —
-/// 호출자가 전체 출력을 파싱하지 않고 답만 읽는 문이다(`codex exec` 의
-/// 같은 이름 플래그와 같은 계약).
-pub async fn run_with_last_message(
-    session: PlainSession,
-    flags: RenderFlags,
-    last_message: Option<std::path::PathBuf>,
-) -> Result<ExitReason, Box<dyn std::error::Error>> {
-    Ok(
-        Box::pin(run_frontend(session, flags, last_message, None))
-            .await?
-            .reason,
-    )
-}
-
-/// Run the invocation's prompt through the shared bounded loop engine.
-pub async fn run_headless_loop(
-    session: PlainSession,
-    flags: RenderFlags,
-    last_message: Option<std::path::PathBuf>,
-    headless_loop: HeadlessLoop,
-) -> Result<HeadlessRunOutcome, Box<dyn std::error::Error>> {
-    Box::pin(run_frontend(session, flags, last_message, Some(headless_loop))).await
-}
-
+/// `last_message` 가 있으면, 종료할 때 마지막으로 완성된 어시스턴트 답변
+/// 하나를 그 파일에 쓴다 — 호출자가 전체 출력을 파싱하지 않고 답만 읽는
+/// 문이다(`codex exec` 의 같은 이름 플래그와 같은 계약).
+///
+/// With a `headless_loop` the prompt runs through the shared bounded loop
+/// engine.
 #[allow(clippy::too_many_lines)] // Session-lifetime REPL, including hook/channel teardown.
-async fn run_frontend(
+pub async fn run_frontend(
     mut session: PlainSession,
     flags: RenderFlags,
     last_message: Option<std::path::PathBuf>,
@@ -745,7 +763,7 @@ async fn run_frontend(
         .await
         {
             IdleEvent::Interrupt => {
-                if headless_loop.is_some() {
+                if headless_loop.is_some() || ctrl_c.terminated() {
                     break ExitReason::Interrupted;
                 }
                 let now = Instant::now();
@@ -884,7 +902,7 @@ async fn run_frontend(
         .await
             == Drive::Leaving
         {
-            break ExitReason::UserExit;
+            break if ctrl_c.terminated() { ExitReason::Interrupted } else { ExitReason::UserExit };
         }
         if let Some(reason) = headless_exit_reason(&session, headless_loop.as_ref()) {
             break reason;
@@ -1057,7 +1075,7 @@ pub fn stderr_log_path() -> std::path::PathBuf {
 /// `2> err.txt` 로 돌려 놨다면 그 의도가 우선이다. 파일을 열거나 `dup2` 가
 /// 실패하면 조용히 포기한다 — 로그를 못 쓴다고 REPL 이 안 열릴 이유는 없다.
 ///
-/// 자리 한계: [`run`] 의 첫 줄에서 부르므로 세션을 여는 동안(`PlainSession::open`)
+/// 자리 한계: [`run_frontend`] 의 첫 줄에서 부르므로 세션을 여는 동안(`PlainSession::open`)
 /// 나온 stderr — 키체인의 `Using Claude Code session credentials.`, 시작 인증
 /// 실패 안내 — 는 이미 패인에 닿은 뒤다. 그것까지 걷어내려면 호출부가 세션을
 /// 열기 **전에** 이 함수를 한 번 부르면 된다(두 번 불러도 안전하다).
@@ -2086,7 +2104,7 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
     }
 
     fn may_start(&self) -> bool {
-        true
+        !self.ctrl_c.terminated()
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
@@ -2144,7 +2162,8 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
     }
 }
 
-/// Every due `/goal` and `/loop` turn; `Leaving` when a turn saw EOF or `/exit`.
+/// Every due `/goal` and `/loop` turn; `Leaving` when a turn saw EOF or
+/// `/exit`, or a SIGTERM came.
 async fn drive_autonomy<W: Write>(
     session: &mut PlainSession,
     renderer: &mut Renderer<W>,
@@ -2795,7 +2814,7 @@ mod tests {
         let settings = dir.join("settings.json");
         let initial = "{\n  \"z\": 1\n}\n";
         std::fs::write(&settings, initial).expect("seed settings");
-        let run = |arg: &str, env_theme: Option<&str>| -> String {
+        let answer = |arg: &str, env_theme: Option<&str>| -> String {
             let mut written = Vec::new();
             {
                 let mut renderer = super::Renderer::new(&mut written, super::RenderOptions::default());
@@ -2804,7 +2823,7 @@ mod tests {
             String::from_utf8_lossy(&written).into_owned()
         };
 
-        let listed = run("", None);
+        let listed = answer("", None);
         assert!(listed.contains("theme terminal"), "the theme in use: {listed:?}");
         for name in &crate::tui::theme::names() {
             let name: &str = name;
@@ -2812,21 +2831,21 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&settings).expect("read"), initial, "listing saves nothing");
 
-        let set = run("Dracula", None);
+        let set = answer("Dracula", None);
         assert!(set.contains("theme → Dracula") && set.contains("대화형 화면에 쓰입니다"), "{set:?}");
         assert_eq!(
             std::fs::read_to_string(&settings).expect("read"),
             "{\n  \"z\": 1,\n  \"theme\": \"dracula\"\n}\n",
             "only the theme member is new"
         );
-        assert!(run("", None).contains("theme dracula"), "the saved theme is the one in use");
+        assert!(answer("", None).contains("theme dracula"), "the saved theme is the one in use");
         // `ZO_THEME` is read before the setting, and the listing says so.
-        let under_env = run("", Some("nord"));
+        let under_env = answer("", Some("nord"));
         assert!(under_env.contains("theme nord") && under_env.contains("ZO_THEME"), "{under_env:?}");
 
         let saved = std::fs::read_to_string(&settings).expect("read");
         for bad in ["../bad", "a/b", "dracula.json", "no-such-theme"] {
-            let refused = run(bad, None);
+            let refused = answer(bad, None);
             assert!(refused.contains("terminal") && refused.contains("dracula"), "{bad}: {refused:?}");
             assert!(!refused.contains("theme →"), "{bad}: {refused:?}");
             assert_eq!(std::fs::read_to_string(&settings).expect("read"), saved, "{bad} changed the settings");
@@ -2834,10 +2853,10 @@ mod tests {
 
         // An empty `ZO_THEME` is no choice: the setting stands, and nothing
         // is said of the environment.
-        let empty_env = run("", Some(" "));
+        let empty_env = answer("", Some(" "));
         assert!(empty_env.contains("theme dracula") && !empty_env.contains("ZO_THEME"), "{empty_env:?}");
 
-        let cleared = run("terminal", None);
+        let cleared = answer("terminal", None);
         assert!(cleared.contains("theme → terminal"), "{cleared:?}");
         assert_eq!(std::fs::read_to_string(&settings).expect("read"), initial, "terminal takes the key out");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2863,7 +2882,7 @@ mod tests {
         let settings = dir.join("settings.json");
         let initial = "{\n  \"theme\": \"zz-mine\"\n}\n";
         std::fs::write(&settings, initial).expect("seed settings");
-        let run = |arg: &str| -> String {
+        let answer = |arg: &str| -> String {
             let mut written = Vec::new();
             {
                 let mut renderer = super::Renderer::new(&mut written, super::RenderOptions::default());
@@ -2873,14 +2892,14 @@ mod tests {
         };
         let reason = "theme \"zz-mine\" was not read: it is past the first 2 theme files by name";
 
-        let unread = run("zz-mine");
+        let unread = answer("zz-mine");
         assert!(unread.contains(reason), "{unread:?}");
         assert!(!unread.contains("dracula") && !unread.contains("theme →"), "{unread:?}");
-        let unknown = run("no-such-theme");
+        let unknown = answer("no-such-theme");
         assert!(unknown.contains("라는 테마는 없습니다") && unknown.contains("dracula"), "{unknown:?}");
         assert!(!unknown.contains("was not read"), "{unknown:?}");
         // The setting names the unread theme: the listing says so.
-        let listed = run("");
+        let listed = answer("");
         assert!(listed.contains("theme terminal"), "{listed:?}");
         assert!(listed.contains(&format!("{reason}; using terminal")), "{listed:?}");
         assert_eq!(std::fs::read_to_string(&settings).expect("read"), initial, "nothing was saved");
