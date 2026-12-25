@@ -1598,10 +1598,13 @@ fn truncate_git_status_snapshot(text: &str) -> String {
     out
 }
 
+/// What opens the prompt's line that names today's date.
+pub const DATE_LINE: &str = "Today's date is ";
+
 fn render_project_context(project_context: &ProjectContext) -> String {
     let mut lines = vec!["# Project context".to_string()];
     let mut bullets = vec![
-        format!("Today's date is {}.", project_context.current_date),
+        format!("{DATE_LINE}{}.", project_context.current_date),
         format!("Working directory: {}", project_context.cwd.display()),
     ];
     if let Some(project_root) = &project_context.project_root {

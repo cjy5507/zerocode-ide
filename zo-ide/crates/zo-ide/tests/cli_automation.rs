@@ -359,6 +359,25 @@ async fn a_picture_stands_in_the_result_of_the_call_that_opened_it() {
     ]);
 }
 
+/// A conversation keeps the prompt it was opened with, and the day it names.
+/// Taken up on another day it hears today's date once: in the turn that takes
+/// it up, and not again in the next.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_conversation_taken_up_on_another_day_hears_the_date_once() {
+    let f = Fixture::new();
+    let stored = f.seed("old", "hello").with_extension("system-prompt.json");
+    fs::write(&stored, r#"["Fixture prompt. Today's date is 2026-01-02."]"#).unwrap();
+    let notice = format!("Today's date is now {}.", core_types::date::current_local_date());
+    for line in ["and now?", "and once more"] {
+        let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+        success(&f.run(&[OPTIONS, &["--resume", "old", line]].concat(), "", Some(&service)).await);
+        let bodies = service.request_bodies().await;
+        assert_eq!(bodies.len(), 1, "one question, one request");
+        assert_eq!(bodies[0].matches(&notice).count(), 1, "{line}: {}", bodies[0]);
+        assert!(bodies[0].contains("Today's date is 2026-01-02."), "the prompt stays as it was stored");
+    }
+}
+
 /// `cat log | zo -p`: a pipe with no prompt beside it is one prompt, however
 /// many lines it has and whatever its first line opens with. One line that is
 /// a slash command is run; a script that opens with one, or that refuses a

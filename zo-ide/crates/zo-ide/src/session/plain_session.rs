@@ -1597,7 +1597,7 @@ impl PlainSession {
                 .map_err(TurnAborted::Failed);
         }
         self.sync_turn_end_lines();
-        self.sync_role_notices();
+        self.sync_notices();
         self.refresh_credentials_for_turn(&sink.tx)
             .await
             .inspect_err(|_| self.clear_notice_mark())
@@ -1975,13 +1975,15 @@ impl PlainSession {
         tools::note_turn_ended(&self.cwd, &self.handle.id, &messages[from..]);
     }
 
-    /// The role notices, kept in step with the settings at each turn: a change
-    /// since the model last heard is told once, and a notice it has heard
-    /// stops riding the requests after (review t-147804, 8).
-    fn sync_role_notices(&mut self) {
+    /// The day's and the roles' notices, kept in step with the clock and the
+    /// settings at each turn: a change since the model last heard is told
+    /// once, and a notice it has heard stops riding the requests after (review
+    /// t-147804, 8).
+    fn sync_notices(&mut self) {
         let advisor_on = self.advisor_told();
         let helper = self.helper_model();
         if let Some(inner) = self.runtime.try_runtime_mut() {
+            sync_date_notice(inner, &crate::default_prompt_date());
             sync_advisor_notice(inner, advisor_on);
             let line = runtime::delegation_first_line(helper.as_ref().map(crate::conversation_support::helper_spelling).as_deref());
             sync_helper_notice(inner, &line);
@@ -3710,6 +3712,34 @@ fn install_agent_registry(runtime: &BuiltRuntime, registry: &Arc<tools::AgentReg
     }
 }
 
+/// What opens the notice that another day has begun under a running
+/// conversation: its prompt keeps the date it was built with, since a changed
+/// prompt would re-bill the whole conversation.
+const DATE_NOTICE: &str = "Today's date is now ";
+
+/// Tell the model what day it is (`today`) where its prompt names another. A
+/// prompt that names no day is told none.
+fn sync_date_notice<C: runtime::ApiClient, T: runtime::ToolExecutor>(runtime: &mut ConversationRuntime<C, T>, today: &str) {
+    let prompt_has = |line: &str| runtime.system_prompt().iter().any(|section| section.contains(line));
+    let in_prompt = prompt_has(&format!("{}{today}.", runtime::DATE_LINE)) || !prompt_has(runtime::DATE_LINE);
+    sync_prompt_notice(runtime, DATE_NOTICE, &format!("{DATE_NOTICE}{today}."), in_prompt);
+}
+
+/// Hold the notice `now` in the conversation: what its prompt was built with,
+/// as it stands now. It is needed where the prompt says otherwise (not
+/// `in_prompt`) or another notice with this `opening` was told since. Told
+/// once, and again when a compaction took the copy, in the middle of a turn
+/// too.
+fn sync_prompt_notice<C: runtime::ApiClient, T: runtime::ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    opening: &str,
+    now: &str,
+    in_prompt: bool,
+) {
+    let needed = !in_prompt || runtime.last_persisted_notice(&[opening]).is_some();
+    runtime.set_persisted_compaction_notice(opening, needed.then_some(now));
+}
+
 /// The line a session is told when its advisor setting is not the one its
 /// prompt was built with (v2 PR 4): the prompt stays — a changed tool list
 /// would re-bill the whole conversation — and `Advisor` runs by name. Told
@@ -3977,7 +4007,7 @@ mod tests {
     type Conversation = runtime::ConversationRuntime<super::super::task_continuity::tests::Provider, runtime::StaticToolExecutor>;
 
     /// Two short turns and a third of eight tool rounds, each begun with `sync`
-    /// for one of `settings`, as `sync_role_notices` begins a turn: the
+    /// for one of `settings`, as `sync_notices` begins a turn: the
     /// requests the third turn sent, and how long the conversation was before
     /// it.
     fn third_turn<S>(
@@ -4056,6 +4086,44 @@ mod tests {
         let (requests, began) =
             third_turn("system".to_string(), [true, false, true], super::sync_advisor_notice);
         heard_once_and_last(&requests, began, ON, &[ON, OFF]);
+    }
+
+    /// [`super::sync_date_notice`], and then a compaction that takes every
+    /// notice told so far.
+    fn date_then_compaction(conversation: &mut Conversation, day: &str) {
+        super::sync_date_notice(conversation, day);
+        std::sync::Arc::make_mut(&mut conversation.session_mut().messages)
+            .retain(|message| message.role != runtime::MessageRole::System);
+    }
+
+    /// A conversation that goes on for days hears each new day once, from its
+    /// turn's first request, and once more where a compaction in the middle of
+    /// a turn took the copy. One whose prompt names the day, or no day, hears
+    /// nothing.
+    #[test]
+    fn a_new_day_is_told_once_from_the_turns_first_request() {
+        const DAYS: [&str; 3] = ["2026-12-24", "2026-12-25", "2026-12-26"];
+        let _env = crate::test_env_lock();
+        let _stores = super::super::task_continuity::tests::Stores::new();
+        let dated = format!("# Project context\n - {}{}.", runtime::DATE_LINE, DAYS[0]);
+        let told = |day: &str| format!("{}{day}.", super::DATE_NOTICE);
+        let (second, third) = (told(DAYS[1]), told(DAYS[2]));
+        let (requests, began) = third_turn(dated.clone(), DAYS, super::sync_date_notice);
+        heard_once_and_last(&requests, began, &third, &[third.as_str(), second.as_str()]);
+        let (requests, began) = third_turn(dated.clone(), [DAYS[0], DAYS[1], DAYS[1]], date_then_compaction);
+        heard_once_and_last(&requests, began, &second, &[second.as_str()]);
+        // Whatever else a turn in between was told, it is not said again.
+        let (requests, _) = third_turn(dated.clone(), [None, Some("[else] told"), None], |conversation, other| {
+            super::sync_date_notice(conversation, DAYS[1]);
+            conversation.set_turn_notice("[else]", other);
+        });
+        let last = format!("{:?}", requests[8]);
+        assert!(last.contains("[else] told") && last.matches(super::DATE_NOTICE).count() == 1, "{last}");
+        for (prompt, days) in [(dated, [DAYS[0]; 3]), ("system".to_string(), DAYS)] {
+            let (requests, _) = third_turn(prompt, days, super::sync_date_notice);
+            let sent = format!("{requests:?}");
+            assert!(sent.contains("go") && !sent.contains(super::DATE_NOTICE), "{sent}");
+        }
     }
 
     /// ...and so is a helper set, taken out and set again (t-166598).
