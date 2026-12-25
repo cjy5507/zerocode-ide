@@ -47,7 +47,7 @@ pub const TOOL_DIGEST_ENV: &str = "ZO_TOOL_DIGEST";
 
 /// Tools whose over-cap output is a stream of lines the model scans rather
 /// than a document it edits. `read_file` is deliberately absent: an edit needs
-/// the exact bytes, and its over-cap view is the structural outline already.
+/// the exact bytes, and the rest of a cut read is read again from its file.
 /// `retrieve_tool_output` is absent because the model asked for raw bytes.
 const DIGESTIBLE_TOOLS: &[&str] = &[
     "bash",

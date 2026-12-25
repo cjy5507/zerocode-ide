@@ -200,21 +200,21 @@ async fn a_side_question_between_turns_reads_the_conversation_as_it_stands() {
     assert_eq!(before, runtime.session().messages.as_slice());
 }
 
-/// A read too long for history's view goes out whole, as the turn sent it: the
-/// question is about what was just read, and the cached prefix ends behind it.
+/// A long read goes out as the turn sent it: the question is about what was
+/// just read, and the cached prefix ends behind it.
 #[tokio::test]
 async fn a_side_question_sends_the_newest_long_read_as_the_turn_did() {
     let model = Model::that_says("Yes.", false);
     let (mut runtime, client, _) = conversation(&model, true);
-    let half = "one line of the notes\n".repeat(2_000);
+    let half = "one line of the notes\n".repeat(600);
     let read = serde_json::to_string(&ReadFileOutput {
         kind: "text".to_string(),
         file: TextFilePayload {
             file_path: "/ws/notes.txt".to_string(),
             content: format!("{half}the middle\n{half}"),
-            num_lines: 4_001,
+            num_lines: 1_201,
             start_line: 1,
-            total_lines: 4_001,
+            total_lines: 1_201,
             notice: None,
             content_truncated: false,
             original_content_chars: None,

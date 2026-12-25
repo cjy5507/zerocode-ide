@@ -1,12 +1,9 @@
 //! Measurement harness: how stable is the request prefix across the
 //! consecutive requests of one real session?
 //!
-//! This exists because the Lossless→Full question cannot be answered by
-//! reading the code. Both halves of the policy are individually defensible —
-//! the newest tool result must not be handed back elided (the model asked for
-//! it *this* turn), and history must be elidable (the context budget matters
-//! more than re-reading it verbatim) — so what matters is the SIZE of what the
-//! transition costs on real transcripts, which only measurement can say.
+//! Each step of the lowering can look right by itself and still change a
+//! message an earlier request already carried; what that costs on real
+//! transcripts only measurement can say.
 //!
 //! Ignored by default: it reads sessions from disk and reports numbers rather
 //! than asserting a contract. Run it against real data with
@@ -159,8 +156,8 @@ fn strip_cache_control(message: &api::InputMessage) -> serde_json::Value {
 }
 
 /// Why a message's lowered form changed between two requests, when it did.
-/// Attribution matters: a prefix rewrite caused by the Lossless→Full flip is a
-/// different finding from one caused by, say, a reminder being rewritten.
+/// Attribution matters: a prefix rewrite caused by a tool result is a different
+/// finding from one caused by, say, a reminder being rewritten.
 fn attribute(previous: &ConversationMessage, index: usize, history: &[ConversationMessage]) -> &'static str {
     let _ = index;
     let _ = history;
@@ -377,66 +374,6 @@ fn measure_wire_prefix_stability() {
     println!("rewrite causes         : {:?}", grand.causes);
 }
 
-/// Independent upper bound on the same question, so the replay above can be
-/// trusted or caught: count the tool results whose Lossless and Full wire views
-/// actually DIFFER.
-///
-/// Every such result flips exactly once as history moves past it, so this count
-/// is the number of prefix rewrites the flip can possibly cause. If the replay
-/// reports far fewer, the replay is missing events; if it reports more,
-/// something other than the flip is rewriting prefixes. The two must agree.
-#[test]
-#[ignore = "measurement harness: needs real sessions via ZO_MEASURE_SESSIONS / ZO_MEASURE_SESSION_DIR"]
-fn count_tool_results_whose_wire_view_flips() {
-    use runtime::context_compression::{wire_tool_output, WireRewrite};
-
-    let paths = session_paths();
-    assert!(!paths.is_empty(), "set ZO_MEASURE_SESSIONS / ZO_MEASURE_SESSION_DIR");
-
-    let (mut results, mut flipping, mut lossless_bytes, mut full_bytes) = (0usize, 0usize, 0usize, 0usize);
-    let mut by_tool: BTreeMap<String, usize> = BTreeMap::new();
-    for path in &paths {
-        let Ok(session) = Session::load_from_path(path) else {
-            continue;
-        };
-        for message in session.messages.iter() {
-            for block in &message.blocks {
-                let ContentBlock::ToolResult {
-                    tool_name,
-                    output,
-                    is_error,
-                    ..
-                } = block
-                else {
-                    continue;
-                };
-                results += 1;
-                let lossless = wire_tool_output(output, tool_name, *is_error, WireRewrite::Lossless);
-                let full = wire_tool_output(output, tool_name, *is_error, WireRewrite::Full);
-                if lossless != full {
-                    flipping += 1;
-                    lossless_bytes += lossless.len();
-                    full_bytes += full.len();
-                    *by_tool.entry(tool_name.clone()).or_default() += 1;
-                }
-            }
-        }
-    }
-
-    println!("tool results scanned : {results}");
-    println!(
-        "views that flip      : {flipping} ({:.3}% of results)",
-        ratio(flipping, results) * 100.0
-    );
-    println!("  lossless tokens    : {}", tokens(lossless_bytes));
-    println!("  full tokens        : {}", tokens(full_bytes));
-    println!(
-        "  delta (stranded)   : {}",
-        tokens(lossless_bytes.saturating_sub(full_bytes))
-    );
-    println!("  by tool            : {by_tool:?}");
-}
-
 // ---------------------------------------------------------------------------
 // Standing guarantees (run in CI; no real sessions needed)
 // ---------------------------------------------------------------------------
@@ -494,11 +431,6 @@ fn reminder_message(text: &str) -> ConversationMessage {
 }
 
 /// A `read_file` envelope holding `functions` rustfmt-shaped functions.
-///
-/// The bodies are indented past `OUTLINE_KEEP_INDENT` and long enough to clear
-/// `OUTLINE_MIN_ELIDE_RUN`, because that is what the outline view elides — a
-/// wall of unindented lines has no structure to keep and outlines to nothing,
-/// so it would not exercise the flip at all.
 fn read_file_output(path: &str, functions: usize) -> String {
     let mut rendered = Vec::new();
     for index in 0..functions {
@@ -575,50 +507,19 @@ fn consecutive_requests_are_append_only_for_ordinary_traffic() {
     );
 }
 
-/// The ONE documented exception, pinned with the trade it represents.
-///
-/// A `read_file` whose lossless view exceeds the outline threshold is sent in
-/// full as the newest result — the model asked for that file this turn, so
-/// handing back an outline would answer a question it did not ask — and is
-/// elided once history moves past it. That flip rewrites the prefix exactly
-/// once per oversized read.
-///
-/// Measured on 1,148 real sessions: 26 occurrences in 13,388 requests (0.19%),
-/// 0.124% of all tool results, stranding 0.029% of input-side tokens. The
-/// alternative — never sending the newest result losslessly — trades a
-/// capability the model depends on for three hundredths of a percent, so the
-/// flip is kept deliberately. This test exists so that a change to the
-/// threshold, the outline policy, or the freshness window surfaces here as a
-/// changed count rather than as a silent shift in that trade.
+/// A read over the cap is no exception. It used to be one: sent whole while it
+/// was the newest result and as an outline from the next request on, which
+/// wrote the cache again from that message and made the API drop the thinking
+/// behind it. The rare moment was kept for the tokens the outline saved
+/// (0.19% of requests, 2026-08). Counted again on 14 days to 2026-12-25, the
+/// reads that became outlines were asked for again, for lines already shown,
+/// in 54.9% of cases against 5.2% of the reads that stayed as they were.
 #[test]
-fn an_oversized_read_rewrites_the_prefix_exactly_once_and_nothing_else_does() {
-    // Round 3's read is far past OUTLINE_THRESHOLD_CHARS (30k); the rest are small.
+fn an_oversized_read_rewrites_nothing() {
+    // Round 3's read is far past the cap; the rest are small.
     let history = synthetic_session(8, |round| {
         let functions = if round == 3 { 400 } else { 3 };
         read_file_output(&format!("src/mod_{round}.rs"), functions)
     });
-
-    let rewrites = rewrite_points(&history);
-    assert_eq!(
-        rewrites.len(),
-        1,
-        "exactly one flip, from the one oversized read: {rewrites:?}"
-    );
-
-    // And it is that read's own message that changed, not something downstream.
-    let flip = rewrites[0];
-    let request = Request::build(&history);
-    let flipped = serde_json::to_string(&request.messages[flip]).expect("json");
-    assert!(
-        flipped.contains("src/mod_3.rs"),
-        "the rewrite must be the oversized read itself, got: {}",
-        &flipped[..200.min(flipped.len())]
-    );
-
-    // Same transcript with that read small: no rewrite at all. This is what
-    // proves the flip is the cause rather than a coincidence of length.
-    let small = synthetic_session(8, |round| {
-        read_file_output(&format!("src/mod_{round}.rs"), 3)
-    });
-    assert!(rewrite_points(&small).is_empty());
+    assert_eq!(rewrite_points(&history), Vec::<usize>::new(), "what a request carried stays as it was sent");
 }

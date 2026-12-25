@@ -39,32 +39,12 @@ use core_types::tool_names::{CoreTool, ADVISOR, APPLY_PATCH};
 use crate::bash::BashCommandOutput;
 use crate::live_output::strip_ansi;
 use crate::file_ops::{GlobSearchOutput, GrepSearchOutput, ReadFileOutput};
+use crate::tool_output_truncation::{shorten_read_body, RESULT_MAX_CHARS};
 
 /// Minimum chars a rewrite must save before we prefer it over the original.
 /// Below this the churn (different shape for the model, artifact bookkeeping)
 /// is not worth single-digit savings.
 const MIN_SAVINGS_CHARS: usize = 24;
-
-/// The file tool a notice tells the model to re-read a window with, under the
-/// name the model calls it.
-const READ: &str = CoreTool::Read.wire();
-
-/// When the lossless unwrap of a `read_file` is still longer than this, the
-/// head-only truncation cut in `truncate_tool_output` would discard the whole
-/// tail of the file. At that point an *outline* view (structure kept, deep
-/// bodies elided with explicit re-read instructions) shows the model the
-/// entire file instead of its first ~27%. Mirrors
-/// `TruncationConfig::default().default_max_chars`.
-const OUTLINE_THRESHOLD_CHARS: usize = 30_000;
-
-/// Indentation (spaces) at and below which a line counts as *structure* for
-/// the outline view. rustfmt puts top-level items at 0 and impl/trait members
-/// at 4; deeper lines are bodies.
-const OUTLINE_KEEP_INDENT: usize = 4;
-
-/// Elided runs shorter than this are kept verbatim — a 3-line body is cheaper
-/// than its elision marker.
-const OUTLINE_MIN_ELIDE_RUN: usize = 4;
 
 /// Runs of identical lines longer than this are collapsed (bash output only).
 const REPEAT_COLLAPSE_THRESHOLD: usize = 3;
@@ -124,50 +104,25 @@ pub fn compression_enabled() -> bool {
     })
 }
 
-/// How much of a tool result may be rewritten on the way to the wire.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WireRewrite {
-    /// Structure-preserving rewrites only: envelope removal, grouping,
-    /// deduplication. Nothing the caller asked for is elided.
-    ///
-    /// This is what the newest tool result in a request gets. The model called
-    /// that tool *this turn*; handing back an outline of the file, or its first
-    /// 120 lines and last 40, answers a question it did not ask — and it cannot
-    /// tell that the rest existed without reading again.
-    Lossless,
-    /// Also permit the views that elide content for oversized results. Correct
-    /// for history, where the full text has already served its purpose and the
-    /// context budget matters more than re-reading it verbatim.
-    Full,
-}
-
 /// Model-facing view of one tool result, for the provider wire conversion
 /// (`convert_messages`). The session keeps the original output (so history,
 /// TUI rendering, and reversibility are untouched); only what the model sees
 /// is compressed. Error outputs and disabled compression pass through
-/// verbatim. Deterministic, so the prompt-cache prefix stays stable across
-/// turns.
+/// verbatim.
+///
+/// A result has one view. The request that carries it first and every later
+/// one send the same text, so nothing a request already carried is rewritten:
+/// the prompt cache keeps its prefix, and the model the thinking behind it.
 #[must_use]
-pub fn wire_tool_output(
-    output: &str,
-    tool_name: &str,
-    is_error: bool,
-    rewrite: WireRewrite,
-) -> String {
+pub fn wire_tool_output(output: &str, tool_name: &str, is_error: bool) -> String {
     if is_error || !compression_enabled() {
         return output.to_string();
     }
-    // Every request revisits all older results. Only reads (including
-    // shell reads) can change when they move into history.
-    let rewrite = match rewrite {
-        WireRewrite::Lossless if !matches!(CoreTool::of(tool_name), Some(CoreTool::Read | CoreTool::Bash)) => WireRewrite::Full,
-        other => other,
-    };
-    let key = wire_memo_key(tool_name, output, rewrite);
+    let key = wire_memo_key(tool_name, output);
     if let Some(hit) = wire_memo_get(key) {
         return hit;
     }
-    let computed = compress_wire_view(output, tool_name, rewrite);
+    let computed = compress_wire_view(output, tool_name);
     wire_memo_put(key, &computed);
     computed
 }
@@ -175,11 +130,11 @@ pub fn wire_tool_output(
 /// The uncached wire transform: strip any recovery notice, compress the body,
 /// then re-append the notice and what the conversation wrote after the result.
 /// Only the wire compacts named envelopes.
-fn compress_wire_view(output: &str, tool_name: &str, rewrite: WireRewrite) -> String {
+fn compress_wire_view(output: &str, tool_name: &str) -> String {
     let (envelope, after) = split_envelope(output);
     let (body, recovery_notice) = take_recovery_notice(envelope);
     let mut content = match CoreTool::of(tool_name) {
-        Some(tool) => compress_core(&body, tool, None, rewrite),
+        Some(tool) => compress_core(&body, tool, None),
         None => compress_named_envelope(&body, tool_name),
     }.content;
     if let Some(notice) = recovery_notice {
@@ -217,12 +172,11 @@ pub(crate) fn split_envelope(output: &str) -> (&str, &str) {
 ///
 /// Four mebibytes is three times the largest of those sets, which leaves room
 /// for the sub-agents of a fan-out. It is what a process that runs long ends
-/// up holding, not only a ceiling: reads can have both a lossless and a
-/// historical view. Only this budget lets a view go, not a compaction or the end of a
-/// conversation. Once it is full the oldest views go first, in use or not,
-/// and one in use is made again by the next request: a few views a request
-/// while the views in use are well under the budget, every view again as
-/// they near it.
+/// up holding, not only a ceiling: only this budget lets a view go, not a
+/// compaction or the end of a conversation. Once it is full the oldest views
+/// go first, in use or not, and one in use is made again by the next request:
+/// a few views a request while the views in use are well under the budget,
+/// every view again as they near it.
 const WIRE_MEMO_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Most views it keeps, whatever their size: the bound on the map itself when
@@ -286,14 +240,8 @@ const WIRE_FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 ///
 /// Both streams are fed in one walk of the bytes: the key is made for every
 /// result of every request, hit or miss, so a hit is one walk and one copy.
-fn wire_memo_key(tool_name: &str, output: &str, rewrite: WireRewrite) -> (u64, u64) {
-    // The permitted rewrite depth changes the view, so it seeds the hash rather
-    // than being ignored — otherwise the lossless view of the newest result and
-    // the elided view of the same bytes in history would share one cache slot.
-    let (mut first, mut second): (u64, u64) = match rewrite {
-        WireRewrite::Lossless => (0xcbf2_9ce4_8422_2325, 0x0102_0304_0506_0708),
-        WireRewrite::Full => (0x9e37_79b9_7f4a_7c15, 0x8ebc_6af0_9c88_c6e3),
-    };
+fn wire_memo_key(tool_name: &str, output: &str) -> (u64, u64) {
+    let (mut first, mut second): (u64, u64) = (0xcbf2_9ce4_8422_2325, 0x0102_0304_0506_0708);
     for bytes in [tool_name.as_bytes(), b"\0".as_slice(), output.as_bytes()] {
         for &byte in bytes {
             first = (first ^ u64::from(byte)).wrapping_mul(WIRE_FNV_PRIME);
@@ -346,31 +294,20 @@ pub fn compress_tool_output(
     tool_name: &str,
     workspace_root: Option<&Path>,
 ) -> CompressionOutcome {
-    compress_tool_output_with(raw, tool_name, workspace_root, WireRewrite::Full)
-}
-
-/// [`compress_tool_output`], bounded by how much rewriting is permitted.
-#[must_use]
-pub fn compress_tool_output_with(
-    raw: &str,
-    tool_name: &str,
-    workspace_root: Option<&Path>,
-    rewrite: WireRewrite,
-) -> CompressionOutcome {
     // Every spelling a result arrives under — the handler's `read_file`, the
     // wire's `Read`, a short form — reaches one compressor through the one
     // name table (`core_types::tool_names`); a name outside it used to fall
     // through to `unchanged` and forfeit the compression.
     match CoreTool::of(tool_name) {
-        Some(tool) => compress_core(raw, tool, workspace_root, rewrite),
+        Some(tool) => compress_core(raw, tool, workspace_root),
         None => CompressionOutcome::unchanged(raw),
     }
 }
 
-fn compress_core(raw: &str, tool: CoreTool, workspace_root: Option<&Path>, rewrite: WireRewrite) -> CompressionOutcome {
+fn compress_core(raw: &str, tool: CoreTool, workspace_root: Option<&Path>) -> CompressionOutcome {
     match tool {
-        CoreTool::Read => compress_read_file(raw, rewrite, workspace_root),
-        CoreTool::Bash => compress_bash(raw, rewrite),
+        CoreTool::Read => compress_read_file(raw, workspace_root),
+        CoreTool::Bash => compress_bash(raw),
         CoreTool::Grep => compress_grep(raw, workspace_root),
         CoreTool::Glob => compress_glob(raw, workspace_root),
         // `MultiEdit` returns the same envelope as `edit_file` (`filePath` +
@@ -876,14 +813,14 @@ fn append_tool_feedback(out: &mut String, obj: &serde_json::Map<String, serde_js
 // read_file
 // ---------------------------------------------------------------------------
 
-fn compress_read_file(
-    raw: &str,
-    rewrite: WireRewrite,
-    workspace_root: Option<&Path>,
-) -> CompressionOutcome {
-    let Ok(parsed) = serde_json::from_str::<ReadFileOutput>(raw) else {
+fn compress_read_file(raw: &str, workspace_root: Option<&Path>) -> CompressionOutcome {
+    let Ok(mut parsed) = serde_json::from_str::<ReadFileOutput>(raw) else {
         return CompressionOutcome::unchanged(raw);
     };
+    // A read is cut to the cap when it is stored. One stored before reads had
+    // a cap gets that same cut here: what goes out of it is bounded, and the
+    // same on every request.
+    shorten_read_body(&mut parsed.file, RESULT_MAX_CHARS);
     let file = &parsed.file;
     let end_line = file
         .start_line
@@ -914,209 +851,14 @@ fn compress_read_file(
     // The file content itself is reproduced byte-identically: this rewrite is
     // lossless, it only removes the JSON envelope (escaping + indentation).
     view.push_str(&file.content);
-
-    // When even the lossless view exceeds the truncation ceiling, head-only
-    // truncation would silently discard the file's tail. For code files an
-    // outline (all structure, bodies elided with exact re-read instructions)
-    // covers 100% of the file instead of its head — reversible by
-    // construction, since every elision marker names the offset/limit that
-    // restores the original lines.
-    //
-    // Both elided views still run when the truncation middleware has already
-    // capped `content` — and they have to. The outline is a much tighter bound
-    // than the cap (median 15,456 chars against 30,000 on this corpus), and the
-    // history view is re-derived into the prefix of every later request, so
-    // dropping it to "the body is already ≤ 30,000" would cost ~49,500 chars per
-    // rolling request against the ~127 the cap saves at append time
-    // (`docs/analysis/tool-caps-r27.md` §3). What changes on a capped body is
-    // only what the markers may CLAIM: see [`elision_pointer`].
-    if rewrite == WireRewrite::Full && view.chars().count() > OUTLINE_THRESHOLD_CHARS {
-        if is_code_path(&file.file_path) {
-            if let Some(outline) = outline_view(file) {
-                return CompressionOutcome::pick_smaller(raw, outline);
-            }
-        } else if let Some(bounded) = bounded_text_view(file) {
-            // Non-code files have no reliable outline structure, but the lossless
-            // unwrap is unbounded — a large .log/.json would flood the wire. Keep
-            // a bounded head+tail and name the exact re-read window so nothing is
-            // lost.
-            return CompressionOutcome::pick_smaller(raw, bounded);
-        }
-    }
     CompressionOutcome::pick_smaller(raw, view)
-}
-
-/// Bounded head+tail view for an oversized NON-code file. The outline view
-/// relies on indentation structure that only holds for code; for prose/data we
-/// keep the first [`BOUNDED_HEAD_LINES`] and last [`BOUNDED_TAIL_LINES`] lines
-/// and elide the middle with a marker carrying the exact `read_file` window that
-/// restores it. Returns `None` when the file is too short to bound usefully (it
-/// then falls through to the lossless unwrap).
-fn bounded_text_view(file: &crate::file_ops::TextFilePayload) -> Option<String> {
-    const BOUNDED_HEAD_LINES: usize = 120;
-    const BOUNDED_TAIL_LINES: usize = 40;
-    let lines: Vec<&str> = file.content.lines().collect();
-    if lines.len() <= BOUNDED_HEAD_LINES + BOUNDED_TAIL_LINES + 1 {
-        return None;
-    }
-    let elided = lines.len() - BOUNDED_HEAD_LINES - BOUNDED_TAIL_LINES;
-    let first_elided = file.start_line.saturating_add(BOUNDED_HEAD_LINES);
-    let end_line = file
-        .start_line
-        .saturating_add(file.num_lines.saturating_sub(1));
-    let mut view = String::with_capacity(OUTLINE_THRESHOLD_CHARS);
-    let _ = writeln!(
-        view,
-        "[file] {} · lines {}-{} of {} · middle elided",
-        file.file_path, file.start_line, end_line, file.total_lines
-    );
-    for line in &lines[..BOUNDED_HEAD_LINES] {
-        view.push_str(line);
-        view.push('\n');
-    }
-    let _ = writeln!(
-        view,
-        "… [{elided} lines elided — {}]",
-        elision_pointer(file, first_elided, elided)
-    );
-    for line in &lines[lines.len() - BOUNDED_TAIL_LINES..] {
-        view.push_str(line);
-        view.push('\n');
-    }
-    Some(view)
-}
-
-/// What an elision marker may point the model at.
-///
-/// Both elided views name the exact `read_file offset=…/limit=…` that restores
-/// what they cut, deriving the line numbers as `start_line + index-within-
-/// content`. That mapping holds only while `content` is the verbatim window.
-/// Once the truncation middleware has replaced the body's middle with a digest
-/// marker (r27), every line after it sits at a different offset — and a marker
-/// naming the WRONG window is worse than one naming none, because the model
-/// re-reads and silently gets other lines. So a capped body gets the pointer
-/// that is still true: the file, read again in a narrower window.
-fn elision_pointer(
-    file: &crate::file_ops::TextFilePayload,
-    first_elided: usize,
-    elided: usize,
-) -> String {
-    if file.content_truncated {
-        return format!("body already shortened; re-read a narrower window with {READ} offset/limit");
-    }
-    format!(
-        "re-read: {READ} {} offset={first_elided} limit={elided}",
-        file.file_path
-    )
-}
-
-/// File types where indentation reliably maps to structure (formatter-enforced
-/// or syntactic), making the outline view meaningful.
-use crate::file_neighbours::is_code_path;
-
-/// Width of the leading whitespace in display columns (tab = 4).
-fn indent_width(line: &str) -> usize {
-    let mut width = 0;
-    for c in line.chars() {
-        match c {
-            ' ' => width += 1,
-            '\t' => width += 4,
-            _ => break,
-        }
-    }
-    width
-}
-
-/// Build the outline view: keep lines indented ≤ [`OUTLINE_KEEP_INDENT`]
-/// (top-level items + impl/trait member signatures), elide deeper runs with a
-/// marker carrying the exact `read_file` window that restores them. Returns
-/// `None` when nothing would be elided.
-fn outline_view(file: &crate::file_ops::TextFilePayload) -> Option<String> {
-    let lines: Vec<&str> = file.content.lines().collect();
-    if lines.is_empty() {
-        return None;
-    }
-
-    // Classify: structure lines are kept; blank lines are neutral and join
-    // whichever side absorbs them (a blank inside a body stays elided, a blank
-    // between two kept items stays visible via the short-run promotion below).
-    let mut keep: Vec<bool> = lines
-        .iter()
-        .map(|line| !line.trim().is_empty() && indent_width(line) <= OUTLINE_KEEP_INDENT)
-        .collect();
-
-    // Promote short elide runs: a marker line costs more than it saves.
-    let mut index = 0;
-    while index < lines.len() {
-        if keep[index] {
-            index += 1;
-            continue;
-        }
-        let run_start = index;
-        while index < lines.len() && !keep[index] {
-            index += 1;
-        }
-        if index - run_start < OUTLINE_MIN_ELIDE_RUN {
-            keep[run_start..index].fill(true);
-        }
-    }
-    if keep.iter().all(|kept| *kept) {
-        return None;
-    }
-
-    // `start_line` is 1-based, and so is the line `read_file`'s `offset` names.
-    let first_line = file.start_line;
-    let mut out = String::with_capacity(file.content.len() / 3);
-    if file.content_truncated {
-        let _ = writeln!(
-            out,
-            "[file:outline] {} · {} lines · body already shortened, then deep bodies elided — \
-             re-read a narrower window with {READ} offset/limit",
-            file.file_path, file.total_lines
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "[file:outline] {} · {} lines · deep bodies elided — each ⟨…⟩ marker names the \
-             {READ} offset/limit that returns the elided lines verbatim",
-            file.file_path, file.total_lines
-        );
-    }
-    let mut idx = 0;
-    while idx < lines.len() {
-        if keep[idx] {
-            out.push_str(lines[idx]);
-            out.push('\n');
-            idx += 1;
-            continue;
-        }
-        let run_start = idx;
-        while idx < lines.len() && !keep[idx] {
-            idx += 1;
-        }
-        let from = first_line + run_start; // 1-based first elided line
-        let to = first_line + idx - 1; // 1-based last elided line
-        let count = idx - run_start;
-        if file.content_truncated {
-            // Line arithmetic is off once the body itself was cut, so the
-            // marker states the size alone instead of naming a window that
-            // does not exist (see `elision_pointer`).
-            let _ = writeln!(out, "    ⟨{count} lines elided⟩");
-        } else {
-            let _ = writeln!(
-                out,
-                "    ⟨lines {from}-{to} elided · {READ} offset={from} limit={count}⟩"
-            );
-        }
-    }
-    Some(out)
 }
 
 // ---------------------------------------------------------------------------
 // bash
 // ---------------------------------------------------------------------------
 
-fn compress_bash(raw: &str, rewrite: WireRewrite) -> CompressionOutcome {
+fn compress_bash(raw: &str) -> CompressionOutcome {
     let Ok(parsed) = serde_json::from_str::<BashCommandOutput>(raw) else {
         return CompressionOutcome::unchanged(raw);
     };
@@ -1125,7 +867,7 @@ fn compress_bash(raw: &str, rewrite: WireRewrite) -> CompressionOutcome {
     if parsed.structured_content.is_some() || parsed.is_image == Some(true) {
         return CompressionOutcome::unchanged(raw);
     }
-    if let Some(view) = dedicated_read_view(&parsed, rewrite) {
+    if let Some(view) = dedicated_read_view(&parsed) {
         return CompressionOutcome::pick_smaller(raw, view);
     }
 
@@ -1154,9 +896,9 @@ fn compress_bash(raw: &str, rewrite: WireRewrite) -> CompressionOutcome {
 /// the dedicated tool's own view of its result — the text a direct call gets
 /// (t-115139 Z2). Left to the shell's view it came as the read tool's JSON
 /// inside the shell's, every newline two characters on one long line.
-fn dedicated_read_view(parsed: &BashCommandOutput, rewrite: WireRewrite) -> Option<String> {
+fn dedicated_read_view(parsed: &BashCommandOutput) -> Option<String> {
     let (command, tool, body) = crate::bash::split_dedicated_read(&parsed.stdout)?;
-    let read = compress_tool_output_with(body, tool.handler(), None, rewrite);
+    let read = compress_tool_output(body, tool.handler(), None);
     Some(format!(
         "[bash]\n{}\n{}",
         crate::bash::dedicated_read_note(command, tool.handler()),
@@ -1481,32 +1223,27 @@ mod tests {
     use super::*;
     use crate::file_ops::TextFilePayload;
 
-    /// `Lossless` forbids the views that elide content; `Full` permits them.
-    ///
-    /// This is what protects the result the model just asked for. An oversized
-    /// read is summarized for history — a code file to an outline, anything else
-    /// to a head and a tail — and answering "show me this file" with a
-    /// description of it leaves the model unable to see what it requested.
+    /// A read is cut to the cap when it is stored, and what is stored is what
+    /// every request carries. One stored before reads had a cap is shown as the
+    /// same read would be stored today: its head, its tail and the way to the
+    /// rest, for a source file as for any other.
     #[test]
-    fn lossless_rewrite_keeps_an_oversized_read_whole() {
-        let body = (0..4_000)
-            .map(|line| format!("<p>line {line} of the page</p>"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let envelope = read_file_envelope("/ws/page.html", &body);
+    fn a_read_stored_before_the_cap_is_shown_as_it_would_be_stored_today() {
+        let body = (0..4_000).map(|line| format!("        line {line} of the file")).collect::<Vec<_>>().join("\n");
+        for path in ["/ws/page.html", "/ws/deeply/indented.rs"] {
+            let whole = read_file_envelope(path, &body);
+            let stored = crate::truncate_tool_output(&whole, "read_file", &crate::TruncationConfig::default());
+            assert!(stored.was_truncated, "{path}: the file is over the cap");
 
-        let fresh = wire_tool_output(&envelope, "read_file", false, WireRewrite::Lossless);
-        assert!(fresh.contains("line 2000 of the page"), "middle survives");
-        assert!(fresh.contains("line 3999 of the page"), "tail survives");
-        assert!(!fresh.contains("lines elided"), "no elision marker");
+            let shown = wire_tool_output(&whole, "read_file", false);
 
-        let historical = wire_tool_output(&envelope, "read_file", false, WireRewrite::Full);
-        assert!(historical.contains("lines elided"), "history may elide");
-        assert!(!historical.contains("line 2000 of the page"));
-        // Both still drop the JSON envelope: that rewrite is lossless, so it
-        // applies either way.
-        assert!(!fresh.contains("\"filePath\""));
-        assert!(!historical.contains("\"filePath\""));
+            assert_eq!(shown, wire_tool_output(&stored.content, "read_file", false), "{path}");
+            let stored: ReadFileOutput = serde_json::from_str(&stored.content).expect("still a read");
+            assert!(shown.ends_with(&stored.file.content), "{path}: the stored text, whole");
+            assert!(shown.starts_with(&format!("[file] {path} · lines 1-4000 of 4000\n[note] content shortened to ")), "{shown}");
+            assert!(shown.contains("        line 0 of the file") && shown.contains("        line 3999 of the file"), "{path}");
+            assert!(shown.chars().count() < RESULT_MAX_CHARS + 500, "{path}: {} chars", shown.chars().count());
+        }
     }
 
     /// A whole-file code read carries its neighbours on the wire view, one
@@ -1568,12 +1305,12 @@ mod tests {
         // invariant that keeps the memo prompt-cache-safe and token-neutral.
         let content = "fn main() {\n    let x = 1;\n}\n".repeat(30);
         let raw = read_file_envelope("/ws/src/lib.rs", &content);
-        let first = wire_tool_output(&raw, "read_file", false, WireRewrite::Full); // miss → computes + caches
-        let second = wire_tool_output(&raw, "read_file", false, WireRewrite::Full); // hit
+        let first = wire_tool_output(&raw, "read_file", false); // miss → computes + caches
+        let second = wire_tool_output(&raw, "read_file", false); // hit
         assert_eq!(first, second, "cache hit must equal the first computation");
         assert_eq!(
             first,
-            compress_wire_view(&raw, "read_file", WireRewrite::Full),
+            compress_wire_view(&raw, "read_file"),
             "cached view must equal the uncached transform"
         );
     }
@@ -1599,20 +1336,12 @@ mod tests {
             ("mcp__files__read", long.as_str()),
         ] {
             assert_eq!(
-                wire_memo_key(tool_name, output, WireRewrite::Lossless),
+                wire_memo_key(tool_name, output),
                 (
                     one_half_in_its_own_walk(0xcbf2_9ce4_8422_2325, tool_name, output),
                     one_half_in_its_own_walk(0x0102_0304_0506_0708, tool_name, output)
                 ),
-                "{tool_name:?}, lossless"
-            );
-            assert_eq!(
-                wire_memo_key(tool_name, output, WireRewrite::Full),
-                (
-                    one_half_in_its_own_walk(0x9e37_79b9_7f4a_7c15, tool_name, output),
-                    one_half_in_its_own_walk(0x8ebc_6af0_9c88_c6e3, tool_name, output)
-                ),
-                "{tool_name:?}, full"
+                "{tool_name:?}"
             );
         }
     }
@@ -1663,8 +1392,8 @@ mod tests {
 
     #[test]
     fn wire_memo_distinct_inputs_do_not_collide() {
-        let a = wire_tool_output(&read_file_envelope("/ws/a.rs", "fn a() {}\n"), "read_file", false, WireRewrite::Full);
-        let b = wire_tool_output(&read_file_envelope("/ws/b.rs", "fn b() {}\n"), "read_file", false, WireRewrite::Full);
+        let a = wire_tool_output(&read_file_envelope("/ws/a.rs", "fn a() {}\n"), "read_file", false);
+        let b = wire_tool_output(&read_file_envelope("/ws/b.rs", "fn b() {}\n"), "read_file", false);
         assert_ne!(a, b, "different file contents must not share a cached view");
     }
 
@@ -1712,44 +1441,6 @@ mod tests {
         let out = compress_tool_output("not json at all", "read_file", None);
         assert!(!out.was_compressed);
         assert_eq!(out.content, "not json at all");
-    }
-
-    #[test]
-    fn oversized_non_code_read_is_bounded_with_reread_window() {
-        // A large .log has no code outline, but the lossless unwrap would flood
-        // the wire — it must be bounded head+tail with an exact re-read window.
-        let raw = serde_json::to_string_pretty(&ReadFileOutput {
-            kind: "text".to_string(),
-            file: TextFilePayload {
-                file_path: "/ws/server.log".to_string(),
-                content: {
-                    use std::fmt::Write as _;
-                    let mut s = String::new();
-                    for n in 1..=2000 {
-                        let _ = writeln!(s, "entry-{n} event occurred with some padding detail");
-                    }
-                    s
-                },
-                num_lines: 2000,
-                start_line: 1,
-                total_lines: 2000,
-                notice: None,
-                content_truncated: false,
-                original_content_chars: None,
-                neighbours: Vec::new(),
-            },
-        })
-        .unwrap();
-        let out = compress_tool_output(&raw, "read_file", None);
-        assert!(out.was_compressed, "oversized non-code read must be bounded");
-        assert!(out.compressed_chars < out.original_chars);
-        assert!(out.content.contains(&format!("lines elided — re-read: {}", super::READ)));
-        assert!(out.content.contains("entry-1 "), "head retained");
-        assert!(out.content.contains("entry-2000 "), "tail retained");
-        assert!(
-            !out.content.contains("entry-1000 "),
-            "middle must be elided, not sent whole"
-        );
     }
 
     #[test]
@@ -1822,14 +1513,14 @@ mod tests {
             ),
             ("TodoWrite", pretty(&serde_json::json!({"oldTodos": [], "newTodos": [{"content": "ship  it"}]}))),
         ] {
-            let view = wire_tool_output(&envelope, tool, false, WireRewrite::Full);
+            let view = wire_tool_output(&envelope, tool, false);
             assert!(view.len() < envelope.len(), "{tool}: {view}");
-            let with_line = wire_tool_output(&format!("{envelope}{line}"), tool, false, WireRewrite::Full);
+            let with_line = wire_tool_output(&format!("{envelope}{line}"), tool, false);
             assert_eq!(with_line, format!("{view}{line}"), "{tool}");
         }
         // Another tool's text is content: every byte of it stays.
         let foreign = format!("{}{line}", pretty(&serde_json::json!({"rows": [1, 2]})));
-        assert_eq!(wire_tool_output(&foreign, "mcp__db__query", false, WireRewrite::Full), foreign);
+        assert_eq!(wire_tool_output(&foreign, "mcp__db__query", false), foreign);
     }
 
     #[test]
@@ -1840,7 +1531,7 @@ mod tests {
             "\n[full output preserved — call retrieve_tool_output {\"sha256\": \"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}; window large outputs with offset/limit (offset: the first line, counted from 1)]",
         );
 
-        let wired = wire_tool_output(&raw, "read_file", false, WireRewrite::Full);
+        let wired = wire_tool_output(&raw, "read_file", false);
 
         assert!(
             wired.starts_with("[file] /ws/a.rs"),
@@ -1859,7 +1550,7 @@ mod tests {
         );
         let raw = serde_json::to_string_pretty(&value).expect("json");
 
-        let wired = wire_tool_output(&raw, "read_file", false, WireRewrite::Full);
+        let wired = wire_tool_output(&raw, "read_file", false);
 
         assert!(
             wired.starts_with("[file] /ws/a.rs"),
@@ -2788,209 +2479,6 @@ mod tests {
         assert!(out.content.contains("@@ -2,1 +2,1 @@\n-    42\n+⟨1 line as sent⟩\n"), "{}", out.content);
     }
 
-    // --- read_file outline (large code files) ---
-
-    /// A synthetic rustfmt-shaped source big enough to clear
-    /// [`OUTLINE_THRESHOLD_CHARS`] after the lossless unwrap.
-    fn large_rust_source() -> String {
-        let mut src = String::new();
-        src.push_str("//! Synthetic module for outline tests.\n\nuse std::fmt::Write as _;\n\n");
-        for item in 0..120 {
-            let _ = writeln!(src, "/// Doc for item {item}.");
-            let _ = writeln!(src, "pub fn function_{item}(input: usize) -> usize {{");
-            for line in 0..8 {
-                let _ = writeln!(
-                    src,
-                    "        let value_{line} = input.wrapping_mul({line}) + {item}; // body detail"
-                );
-            }
-            src.push_str("        value_7\n}\n\n");
-        }
-        src
-    }
-
-    #[test]
-    fn oversized_code_file_gets_outline_with_reversible_markers() {
-        let content = large_rust_source();
-        assert!(
-            content.chars().count() > OUTLINE_THRESHOLD_CHARS,
-            "fixture must be oversized"
-        );
-        let raw = read_file_envelope("/ws/big.rs", &content);
-        let out = compress_tool_output(&raw, "read_file", None);
-        assert!(out.was_compressed);
-        assert!(out.content.starts_with("[file:outline] /ws/big.rs"));
-        // Structure survives: every signature and doc line is visible.
-        assert!(out
-            .content
-            .contains("pub fn function_0(input: usize) -> usize {"));
-        assert!(out
-            .content
-            .contains("pub fn function_119(input: usize) -> usize {"));
-        assert!(out.content.contains("/// Doc for item 60."));
-        // Bodies are elided.
-        assert!(!out.content.contains("value_3 = input.wrapping_mul(3)"));
-        assert!(out.content.contains(&format!("elided · {} offset=", super::READ)));
-        // And the outline is dramatically smaller than the head-only cut.
-        assert!(out.compressed_chars < OUTLINE_THRESHOLD_CHARS);
-    }
-
-    /// The r27 ordering pin, and the most valuable assertion in this file.
-    ///
-    /// A `read_file` body that the truncation middleware already capped must
-    /// STILL get the outline. Measured on the corpus: the outline is a tighter
-    /// bound than the cap (median 15,456 chars against 30,000), it is re-derived
-    /// into the prefix of every later request, and turning it off for a capped
-    /// body costs ~49,539 chars per rolling request against the ~131 the cap
-    /// saves at append time — a 388x net loss from one ordering decision
-    /// (`docs/analysis/tool-caps-r27.md` §4).
-    ///
-    /// The markers change, though: on a capped body they may no longer name a
-    /// `read_file offset/limit` window, because the line numbers behind it are
-    /// computed from positions inside a body whose middle is gone.
-    #[test]
-    fn a_capped_body_still_outlines_but_stops_naming_reread_windows() {
-        let content = large_rust_source();
-        let capped = crate::truncate_tool_output(
-            &read_file_envelope("/ws/big.rs", &content),
-            "read_file",
-            &crate::TruncationConfig::default(),
-        );
-        assert!(capped.was_truncated, "fixture must exercise the cap");
-
-        let out = compress_tool_output(&capped.content, "read_file", None);
-
-        assert!(
-            out.content.starts_with("[file:outline] /ws/big.rs"),
-            "a capped body must still be outlined, got: {}",
-            out.content.chars().take(120).collect::<String>()
-        );
-        assert!(
-            out.compressed_chars < OUTLINE_THRESHOLD_CHARS,
-            "the outline must stay tighter than the cap itself, got {} chars",
-            out.compressed_chars
-        );
-        assert!(
-            !out.content.contains(&format!("{} offset=", super::READ)),
-            "a capped body's line numbers are no longer the file's — a marker \
-             naming a window here would send the model to other lines"
-        );
-        assert!(
-            out.content.contains("re-read a narrower window"),
-            "so the view must point at what is still true"
-        );
-    }
-
-    #[test]
-    fn outline_markers_reconstruct_the_original_exactly() {
-        let content = large_rust_source();
-        let lines: Vec<&str> = content.lines().collect();
-        let raw = read_file_envelope("/ws/big.rs", &content);
-        let out = compress_tool_output(&raw, "read_file", None);
-        assert!(out.content.starts_with("[file:outline]"));
-
-        // Replay the outline: kept lines verbatim, each marker expanded via
-        // the read_file window it names. The result must equal the original.
-        let mut rebuilt: Vec<String> = Vec::new();
-        for line in out.content.lines().skip(1) {
-            if let Some(marker) = line.trim_start().strip_prefix('⟨') {
-                let offset: usize = marker
-                    .split("offset=")
-                    .nth(1)
-                    .and_then(|rest| rest.split(' ').next())
-                    .and_then(|n| n.parse().ok())
-                    .expect("marker carries offset");
-                let limit: usize = marker
-                    .split("limit=")
-                    .nth(1)
-                    .and_then(|rest| rest.split('⟩').next())
-                    .and_then(|n| n.parse().ok())
-                    .expect("marker carries limit");
-                // The line the read itself starts at for that offset.
-                let start = core_types::tool_input::read_start_index(offset);
-                for original in &lines[start..start + limit] {
-                    rebuilt.push((*original).to_string());
-                }
-            } else {
-                rebuilt.push(line.to_string());
-            }
-        }
-        assert_eq!(
-            rebuilt.len(),
-            lines.len(),
-            "outline + markers cover every line"
-        );
-        assert_eq!(
-            rebuilt, lines,
-            "expansion restores the original byte-for-byte"
-        );
-    }
-
-    #[test]
-    fn oversized_non_code_file_keeps_lossless_unwrap() {
-        let content = "prose paragraph without indentation\n".repeat(1_200);
-        assert!(content.chars().count() > OUTLINE_THRESHOLD_CHARS);
-        let raw = read_file_envelope("/ws/notes.md", &content);
-        let out = compress_tool_output(&raw, "read_file", None);
-        assert!(out.was_compressed);
-        assert!(
-            out.content.starts_with("[file] /ws/notes.md"),
-            "no outline for prose"
-        );
-    }
-
-    #[test]
-    fn small_code_file_is_not_outlined() {
-        let content = "pub fn tiny() {\n        let deep_body_line = 1;\n        let another = 2;\n        let third = 3;\n        let fourth = 4;\n}\n"
-            .repeat(20);
-        assert!(content.chars().count() < OUTLINE_THRESHOLD_CHARS);
-        let raw = read_file_envelope("/ws/small.rs", &content);
-        let out = compress_tool_output(&raw, "read_file", None);
-        assert!(out.was_compressed);
-        assert!(
-            out.content.starts_with("[file] /ws/small.rs"),
-            "lossless unwrap only"
-        );
-        assert!(out.content.contains("deep_body_line"));
-    }
-
-    #[test]
-    fn outline_respects_windowed_reads() {
-        // A read with offset: marker line numbers must be absolute, not
-        // window-relative. Window starts at line 101 (offset=100).
-        let content = large_rust_source();
-        let window: Vec<&str> = content.lines().skip(100).collect();
-        let windowed = window.join("\n");
-        let raw = serde_json::to_string_pretty(&ReadFileOutput {
-            kind: "text".to_string(),
-            file: TextFilePayload {
-                file_path: "/ws/big.rs".to_string(),
-                content: windowed,
-                num_lines: window.len(),
-                start_line: 101,
-                total_lines: content.lines().count(),
-                notice: None,
-                content_truncated: false,
-                original_content_chars: None,
-                neighbours: Vec::new(),
-            },
-        })
-        .unwrap();
-        let out = compress_tool_output(&raw, "read_file", None);
-        assert!(out.content.starts_with("[file:outline]"));
-        let first_marker_offset: usize = out
-            .content
-            .split("offset=")
-            .nth(1)
-            .and_then(|rest| rest.split(' ').next())
-            .and_then(|n| n.parse().ok())
-            .expect("has marker");
-        assert!(
-            first_marker_offset >= 100,
-            "offsets are absolute file positions, got {first_marker_offset}"
-        );
-    }
-
     // --- guarantees ---
 
     #[test]
@@ -3052,14 +2540,14 @@ mod tests {
             "verificationNudgeNeeded": null,
         });
         let raw = pretty(&value);
-        let wire = wire_tool_output(&raw, "TodoWrite", false, WireRewrite::Full);
+        let wire = wire_tool_output(&raw, "TodoWrite", false);
         assert!(wire.len() < raw.len() && !wire.contains('\n'), "{wire}");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&wire).expect("still one JSON document"),
             value
         );
         assert!(wire.contains("map the  wing"), "a space inside a value is the value's: {wire}");
-        assert_eq!(wire_tool_output(&raw, "mcp__files__read", false, WireRewrite::Full), raw);
+        assert_eq!(wire_tool_output(&raw, "mcp__files__read", false), raw);
     }
 
     /// The rewrite is the wire's alone. Dispatch keeps an artifact of whatever
@@ -3101,7 +2589,7 @@ mod tests {
             }],
             "unknown": [{"asked": "plane-report", "suggestions": ["plain-report"]}],
         }));
-        let wired = wire_tool_output(&raw, "CapabilityInvoke", false, WireRewrite::Lossless);
+        let wired = wire_tool_output(&raw, "CapabilityInvoke", false);
         assert!(
             wired.starts_with(
                 "[skills] · 1 loaded\n[skill] plain-report · /Users/dev/.zo/skills/plain-report/SKILL.md · global-zo\n---\nname: plain-report\n"
@@ -3140,7 +2628,7 @@ mod tests {
             "others": ["frontend-design", "ui-ux-pro-max"],
             "note": "word match only",
         }));
-        let wired = wire_tool_output(&raw, "CapabilityInvoke", false, WireRewrite::Lossless);
+        let wired = wire_tool_output(&raw, "CapabilityInvoke", false);
         assert!(
             wired.starts_with("[skills] ranked by fallback · judgment off · 32 installed · 1 loaded\n"),
             "{wired}"
@@ -3178,7 +2666,7 @@ mod tests {
             ],
             "others": ["computer-use"],
         }));
-        let wired = wire_tool_output(&raw, "CapabilityInvoke", false, WireRewrite::Lossless);
+        let wired = wire_tool_output(&raw, "CapabilityInvoke", false);
         assert!(wired.starts_with("[skills] ranked by fallback · judgment off · 32 installed · 1 loaded\n"), "{wired}");
         assert!(
             wired.contains(
@@ -3202,7 +2690,7 @@ mod tests {
             "origin": "global-zo",
             "prompt": body,
         }));
-        let wired = wire_tool_output(&raw, "Skill", false, WireRewrite::Full);
+        let wired = wire_tool_output(&raw, "Skill", false);
         assert_eq!(
             wired,
             format!(
@@ -3222,7 +2710,7 @@ mod tests {
             "origin": "global-zo",
             "prompt": skill_body("plain-report", ">-\n  Write a report\n  a person can read."),
         }));
-        let wired = wire_tool_output(&raw, "Skill", false, WireRewrite::Full);
+        let wired = wire_tool_output(&raw, "Skill", false);
         assert!(wired.starts_with("[skill] plain-report"), "{wired}");
         assert!(!wired.contains("[description]"), "{wired}");
     }
@@ -3238,13 +2726,13 @@ mod tests {
             "prompt": "# Second brain\n",
             "signature": "a field added later",
         }));
-        assert_eq!(wire_tool_output(&raw, "Skill", false, WireRewrite::Full), raw);
+        assert_eq!(wire_tool_output(&raw, "Skill", false), raw);
 
         let listed = pretty(&serde_json::json!({
             "skills": [{"skill": "a", "path": "/p", "origin": "o", "prompt": "# a\n", "license": "MIT"}],
         }));
         assert_eq!(
-            wire_tool_output(&listed, "CapabilityInvoke", false, WireRewrite::Full),
+            wire_tool_output(&listed, "CapabilityInvoke", false),
             listed
         );
     }
@@ -3257,17 +2745,17 @@ mod tests {
             "status": "running",
             "note": "the prompt named the skill to use",
         }));
-        assert_eq!(wire_tool_output(&agent, "Agent", false, WireRewrite::Full), agent);
+        assert_eq!(wire_tool_output(&agent, "Agent", false), agent);
         let cut = "{\n  \"skills\": [\n    {\n      \"skill\": \"a\",\n      \"prompt\": \"# a\\n cut here";
         assert_eq!(
-            wire_tool_output(cut, "CapabilityInvoke", false, WireRewrite::Full),
+            wire_tool_output(cut, "CapabilityInvoke", false),
             cut,
             "an envelope the truncation cut mid-string does not parse and is passed through"
         );
     }
 
     #[test]
-    fn built_in_receipts_lose_only_indentation_on_both_sides_of_the_cache_marker() {
+    fn built_in_receipts_lose_only_indentation() {
         for (name, receipt) in [
             ("apply_patch", serde_json::json!({
                 "summary": "Success.\nM src/lib.rs", "files": [{"kind": "update", "filePath": "src/lib.rs"}]
@@ -3286,13 +2774,11 @@ mod tests {
         ] {
             let raw = pretty(&receipt);
             let compact = receipt.to_string();
-            for rewrite in [WireRewrite::Lossless, WireRewrite::Full] {
-                assert_eq!(wire_tool_output(&raw, name, false, rewrite), compact, "{name}");
-                assert_eq!(wire_tool_output(&raw, name, true, rewrite), raw);
-                assert_eq!(wire_tool_output(&raw, "mcp__demo__read", false, rewrite), raw);
-                let cut = &raw[..raw.len() - 1];
-                assert_eq!(wire_tool_output(cut, name, false, rewrite), cut);
-            }
+            assert_eq!(wire_tool_output(&raw, name, false), compact, "{name}");
+            assert_eq!(wire_tool_output(&raw, name, true), raw);
+            assert_eq!(wire_tool_output(&raw, "mcp__demo__read", false), raw);
+            let cut = &raw[..raw.len() - 1];
+            assert_eq!(wire_tool_output(cut, name, false), cut);
             assert_eq!(compress_tool_output(&raw, name, None).content, raw);
         }
     }
@@ -3302,7 +2788,7 @@ mod tests {
     #[test]
     fn a_tool_search_result_loses_only_its_indentation() {
         let raw = "{\n  \"matches\": [\n    \"TaskOutput\"\n  ],\n  \"schemas\": [\n    {\n      \"name\": \"TaskOutput\",\n      \"description\": \"Retrieve the output:  two spaces, a \\\"quote\\\" and a \\\\ stay.\",\n      \"input_schema\": {\n        \"type\": \"object\",\n        \"required\": [\n          \"task_id\"\n        ]\n      }\n    }\n  ],\n  \"query\": \"select:TaskOutput\",\n  \"total_deferred_tools\": 408,\n  \"pending_mcp_servers\": null\n}";
-        let wired = wire_tool_output(raw, "ToolSearch", false, WireRewrite::Lossless);
+        let wired = wire_tool_output(raw, "ToolSearch", false);
         assert_eq!(
             wired,
             "{\"matches\":[\"TaskOutput\"],\"schemas\":[{\"name\":\"TaskOutput\",\"description\":\"Retrieve the output:  two spaces, a \\\"quote\\\" and a \\\\ stay.\",\"input_schema\":{\"type\":\"object\",\"required\":[\"task_id\"]}}],\"query\":\"select:TaskOutput\",\"total_deferred_tools\":408,\"pending_mcp_servers\":null}"
@@ -3312,6 +2798,6 @@ mod tests {
         assert_eq!(before, after);
         // Text that is not JSON is not a candidate.
         let prose = "No deferred tool matches   that query.";
-        assert_eq!(wire_tool_output(prose, "ToolSearch", false, WireRewrite::Full), prose);
+        assert_eq!(wire_tool_output(prose, "ToolSearch", false), prose);
     }
 }

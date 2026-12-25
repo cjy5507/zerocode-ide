@@ -27,7 +27,7 @@ use zerocode_core::jev::door::cut;
 use zerocode_core::jev::{Cap, TOOL_TEXT_GUARD_TEXT_CHAR_CAP};
 use zerocode_core::untrusted;
 
-use crate::context_compression::{wire_tool_output, WireRewrite};
+use crate::context_compression::wire_tool_output;
 use crate::persons_words::persons_words;
 use crate::session::ConversationMessage;
 use zerocode_core::jev::tool_guard::{asks_about, task_line_of};
@@ -197,16 +197,16 @@ pub fn task_line(messages: &[ConversationMessage]) -> String {
 /// The text ask for one tool's own `output`, or `None` when the text guard
 /// does not read it — an error, an empty answer, or a tool it does not name.
 ///
-/// What is asked about is what the model reads: the result as the newest one
-/// in a request is handed over ([`wire_tool_output`], lossless) — a file's
-/// lines, a shell answer's own words — and not its envelope. The envelope
+/// What is asked about is what the model reads: the result as a request hands
+/// it over ([`wire_tool_output`]) — a file's lines, a shell answer's own
+/// words — and not its envelope. The envelope
 /// holds a whole file in one JSON line, and the door withholds a whole line
 /// that may carry a credential: 20 of 64 of this repository's files asked
 /// that way reached the judgment with under 5% of the text (t-6348 replay).
 #[must_use]
 pub fn text_ask(attempt: &str, tool_use_id: &str, tool_name: &str, output: &str) -> Option<TextAsk> {
     let source = text_source_of(tool_name, output)?;
-    let read = wire_tool_output(output, tool_name, false, WireRewrite::Lossless);
+    let read = wire_tool_output(output, tool_name, false);
     (!read.trim().is_empty()).then(|| TextAsk {
         attempt: attempt.to_string(),
         owner: attempt.to_string(),

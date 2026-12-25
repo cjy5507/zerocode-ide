@@ -132,7 +132,7 @@ where
         }
         // Scan backward past any trailing `System` wire-reminder messages so
         // steering still lands on the latest settled `User`/`Tool` message
-        // (preserving reminder dedupe and keeping `newest_tool_run_start` valid).
+        // (preserving reminder dedupe).
         let append_idx = self
             .session
             .messages
