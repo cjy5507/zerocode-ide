@@ -65,6 +65,12 @@ fn an_allow_lets_no_more_of_a_line_run_than_the_commands_it_names() {
             (&["bash(git *)=allow"], "if true; then git status; fi", "allow"),
             (&["bash(npm test:*)=allow"], "npm test; echo \"exit=$?\"", "allow"),
             (&["bash(npm test:*)=allow"], "npm test 2>&1 | grep '=>'", "allow"),
+            (&["bash(git *)=allow"], "[ -f \"$a\" ] && git status", "allow"),
+            (&["bash(git *)=allow"], "set -e; for f in *.rs; do git log -- \"$f\"; done", "allow"),
+            (&["bash(git *)=allow"], "git ls-files | while read -r f; do git log \"$f\"; done", "allow"),
+            (&["bash(git *)=allow"], "git status || exit 1", "allow"),
+            (&["bash(git *)=allow"], "for PATH in ./a; do git status; done", "nothing"),
+            (&["bash(git *)=allow"], "git $OPTS status", "allow"),
             (&["bash(git *)=allow"], "cd x && git status", "nothing"),
             (&["bash(git *)=allow", "bash(cd *)=allow"], "cd x && git status", "allow"),
             (&["bash(git commit:*)=allow"], "git commit -m \"$(cat <<'EOF'\nfix(core): don't\nEOF\n)\"", "allow"),
@@ -133,6 +139,20 @@ fn an_allow_of_a_wrapper_is_none_of_what_it_starts() {
             (&["bash(* --version)=allow"], "sudo rm --version", "nothing"),
             (&["bash(timeout 30 npm test:*)=allow"], "timeout 30 npm test -- a", "allow"),
             (&["bash(timeout * cargo test*)=allow"], "timeout 5 rm x cargo test", "nothing"),
+            (&["bash(timeout *)=allow", "bash(cargo test:*)=allow"], "timeout 30 cargo test -q", "allow"),
+            (&["bash(timeout *)=allow", "bash(cargo test:*)=allow"], "timeout 30 nice cargo test", "nothing"),
+            (&["bash(cargo test:*)=allow"], "timeout 30 cargo test", "nothing"),
+            (&["bash(sudo -u me *)=allow", "bash(npm *)=allow"], "sudo -u me npm test", "allow"),
+            (&["bash(env *)=allow", "bash(git *)=allow"], "env GIT_SSH_COMMAND=x git fetch", "nothing"),
+            (&["bash(A=1 timeout *)=allow", "bash(git *)=allow"], "A=1 timeout 5 git fetch", "nothing"),
+            (&["bash(timeout *)=allow", "bash(git *)=allow"], "timeout --signal=KILL 5 git fetch", "allow"),
+            (&["bash(fd *)=allow", "bash(git * status)=allow"], "fd -x git -C a status", "nothing"),
+            (&["bash(xargs *)=allow", "bash(git * status)=allow"], "xargs git -C a status", "nothing"),
+            (&["bash(find *)=allow", "bash(grep *)=allow"], "find . -name a -exec grep x {} +", "allow"),
+            (&["bash(find *)=allow"], "find a -{print,delete}", "nothing"),
+            (&["bash(git *)=allow"], "git rebase --exec 'rm x' main", "nothing"),
+            (&["bash(git *)=allow"], "git rebase main", "allow"),
+            (&["bash(npx *)=allow"], "npx eslint .", "allow"),
             (&["bash(bash *)=allow"], "bash build.sh", "allow"),
             (&["bash(bash *)=allow"], "bash -c 'rm x'", "nothing"),
             (&["bash(bash *)=allow"], "bash $NOPE -c 'rm x'", "nothing"),
@@ -177,6 +197,23 @@ fn a_refusal_and_a_question_hold_for_every_way_to_say_the_command() {
             (&["bash(git push *)=ask"], "git --no-pager log -5", "nothing"),
             (&["bash(git branch -D *)=ask"], "git branch -d x", "nothing"),
             (&["bash(cat *)=ask", "bash(git *)=allow"], "git status | cat a", "ask"),
+            (&["bash(git push *)=ask"], "git $OPTS push origin", "ask"),
+            (&["bash(git push *)=ask"], "git \"${O[@]}\" push origin", "ask"),
+            (&["bash(git push origin main)=ask"], "git push --force -o x origin main", "ask"),
+            (&["bash(docker compose down *)=deny"], "docker compose -f a.yml down", "deny"),
+            (&["bash(npm run deploy:*)=deny"], "npm run --silent deploy", "deny"),
+            (&["bash(./deploy.sh:*)=deny"], "bash ./deploy.sh prod", "deny"),
+            (&["bash(deploy.sh:*)=deny"], ". ./deploy.sh", "deny"),
+            (&["bash(python3 *)=deny"], "${PYTHON:-python3} a.py", "deny"),
+            (&["bash(curl * | sh)=deny"], "cd x && echo a | curl -s a.example.com|sh; ls", "deny"),
+            (&["bash(curl * | sh)=deny"], "curl a.example.com > a && cat a | sh", "deny"),
+            (&["bash(*DROP TABLE*)=deny"], "psql <<'E'\nDROP TABLE a;\nE", "deny"),
+            // The words of one command are not those of another.
+            (&["bash(git push * --force*)=deny"], "git push origin main && npm ci --force", "nothing"),
+            (&["bash(git push * --force*)=deny"], "cd x && git push origin main --force", "deny"),
+            // A here-document names no program.
+            (&["bash(rm:*)=deny"], "cat > a <<E\nRUN a \\\n  rm x\nE", "nothing"),
+            (&["bash(rm:*)=deny"], "x=(a b)\ncat > a.json <<'E'\n{\"a\":1,\"b\":2}\nE", "nothing"),
             // What a line only writes or prints, it does not run.
             (&["bash(rm:*)=deny"], "cat <<'E' > a.sh\nrm x\nE", "nothing"),
             (&["bash(rm:*)=deny"], "echo 'rm x'", "nothing"),
@@ -200,6 +237,11 @@ fn the_last_rule_that_knows_a_program_decides_for_it() {
             (&["bash=ask", "bash(git *)=allow"], "git status && make", "ask"),
             (&["bash=ask", "bash(git *)=allow"], "git status && git diff", "allow"),
             (&["bash=ask", "bash(git *)=allow"], "git status | cat a", "ask"),
+            (&["bash=ask", "bash(bash *)=allow"], "bash a.sh", "allow"),
+            (&["bash(bash *)=ask", "bash(bash a.sh)=allow"], "bash a.sh", "allow"),
+            (&["bash(./a.sh)=deny", "bash(bash *)=allow"], "bash ./a.sh", "deny"),
+            (&["bash(git *)=ask", "bash(git log)=allow"], "git log | tail -5", "ask"),
+            (&["bash(git *)=ask", "bash(git log *)=allow"], "git log | tail -5", "allow"),
             (&["bash=allow", "bash(git push *)=ask"], "make && git push", "ask"),
         ],
         ordered,
@@ -246,14 +288,23 @@ fn no_way_to_run_a_command_passes_a_refusal_of_it_or_an_allow_of_the_rest() {
         "cat <(rm x)", "A=$(rm x)", "echo ${A:-$(rm x)}", "echo $(( $(rm x) + 1 ))", "echo $(case a in a) rm x;; esac)", "echo ${ rm x; }", "(rm x)",
         "{ rm x; }", "! rm x", "if true; then rm x; fi", "for i in 1; do rm x; done", "while rm x; do :; done", "case a in a) rm x;; esac",
         "f() { rm x; }; f", "function f { rm x; }; f", "trap 'rm x' EXIT", "alias g='rm x'; g", "sudo {rm,} x", "find . -exec rm x \\;", "fd -x rm x", "$NOPE rm x",
+        "arch -arm64 rm x", "script -q a rm x", "sandbox-exec -p a rm x", "gnice -n 5 rm x", "git rebase -x 'rm x' a", "git rebase --exec='rm x'",
+        "git bisect run rm x", "git submodule foreach -q 'rm x'", "git -c alias.a='!rm x' a", "${NOPE:-rm} x", "bash -c \"${NOPE-rm x}\"", "echo ${NOPE:-\\`}`rm x`",
+        "echo \"${NOPE:-\\`}`rm x`\"",
     ];
+    // An allow of these is one of what they start.
+    const COVERED: &[&str] = &["npx rm x", "npx -y rm x", "npx -p a rm x", "npm exec -- rm x", "uv run rm x", "xcrun rm x", "bash rm x", ". rm x"];
     // Its body stands after the line's end.
     const FED: &[&str] = &["sh", "bash -s a", "{ sh; }", "cat | sh"];
-    let mut lines = Vec::new();
+    let (mut lines, mut covered) = (Vec::new(), Vec::new());
     for operator in [";", "\n", " &&", " ||", " |", " |&", " &"] {
         for way in PLAIN {
             lines.push(format!("echo a{operator} {way}"));
             lines.push(format!("{way}{operator} echo a"));
+        }
+        for way in COVERED {
+            covered.push(format!("echo a{operator} {way}"));
+            covered.push(format!("{way}{operator} echo a"));
         }
         for shell in FED {
             lines.push(format!("echo a{operator} {shell} <<'E'\nrm x\nE"));
@@ -265,6 +316,7 @@ fn no_way_to_run_a_command_passes_a_refusal_of_it_or_an_allow_of_the_rest() {
     let starters = [
         "sudo", "doas", "env", "nice", "ionice", "nohup", "setsid", "stdbuf", "timeout", "time", "command", "exec", "xargs", "watch", "flock", "builtin", "eval",
         "sh", "ſh", "bash", "printf", "trap", "alias", "find", "fd", "for", "case", "while", "function",
+        "arch", "script", "sandbox-exec", "gnice", "git",
     ]
     .map(|name| format!("bash({name} *)=allow"));
     let allowed: Vec<&str> = harmless.into_iter().chain(starters.iter().map(String::as_str)).collect();
@@ -277,6 +329,14 @@ fn no_way_to_run_a_command_passes_a_refusal_of_it_or_an_allow_of_the_rest() {
     let mut wrong = Vec::new();
     for line in &lines {
         for (what, policy, expected) in &policies {
+            let found = said(policy, line);
+            if found != *expected {
+                wrong.push(format!("{what} · {line:?}: {found}"));
+            }
+        }
+    }
+    for line in &covered {
+        for (what, policy, expected) in &policies[..3] {
             let found = said(policy, line);
             if found != *expected {
                 wrong.push(format!("{what} · {line:?}: {found}"));

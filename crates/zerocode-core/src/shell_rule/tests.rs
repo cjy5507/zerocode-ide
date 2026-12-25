@@ -233,6 +233,8 @@ fn an_unquoted_here_document_line_ending_in_a_backslash_is_not_proven() {
         !proven_read_only("cat <<EOF\nE\\\nOF\ntouch x\nEOF\n"),
         "a body line ending in a backslash was proven read-only"
     );
+    assert!(!proven_read_only("cat <<EOF\nx \\\nEOF\necho '$(touch x)'"));
+    assert!(proven_read_only("cat <<EOF\nx \\\ny\nEOF\n"));
     assert!(proven_read_only("cat <<'EOF'\nE\\\nOF\nEOF"));
 }
 

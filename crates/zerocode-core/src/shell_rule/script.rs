@@ -99,6 +99,9 @@ pub(crate) struct Word {
     /// here: a `$'…'` escape past `\n`, `\t` and the quotes (`$'\x2d'` runs
     /// as `-`), or a `$"…"` the locale may translate.
     pub(crate) unread: bool,
+    /// What it holds in the place of a parameter that is not set, and where in
+    /// `text` that stands: `rm` for `${X:-rm}`.
+    pub(crate) defaults: Vec<(usize, String)>,
     /// It begins with a `$` or a backtick, in double quotes or not.
     pub(crate) filled_first: bool,
     /// Where it stands, in characters of the text its reader read — the
@@ -128,6 +131,18 @@ impl Word {
             "."
         };
         format!("{folder}{}", self.text)
+    }
+}
+
+impl Word {
+    /// Its letters when none of its parameters is set.
+    pub(crate) fn by_default(&self) -> String {
+        let mut text = self.letters();
+        let more = text.len() - self.text.len();
+        for (at, value) in self.defaults.iter().rev() {
+            text.insert_str(at + more, value);
+        }
+        text
     }
 }
 
@@ -581,6 +596,10 @@ impl Reader<'_> {
             self.unsure |= doc.opened < self.lines_end;
             let mut body = String::new();
             let mut ended = false;
+            // The shell joins a line of an unquoted body that ends in a
+            // backslash to the next before it compares it with the end word:
+            // `E\` and `OF` end at `EOF`, and `x \` and `EOF` do not.
+            let mut joined: Option<String> = None;
             while self.peek().is_some() {
                 let start = self.at;
                 while self.peek().is_some_and(|c| c != '\n') {
@@ -599,14 +618,18 @@ impl Reader<'_> {
                 } else {
                     line.as_str()
                 };
+                let apart = joined.is_some();
+                let whole = joined.take().unwrap_or_default() + compared;
+                self.unsure |= apart && (compared == doc.delimiter || whole == doc.delimiter);
                 if compared == doc.delimiter {
                     ended = true;
                     break;
                 }
-                // An unquoted body's line that ends in a backslash is joined
-                // to the next before the shell compares it with the end word:
-                // `E\` and `OF` end at `EOF`.
-                self.unsure |= !doc.quoted && line.ends_with('\\');
+                if let Some(start) = whole.strip_suffix('\\').filter(|_| !doc.quoted) {
+                    // Only the start of an end word can still become one.
+                    let can = doc.delimiter.starts_with(start);
+                    joined = Some(if can { start } else { "\n" }.to_string());
+                }
                 body.push_str(&line);
                 body.push('\n');
             }
@@ -835,7 +858,13 @@ impl Reader<'_> {
                 word.subs.append(&mut inside.subs);
                 word.params.append(&mut inside.params);
                 word.arithmetic |= inside.arithmetic;
-                word.params.push(parameter_name(&name));
+                let parameter = parameter_name(&name);
+                let after = name.strip_prefix(parameter.as_str()).unwrap_or_default();
+                let value = after.strip_prefix(':').unwrap_or(after);
+                if let Some(value) = value.strip_prefix(['-', '=']) {
+                    word.defaults.push((word.text.len(), value.to_string()));
+                }
+                word.params.push(parameter);
             }
             Some('\'') if place == Place::Bare => {
                 self.at += 1;
@@ -925,6 +954,10 @@ impl Reader<'_> {
                     self.unsure |= matches!(c, '\'' | '"' | '\\')
                         || (matches!(c, '<' | '>') && self.peek() == Some('('));
                     letters.push(c);
+                    // Escaped, it opens nothing.
+                    if c == '\\' && matches!(self.peek(), Some('`' | '$' | '"' | '\\')) {
+                        self.at += 1;
+                    }
                 }
             }
         }

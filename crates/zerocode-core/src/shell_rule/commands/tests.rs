@@ -8,7 +8,7 @@ fn told(line: &str) -> Vec<String> {
     commands_read(line)
         .into_iter()
         .map(|command| {
-            let runs: Vec<String> = command.runs.iter().map(|run| run.join(" ")).collect();
+            let runs: Vec<String> = command.runs.iter().map(|run| run.words.join(" ")).collect();
             format!(
                 "{}{}{}{} [{}]",
                 command.typed,
@@ -84,7 +84,7 @@ fn what_starts_a_program_is_told_with_it() {
         ("bash build.sh", &["bash build.sh + [bash build.sh]"]),
         (
             "find . -name a -exec rm x ;",
-            &["find . -name a -exec rm x + [rm x | find . -name a -exec rm x]"],
+            &["find . -name a -exec rm x + [find . -name a -exec rm x | rm x]"],
         ),
         ("command -v git", &["command -v git + [command -v git]"]),
     ] {
@@ -128,6 +128,13 @@ fn a_command_that_hands_a_shell_a_script_is_never_plain_and_tells_what_it_runs()
             &["alias g='rm x' h [alias g=rm x h | rm x]"],
         ),
         ("find . -delete", &["find . -delete [find . -delete]"]),
+        (
+            "git -c alias.a='!rm x' submodule foreach -q 'rm y'",
+            &[
+                "git -c alias.a='!rm x' submodule foreach -q 'rm y' [git -c alias.a=!rm x submodule foreach -q rm y | rm x | -q rm y | rm y]",
+            ],
+        ),
+        ("git clean -x a", &["git clean -x a + [git clean -x a]"]),
     ] {
         assert_eq!(told(line), commands, "{line}");
     }
@@ -140,6 +147,28 @@ fn a_command_that_hands_a_shell_a_script_is_never_plain_and_tells_what_it_runs()
         assert!(commands_read(line)[0].more, "{line}: {:?}", told(line));
     }
     assert!(!commands_read("xargs -I{} rm {}")[0].more);
+}
+
+#[test]
+fn what_an_allow_covers_is_told_apart() {
+    for (line, also) in [
+        ("bash ./a.sh b", &["./a.sh b"][..]),
+        (". a.sh", &["a.sh"]),
+        ("npx -y rm x", &["rm x", "x"]),
+        ("npx -p a rm x", &["a rm x", "rm x"]),
+        ("npm exec -- rm x", &["rm x"]),
+        ("npm run a", &[]),
+        ("echo ${X:-rm} a${Y=b}c", &["echo rm abc"]),
+        ("echo ${X:+a}", &[]),
+    ] {
+        let read = commands_read(line);
+        let told: Vec<String> = read[0].also.iter().map(|words| words.join(" ")).collect();
+        assert_eq!(told, also, "{line}");
+    }
+    assert_eq!(
+        commands_read("a | b | c")[2].seen_as,
+        ["a | b | c", "b | c"]
+    );
 }
 
 fn quoted(text: &str) -> String {
@@ -256,11 +285,53 @@ fn a_line_the_shells_may_read_apart_has_nothing_plain_and_nothing_that_reads() {
 }
 
 #[test]
-fn an_echo_of_letters_reads_and_a_cd_does_not() {
-    for line in ["echo \"---\"", "echo \"exit=$?\"", "echo -n a", "echo"] {
-        assert!(commands_read(line)[0].reads, "{line}");
+fn what_shows_or_tests_reads_and_what_changes_the_shell_does_not() {
+    for line in [
+        "echo \"---\"",
+        "echo \"exit=$?\"",
+        "echo -n a",
+        "echo",
+        "echo $X ${X:-a} ${X%/*} $(ls)",
+        "[ -f a ]",
+        "[ \"$a\" = \"$b\" ]",
+        "[ -n \"$a\" -a \"$b\" ]",
+        "test -d \"$HOME/x\"",
+        "[[ $a == *.rs ]]",
+        "set -euo pipefail",
+        "exit 1",
+        ": x",
+        "for f in a $(ls) \"$x\"",
+        "read -r line",
+    ] {
+        assert!(commands_read(line).last().unwrap().reads, "{line}");
     }
-    for line in ["echo $X", "echo $(ls)", "cd x", "A=1 echo x", "make"] {
+    for line in [
+        "cd x",
+        "A=1 echo x",
+        "make",
+        "echo ${X:=a}",
+        "echo ${X=a}",
+        "echo ${X@P}",
+        "echo ${a[$X]}",
+        "echo ${!X}",
+        "echo $((X))",
+        "echo ${X:a}",
+        "echo x > a",
+        "[ -v 'a[$(rm x)]' ]",
+        "[ $a ]",
+        "[ \"$a\"$b ]",
+        "[ \"$a\" \"$b\" ]",
+        "[ \"$a\" 'a[$(rm x)]' ]",
+        "[[ $a -eq 0 ]]",
+        "set -- a",
+        "set -$X",
+        "set -k",
+        "for PATH in ./a",
+        "for f",
+        "read PATH",
+        "read -a a",
+        "read $X",
+    ] {
         assert!(!commands_read(line).last().unwrap().reads, "{line}");
     }
 }
@@ -269,5 +340,12 @@ fn an_echo_of_letters_reads_and_a_cd_does_not() {
 fn thousands_of_wrappers_are_cut_short_and_say_so() {
     let read = commands_read(&format!("{}rm x", "env ".repeat(20_000)));
     assert!(read[0].more && !read[0].plain);
-    assert!(read[0].runs.iter().map(Vec::len).sum::<usize>() < 2 * MOST_LETTERS);
+    assert!(
+        read[0]
+            .runs
+            .iter()
+            .map(|run| run.words.len())
+            .sum::<usize>()
+            < 2 * MOST_LETTERS
+    );
 }

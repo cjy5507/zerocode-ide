@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use glob::Pattern;
 use serde_json::Value;
-use zerocode_core::shell_rule::commands::{commands_read, CommandRead};
+use zerocode_core::shell_rule::commands::{commands_read, CommandRead, Run};
 
 use super::{contains_glob_meta, is_literal_rule_content, tool_key, About, Act, ActName, Folders, PermissionRuleMatcher, POWERSHELL_TOOL};
 use crate::kill_guard::powershell;
@@ -15,8 +15,8 @@ use core_types::tool_names::CoreTool;
 
 mod files;
 
-/// How many letters the spellings of one program may come to. Chosen, not
-/// measured: past it a program stands behind thousands of options.
+/// How many letters the spellings of the programs of a line may come to. Chosen,
+/// not measured: past it one stands behind thousands of options.
 const MOST_LETTERS: usize = 1 << 20;
 
 /// What a rule that names a command says beside its text.
@@ -25,8 +25,12 @@ pub(super) struct Named {
     /// The rule with the name of its program as [`folded`] has it, for a refusal
     /// or a question.
     folded: PermissionRuleMatcher,
-    /// How many programs its words name before its first wildcard, one at
-    /// least: an allow of `sudo *` lets `sudo` run and not what it starts.
+    /// It may mean more than one command with its words: it holds an operator,
+    /// or begins with a wildcard.
+    wide: bool,
+    /// How many programs its words name before its first wildcard: an allow of
+    /// `sudo *` lets `sudo` run and not what it starts. One that begins with a
+    /// wildcard names none, and lets a program run that starts no other.
     programs: usize,
 }
 
@@ -36,12 +40,18 @@ pub(super) struct Ran {
     line: Rc<str>,
     /// Its command as typed.
     typed: Rc<str>,
+    /// What else a rule that may mean more than one command is held against.
+    seen_as: Rc<[String]>,
     /// Every way to say what it runs.
     spelled: Vec<String>,
     /// Whether a pattern may allow the command.
     plain: bool,
-    /// How many programs the command runs.
-    programs: usize,
+    /// What a pattern has to say to allow the programs of the command: all of it
+    /// for the first, and for each behind that its own part, empty when the
+    /// command changes what that part does.
+    parts: Rc<[String]>,
+    /// Which of them it is.
+    at: usize,
     /// The command may run more than was read.
     more: bool,
 }
@@ -61,27 +71,53 @@ pub(super) fn programs_run<'a>(tool_name: &str, arguments: &Value, folders: Opti
     let line: Rc<str> = line.into();
     let mut files = folders.map(|folders| files::Files::of(&line, folders));
     let mut acts = Vec::new();
-    for CommandRead { typed, plain, reads, mut runs, from, into, more } in commands {
-        let typed: Rc<str> = typed.into();
-        let programs = runs.len();
+    let mut room = MOST_LETTERS;
+    for CommandRead { typed, plain, reads, mut runs, also, seen_as, from, into, more } in commands {
+        let parts: Rc<[String]> = parts(&typed, &runs).into();
+        let (typed, seen_as): (Rc<str>, Rc<[String]>) = (typed.into(), seen_as.into());
         if runs.is_empty() {
-            runs.push(Vec::new());
+            runs.push(Run::default());
         }
         let mut redirected = files.as_ref().map(|files| files.redirected(&from, &into)).unwrap_or_default();
-        for run in runs {
-            let spelled = spellings(&run);
-            let more = more || spelled.is_none();
-            let ran = Rc::new(Ran { line: line.clone(), typed: typed.clone(), spelled: spelled.unwrap_or_default(), plain, programs, more });
+        let mut add = |ran: Ran, words: &[String], reads: bool, grants: bool| {
+            let ran = Rc::new(ran);
             let act = |shown: String, file: Vec<ActName<'a>>| {
-                let program = ActName { tool: tool.clone(), about: About::default(), grants: true, by_path: false, ran: Some(ran.clone()) };
+                let program = ActName { tool: tool.clone(), about: About::default(), grants, by_path: !grants, ran: Some(ran.clone()) };
                 Act { shown, names: std::iter::once(program).chain(file).collect(), reads }
             };
             acts.push(act(tool_name.to_string(), Vec::new()));
-            redirected.extend(files.as_mut().map(|files| files.named_by(&run)).unwrap_or_default());
+            redirected.extend(files.as_mut().map(|files| files.named_by(words)).unwrap_or_default());
             acts.extend(redirected.drain(..).map(|(path, file)| act(format!("{tool_name} on {path}"), file)));
+        };
+        for (at, Run { words, .. }) in runs.iter().enumerate() {
+            let spelled = spellings(words, &mut room);
+            let more = more || spelled.is_none();
+            let (line, typed, seen_as, parts) = (line.clone(), typed.clone(), seen_as.clone(), parts.clone());
+            add(Ran { line, typed, seen_as, spelled: spelled.unwrap_or_default(), plain, parts, at, more }, words, reads, true);
+        }
+        // An allow of the command covers these: they only have to be refused by
+        // no rule that names them.
+        for words in &also {
+            let spelled = spellings(words, &mut room);
+            let text: Rc<str> = words.join(" ").into();
+            let (more, spelled) = (spelled.is_none(), spelled.unwrap_or_default());
+            add(Ran { line: text.clone(), typed: text, seen_as: Rc::default(), spelled, plain: false, parts: Rc::default(), at: 0, more }, words, true, false);
         }
     }
     acts
+}
+
+/// What a pattern has to say to allow each of `runs`, the programs of a command
+/// that is `typed`. One behind a wrapper goes by its own part as well: allows of
+/// `timeout *` and of `cargo test *` let `timeout 30 cargo test` run. It has none
+/// where what stands before it sets a variable for it, or adds words to it.
+fn parts(typed: &str, runs: &[Run]) -> Vec<String> {
+    let before = runs.first().zip(runs.last()).map(|(first, last)| &first.words[..first.words.len().saturating_sub(last.words.len())]);
+    let changed = runs.first().is_some_and(|first| first.typed != typed)
+        || before.unwrap_or_default().iter().any(|word| word.contains('=') && !word.starts_with('-'))
+        || runs.iter().any(|run| run.words.first().is_some_and(|word| ["xargs", "fd", "fdfind"].contains(&program(word).as_str())));
+    let own = runs.iter().skip(1).map(|run| if changed { String::new() } else { run.typed.clone() });
+    std::iter::once(typed.to_string()).chain(own).collect()
 }
 
 /// A `PowerShell` line, one command: a pattern may allow it only when nothing in
@@ -93,14 +129,15 @@ fn of_powershell(line: &str) -> Vec<CommandRead> {
     let plain = !line.contains(|c: char| ";&|<>`$(){}\r\n".contains(c));
     let runs = powershell::programs(line);
     // `> file`, `2>> file`, `>file`.
-    let written = |run: &Vec<String>| {
+    let written = |run: &[String]| {
         let target = |at: usize| {
             let file = run[at].trim_start_matches(|c: char| c.is_ascii_digit() || c == '*').strip_prefix('>')?.trim_start_matches('>');
             if file.is_empty() { run.get(at + 1).cloned() } else { Some(file.to_string()) }
         };
         (0..run.len()).filter_map(target).collect::<Vec<_>>()
     };
-    let into = runs.iter().flat_map(written).collect();
+    let into = runs.iter().flat_map(|run| written(run)).collect();
+    let runs = runs.into_iter().map(|words| Run { words, typed: String::new() }).collect();
     vec![CommandRead { typed: line.to_string(), plain, runs, into, ..CommandRead::default() }]
 }
 
@@ -118,32 +155,45 @@ fn folded(word: &str) -> String {
 }
 
 /// What `run` runs, in every way a rule may say it: the program as written and
-/// by its name, and with the options before its first argument left out, one
-/// after the other, each with the word that may be its value. `git -C . push x`
-/// is `git push x` as well. `None` when they are too many to tell.
-fn spellings(run: &[String]) -> Option<Vec<String>> {
+/// by its name, and without the options before its first argument and behind it,
+/// one after the other, each with the word that may be its value. `git -C . push
+/// --force x` is `git push x` as well. `None` when they come to more letters than
+/// there is `room` for.
+fn spellings(run: &[String], room: &mut usize) -> Option<Vec<String>> {
     let Some((word, args)) = run.split_first() else {
         return Some(Vec::new());
     };
-    let option = |at: usize| args.get(at).map(|arg| arg.starts_with(['-', '+']));
-    let mut starts = vec![0];
-    let mut at = 0;
-    while option(at) == Some(true) {
-        at += 1;
-        starts.push(at);
-        if option(at) == Some(false) {
+    // One filled in at run time may be an option, or nothing.
+    let option = |at: usize| args.get(at).map(|arg| arg.is_empty() || arg.starts_with(['-', '+']));
+    let without_options = |mut at: usize| {
+        let mut starts = vec![at];
+        while option(at) == Some(true) {
             at += 1;
             starts.push(at);
+            if option(at) == Some(false) {
+                at += 1;
+                starts.push(at);
+            }
+        }
+        starts
+    };
+    let name = program(word);
+    let names: Vec<&str> = std::iter::once(word.as_str()).chain((name != *word).then_some(name.as_str())).collect();
+    let mut spelled = Vec::new();
+    for from in without_options(0) {
+        // All of the rest, or its first word and what stands behind the options
+        // after that.
+        let behind = if option(from) == Some(false) { without_options(from + 1) } else { Vec::new() };
+        let shorter = behind.into_iter().skip(1).map(|behind| [&args[from..=from], &args[behind..]].concat());
+        for rest in std::iter::once(args[from..].to_vec()).chain(shorter) {
+            let rest: String = rest.iter().flat_map(|arg| [" ", arg.as_str()]).collect();
+            for name in &names {
+                *room = room.checked_sub(name.len() + rest.len())?;
+                spelled.push(format!("{name}{rest}"));
+            }
         }
     }
-    let letters: usize = run.iter().map(|word| word.len() + 1).sum();
-    if letters * starts.len() > MOST_LETTERS {
-        return None;
-    }
-    let name = program(word);
-    let names = std::iter::once(word.as_str()).chain((name != *word).then_some(name.as_str()));
-    let said = |name: &str, from: usize| [&[name.to_string()], &args[from..]].concat().join(" ");
-    Some(names.flat_map(|name| starts.iter().map(move |from| said(name, *from))).collect())
+    Some(spelled)
 }
 
 impl Named {
@@ -160,37 +210,44 @@ impl Named {
         let (program, rest) = text.split_at(text.find(char::is_whitespace).unwrap_or(text.len()));
         let said = folded(program) + rest;
         let fixed = if prefix { text } else { &text[..text.find(['*', '?', '[']).unwrap_or(text.len())] };
-        let programs = commands_read(fixed).iter().map(|command| command.runs.len()).max().unwrap_or_default().max(1);
+        let programs = commands_read(fixed).iter().map(|command| command.runs.len()).max().unwrap_or_default().max(usize::from(!fixed.is_empty()));
         let said = if prefix { said } else { one_star(said) };
         let folded = match Pattern::new(&said) {
             _ if prefix => PermissionRuleMatcher::Prefix(said),
             Ok(pattern) if contains_glob_meta(&said) => PermissionRuleMatcher::Glob(pattern),
             _ => PermissionRuleMatcher::Exact(said),
         };
-        Self { folded, programs }
+        let wide = text.starts_with(['*', '?', '[']) || text.contains(['|', '&', ';', '<', '>', '(', '`', '\n']);
+        Self { folded, wide, programs }
     }
 
     /// Whether a refusal or a question that reads as `matcher` holds for `ran`:
-    /// it may mean the line, the command or the program it runs.
+    /// it may mean the command or the program it runs, and one with an operator
+    /// the line or a part of it.
     pub(super) fn hold_back(&self, matcher: &PermissionRuleMatcher, ran: &Ran) -> bool {
-        let mut texts = [&*ran.line, &*ran.typed].into_iter().chain(ran.spelled.iter().map(String::as_str));
+        let wide = self.wide || matches!(matcher, PermissionRuleMatcher::Exact(_));
+        let more = wide.then(|| std::iter::once(&*ran.line).chain(ran.seen_as.iter().map(String::as_str)));
+        let mut texts = std::iter::once(&*ran.typed).chain(ran.spelled.iter().map(String::as_str)).chain(more.into_iter().flatten());
         ran.more || texts.any(|text| meets(matcher, text) || meets(&self.folded, text))
     }
 
     /// Whether an allow that reads as `matcher` lets `ran` run. A text allows the
-    /// whole line it is, letter for letter, as it was approved; a pattern one
-    /// command that runs no more programs than it names.
+    /// whole line it is, letter for letter, as it was approved; a pattern as many
+    /// programs as it names, from the one on whose part it is the text of.
     pub(super) fn let_through(&self, matcher: &PermissionRuleMatcher, ran: &Ran) -> bool {
-        let one_command = ran.plain && !ran.more && ran.programs <= self.programs;
+        let part = |says: &dyn Fn(&str) -> bool| {
+            let named = if ran.parts.len() == 1 { 1 } else { self.programs.min(ran.at + 1) };
+            let mut parts = ran.parts.iter().take(ran.at + 1).rev().take(named);
+            ran.plain && !ran.more && parts.any(|part| !part.is_empty() && says(part))
+        };
         match matcher {
             PermissionRuleMatcher::Exact(text) => *text == *ran.line,
             PermissionRuleMatcher::Glob(pattern) if is_literal_rule_content(pattern.as_str()) => pattern.matches(&ran.line),
-            PermissionRuleMatcher::Prefix(start) => {
-                let ends = start.ends_with(char::is_whitespace);
-                let after = ran.typed.strip_prefix(start.as_str());
-                one_command && after.is_some_and(|after| ends || after.is_empty() || after.starts_with(char::is_whitespace))
-            }
-            matcher => one_command && meets(matcher, &ran.typed),
+            PermissionRuleMatcher::Prefix(start) => part(&|part| {
+                let after = part.strip_prefix(start.as_str());
+                after.is_some_and(|after| start.ends_with(char::is_whitespace) || after.is_empty() || after.starts_with(char::is_whitespace))
+            }),
+            matcher => part(&|part| meets(matcher, part)),
         }
     }
 }
