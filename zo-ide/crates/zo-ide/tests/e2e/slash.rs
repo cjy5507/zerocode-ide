@@ -63,6 +63,59 @@ async fn e2e_context_in_the_pipe_prints_what_fills_the_window() {
     println!("{stdout}");
 }
 
+/// A skill typed while a turn runs is opened once, when its turn comes. It was
+/// opened as it was typed, and again as the queue handed it on: the model read
+/// the skill twice, the second time with all of the first as its `ARGUMENTS`.
+/// The effort it names opens its turn, and a picture pasted into the line goes
+/// with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_skill_typed_mid_turn_reaches_the_model_once() {
+    let layout = Layout::new();
+    let skill = layout.cwd.join(".zo").join("skills").join("dual-brain");
+    fs::create_dir_all(&skill).expect("the skill folder");
+    fs::write(skill.join("SKILL.md"), "---\ndescription: two reviewers\neffort: low\n---\nReview it twice.\n")
+        .expect("the skill");
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("make the held command's folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, "Answered.\n").await.expect("start held-tool script");
+    let args = ["--model", "claude-opus-5-5", "--effort", "max", "--permission-mode", "danger-full-access"];
+    let mut run = pty(&layout, service.base_url(), &args);
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Run the held command\r").expect("send prompt");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+    let picture = layout.root.path().join("diagram.png");
+    image::RgbImage::new(1, 1).save(&picture).expect("a picture");
+    run.send(format!("/dual-brain the parser \x1b[200~{}\x1b[201~", picture.display()).as_bytes())
+        .expect("type the skill mid-turn");
+    run.wait_for("[Image #1]", TEST_TIMEOUT);
+    run.send(b"\r").expect("send the skill");
+    run.wait_for("Queued follow-up inputs", TEST_TIMEOUT);
+    fs::write(hold.join("release"), "").expect("let the held command end");
+    // The held call, the answer that ends its turn, then the skill's turn.
+    wait_for_request_count(&service, 3).await;
+    wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+    let capture = run.finish();
+
+    let request: serde_json::Value =
+        serde_json::from_str(&service.request_bodies().await[2]).expect("a request is JSON");
+    let sent = request["messages"].as_array().expect("the messages sent");
+    assert_eq!(sent.last().expect("the change of effort")["output_config"]["effort"], "low", "{request}");
+    let turn = sent.iter().rfind(|message| message["role"] == "user").expect("the skill's turn").to_string();
+    for once in [
+        "Base directory for this skill: ",
+        "Review it twice.",
+        "ARGUMENTS: the parser [Image #1]",
+        r#""type":"image""#,
+    ] {
+        assert_eq!(turn.matches(once).count(), 1, "{once:?} in {turn}");
+    }
+    let shown = history_rows_raw(&capture)
+        .iter()
+        .filter(|row| find_bytes(row, b"/dual-brain the parser").is_some())
+        .count();
+    assert_eq!(shown, 1, "the line typed is one row, shown when its turn starts");
+}
+
 /// `/plan off` does what the plan card promises (t-95970 C3). In plan mode
 /// (read-only) the model submits a plan; the card says `/plan off to
 /// approve`. Before this the TUI's own command list had no `/plan`, so the

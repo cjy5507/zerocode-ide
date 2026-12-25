@@ -15,52 +15,6 @@ use crate::picture_budget::{
 };
 use crate::{ContentBlock, ConversationMessage, MessageRole};
 
-/// Lower stored conversation messages into provider wire messages.
-///
-/// Maps every block variant, applies the shared model-facing structural
-/// compression to tool output (the stored session block keeps the original, so
-/// the TUI, persistence, and reversibility are unaffected), carries each turn's
-/// Gemini thought signature through, and drops messages that lower to no content.
-///
-/// Consecutive [`MessageRole::Tool`] messages coalesce into ONE wire `user`
-/// message. A parallel tool batch is stored as one result message per tool,
-/// but the Anthropic API requires every `tool_use` id of an assistant turn to
-/// be answered in *the single next* message — as separate messages the request
-/// only survived because the API happens to merge same-role neighbours, and
-/// anything ever slotted between two results 400s the whole turn
-/// (`tool_use ids were found without tool_result blocks immediately after`).
-/// Enforcing the invariant here, at the lowering SSOT, protects every
-/// provider and every injection feature above it. Per-block encoders
-/// (`openai_compat` emits one `role:"tool"` message per `ToolResult` block)
-/// are unaffected by the grouping.
-/// Index of the first message in the newest unbroken run of tool results.
-///
-/// Parallel tool calls come back as several adjacent `Tool` messages, and all of
-/// them belong to the turn that just ran — so freshness is a property of the
-/// trailing run, not of the single last message. Returns `messages.len()` when
-/// the conversation does not end in tool results, which leaves every historical
-/// result eligible for summarization.
-///
-/// `System` messages are transparent to the scan: the runtime persists the
-/// per-request reminder set as a trailing `System` message (see
-/// [`crate::ConversationRuntime::absorb_wire_reminders_into_session`]), so the
-/// stored tail of an in-flight turn is `[assistant, tool.., reminder]`. Without
-/// the skip, that reminder would end the trailing run at length zero and the
-/// tool results the model asked for *this turn* would be handed back elided.
-fn newest_tool_run_start(messages: &[ConversationMessage]) -> usize {
-    let mut start = messages.len();
-    for (index, message) in messages.iter().enumerate().rev() {
-        if message.role == MessageRole::System {
-            continue;
-        }
-        if message.role != MessageRole::Tool {
-            break;
-        }
-        start = index;
-    }
-    start
-}
-
 /// Whether the target provider can replay a stored reasoning block natively.
 ///
 /// Only Anthropic verifies and accepts a signed thinking block; every other
@@ -367,6 +321,24 @@ pub fn convert_messages(messages: &[ConversationMessage]) -> Vec<InputMessage> {
     convert_messages_for(messages, ReasoningReplay::Native)
 }
 
+/// Lower stored conversation messages into provider wire messages.
+///
+/// Maps every block variant, applies the shared model-facing structural
+/// compression to tool output (the stored session block keeps the original, so
+/// the TUI, persistence, and reversibility are unaffected), carries each turn's
+/// Gemini thought signature through, and drops messages that lower to no content.
+///
+/// Consecutive [`MessageRole::Tool`] messages coalesce into ONE wire `user`
+/// message. A parallel tool batch is stored as one result message per tool,
+/// but the Anthropic API requires every `tool_use` id of an assistant turn to
+/// be answered in *the single next* message — as separate messages the request
+/// only survived because the API happens to merge same-role neighbours, and
+/// anything ever slotted between two results 400s the whole turn
+/// (`tool_use ids were found without tool_result blocks immediately after`).
+/// Enforcing the invariant here, at the lowering SSOT, protects every
+/// provider and every injection feature above it. Per-block encoders
+/// (`openai_compat` emits one `role:"tool"` message per `ToolResult` block)
+/// are unaffected by the grouping.
 #[must_use]
 pub fn convert_messages_for(
     messages: &[ConversationMessage],
@@ -383,25 +355,15 @@ pub fn convert_messages_for(
     // messages that lower to no content are invisible on the wire and keep
     // the adjacency alive.
     let mut tail_is_tool_run = false;
-    // The newest tool results are the ones the model just asked for, so they
-    // reach the wire without any elision. Anything older may be summarized to
-    // protect the context budget — by then the text has already done its job.
-    let newest_tool_run_start = newest_tool_run_start(messages);
     for (index, message) in messages.iter().enumerate() {
         let role = match message.role {
             MessageRole::System | MessageRole::User | MessageRole::Tool => "user",
             MessageRole::Assistant => "assistant",
         };
-        let rewrite = if index >= newest_tool_run_start {
-            crate::context_compression::WireRewrite::Lossless
-        } else {
-            crate::context_compression::WireRewrite::Full
-        };
         let whose_reasoning = target.reasoning_of(message);
         let content = convert_blocks(
             message,
             index,
-            rewrite,
             reasoning,
             whose_reasoning,
             &mut pictures,
@@ -502,7 +464,6 @@ fn wire_text(role: MessageRole, text: &str) -> Option<InputContentBlock> {
 fn convert_blocks(
     message: &ConversationMessage,
     message_index: usize,
-    rewrite: crate::context_compression::WireRewrite,
     reasoning: ReasoningReplay,
     whose_reasoning: ReasoningOf,
     pictures: &mut PictureCursor,
@@ -588,13 +549,11 @@ fn convert_blocks(
                         images,
                     } => {
                         // Model-facing structural compression (lossless unwrap
-                        // / grouping; outline only for oversized code files).
-                        // The session block keeps the original output, so the
-                        // TUI, persistence, and reversibility are unaffected.
+                        // / grouping). The session block keeps the original
+                        // output, so the TUI, persistence, and reversibility
+                        // are unaffected.
                         let mut content = vec![ToolResultContentBlock::Text {
-                            text: crate::context_compression::wire_tool_output(
-                                output, tool_name, *is_error, rewrite,
-                            ),
+                            text: crate::context_compression::wire_tool_output(output, tool_name, *is_error),
                         }];
                         // Dimension-guard every stored image on the way to the
                         // wire (see `image_guard`): an oversized screenshot
@@ -1839,75 +1798,6 @@ mod tests {
             wire_orphans(&convert_messages(&raw)),
             vec!["toolu_raw".to_string()],
             "sealing is the session view's job, not the lowering's"
-        );
-    }
-
-    /// Freshness is a property of the trailing run of tool results, not of the
-    /// single last message.
-    ///
-    /// Parallel tool calls come back as several adjacent `Tool` messages and all
-    /// belong to the turn that just ran, so all of them must reach the model
-    /// unelided. The moment anything else follows, they are history again.
-    #[test]
-    fn newest_tool_run_covers_every_trailing_tool_message() {
-        use super::newest_tool_run_start;
-
-        let tool = |id: &str| ConversationMessage::tool_result(id, "read_file", "{}", false);
-        let user = || ConversationMessage::user_text("next");
-
-        assert_eq!(newest_tool_run_start(&[]), 0);
-        // Nothing trailing: every result is eligible for summarization.
-        assert_eq!(newest_tool_run_start(&[tool("a"), user()]), 2);
-        // One result, and it is the newest.
-        assert_eq!(newest_tool_run_start(&[user(), tool("a")]), 1);
-        // A parallel batch: the whole run is newest, not just its last member.
-        assert_eq!(
-            newest_tool_run_start(&[user(), tool("a"), tool("b"), tool("c")]),
-            1
-        );
-        // An earlier run does not join the newest one across a user turn.
-        assert_eq!(
-            newest_tool_run_start(&[tool("old"), user(), tool("a"), tool("b")]),
-            2
-        );
-    }
-
-    /// The runtime persists per-request reminders as a trailing `System`
-    /// message right after the newest tool batch, so an in-flight turn's tail
-    /// is `[.., tool.., reminder]`. The scan must treat `System` as
-    /// transparent: if the reminder ended the trailing run, the results the
-    /// model asked for *this turn* would be handed back elided.
-    #[test]
-    fn newest_tool_run_sees_through_a_trailing_reminder_message() {
-        use super::newest_tool_run_start;
-        use crate::session::MessageRole;
-        use crate::ContentBlock;
-
-        let tool = |id: &str| ConversationMessage::tool_result(id, "read_file", "{}", false);
-        let user = || ConversationMessage::user_text("next");
-        let reminder = || ConversationMessage {
-            role: MessageRole::System,
-            blocks: vec![ContentBlock::Text {
-                text: "<system-reminder>\nkeep going\n</system-reminder>".to_string(),
-            }],
-            usage: None,
-            thought_signature: None,
-            reasoning_replay: None,
-            model: None,
-            updated_at_ms: None,
-            decline: None,
-            origin: None,
-        };
-
-        // The exact request-build shape: reminder appended after the batch.
-        assert_eq!(
-            newest_tool_run_start(&[user(), tool("a"), tool("b"), reminder()]),
-            1
-        );
-        // Turn start (no trailing tools): unchanged — everything is history.
-        assert_eq!(
-            newest_tool_run_start(&[tool("a"), reminder(), user()]),
-            3
         );
     }
 

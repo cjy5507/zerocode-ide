@@ -19,10 +19,10 @@
 
 ```sh
 cd zo-ide && cargo build -p zo-ide --bin zo          # target/debug/zo
-python3 tools/step-effort-ab/run.py run --zo zo-ide/target/debug/zo --model claude-opus-5 --out /tmp/ab-opus
-python3 tools/step-effort-ab/run.py analyze --out /tmp/ab-opus
-python3 tools/step-effort-ab/run.py run --zo zo-ide/target/debug/zo --model gpt-5.6-sol --out /tmp/ab-sol --reverse
-python3 tools/step-effort-ab/run.py analyze --out /tmp/ab-sol
+python3 tools/step-effort-ab/run.py run --zo zo-ide/target/debug/zo --model acme/coder-1 --out /tmp/ab-coder
+python3 tools/step-effort-ab/run.py analyze --out /tmp/ab-coder
+python3 tools/step-effort-ab/run.py run --zo zo-ide/target/debug/zo --model acme/coder-1 --out /tmp/ab-coder-r --reverse
+python3 tools/step-effort-ab/run.py analyze --out /tmp/ab-coder-r
 ```
 
 - 인증은 zo의 것을 그대로 쓴다: Anthropic은 Claude Code 세션 자격, Google은 `zo login google`. OpenAI는 창(ZeroCode
@@ -32,10 +32,10 @@ python3 tools/step-effort-ab/run.py analyze --out /tmp/ab-sol
   `session: null`이 찍힌다 — 그 실행은 버린다. 어느 계정으로 말하는지는 `/status`의 출처 칸(IDE-managed ·
   environment · own login)이 답한다.
 - 설정 홈을 바꾸려면 `ZO_CONFIG_HOME`(원장·캐시·자격이 모두 그 아래로 간다); 하네스도 같은 변수를 읽는다.
+- 잴 수 있는 것은 사람이 붙인 연결의 모델과 이 기계의 모델뿐이다. Claude·GPT·Gemini·Grok에서는(이름에 이 말이 든
+  모델도) 낱말이 `on`이어도 조절기가 깊이를 옮기지 않고 Jev에 묻지도 않고 기록만 하므로(행의 `held: cache_prefix`)
+  두 팔이 같다.
 - `smart.jev.*` 동의가 없는 워크스페이스에서는 B팔의 Jev 물음이 `not_consented` 행으로 남고 표는 그대로 돈다.
-- 조절기는 Anthropic 와이어에서 낱말이 `on`이어도 적용하지 않는다(행의 `held: anthropic_cache_prefix`) —
-  `docs/design/zo-step-effort-governor-20260921.md` §6의 실측 때문이다. OpenAI·Google에서 켤지는 이 하네스의
-  숫자로 판정한다(OpenAI 쪽 「토큰 만료」는 t-5777에서 창 계정을 따라가며 풀렸다).
 
 ## 과업 여섯
 

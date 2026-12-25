@@ -662,7 +662,7 @@ fn skill_loads_local_skill_prompt() {
 /// like ui-ux-pro-max (44 KB) its required step from the middle.
 #[test]
 fn a_skill_chosen_by_name_comes_back_whole_to_fifty_thousand_chars() {
-    use runtime::context_compression::{wire_tool_output, WireRewrite};
+    use runtime::context_compression::wire_tool_output;
     use std::fmt::Write as _;
     let _guard = env_lock()
         .lock()
@@ -690,7 +690,7 @@ fn a_skill_chosen_by_name_comes_back_whole_to_fifty_thousand_chars() {
     let output: serde_json::Value = serde_json::from_str(&result).expect("valid json");
     assert_eq!(output["prompt"].as_str(), Some(body.as_str()), "the whole skill, line for line");
     assert!(output.get("recoveryNotice").is_none(), "nothing was held back: {}", result.chars().take(300).collect::<String>());
-    let shown = wire_tool_output(&result, "Skill", false, WireRewrite::Lossless);
+    let shown = wire_tool_output(&result, "Skill", false);
     assert!(!shown.contains("shortened"), "{}", shown.chars().take(300).collect::<String>());
     for kept in ["(REQUIRED)", "## Safety\n", "- Safety rule 518:"] {
         assert!(shown.contains(kept), "{kept} reaches the model");
@@ -1961,7 +1961,7 @@ fn glob_and_grep_tools_cover_success_and_errors() {
 /// string.
 #[test]
 fn a_search_is_measured_and_cut_as_the_rows_the_model_reads() {
-    use runtime::context_compression::{wire_tool_output, WireRewrite};
+    use runtime::context_compression::wire_tool_output;
     use std::fmt::Write as _;
     let _guard = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let root = temp_path("search-as-rows");
@@ -1984,7 +1984,7 @@ fn a_search_is_measured_and_cut_as_the_rows_the_model_reads() {
 
     assert!(fits.chars().count() > 30_000, "the envelope is past the cap: {}", fits.chars().count());
     assert!(serde_json::from_str::<serde_json::Value>(&fits).is_ok(), "and is kept as its tool returned it");
-    let shown = wire_tool_output(&fits, "grep_search", false, WireRewrite::Full);
+    let shown = wire_tool_output(&fits, "grep_search", false);
     assert!(shown.contains("400:let row = \"needle 0400\";") && !shown.contains("elided"), "every row is read");
 
     assert!(over.starts_with("[grep:content] 1 files · 1500 lines"), "{}", &over[..over.len().min(200)]);
@@ -1999,7 +1999,7 @@ fn a_search_is_measured_and_cut_as_the_rows_the_model_reads() {
 /// JSON in the middle, so the wire could not read it and sent both copies.
 #[test]
 fn a_large_new_file_reads_back_as_one_line_like_a_small_one() {
-    use runtime::context_compression::{wire_tool_output, WireRewrite};
+    use runtime::context_compression::wire_tool_output;
     use std::fmt::Write as _;
     let root = temp_path("write-large-new-file");
     fs::create_dir_all(&root).expect("create root");
@@ -2017,7 +2017,7 @@ fn a_large_new_file_reads_back_as_one_line_like_a_small_one() {
     ];
     let _ = fs::remove_dir_all(&root);
     for (result, lines) in results.iter().zip([264, 2]) {
-        let shown = wire_tool_output(result, "write_file", false, WireRewrite::Full);
+        let shown = wire_tool_output(result, "write_file", false);
         assert!(
             shown.starts_with("[write] ") && shown.contains(&format!("· {lines} lines")),
             "{}",
@@ -2032,7 +2032,7 @@ fn a_large_new_file_reads_back_as_one_line_like_a_small_one() {
 /// about 270 lines, 137 of them the new content. What it took away stays.
 #[test]
 fn an_overwritten_file_reads_back_without_the_content_it_was_sent() {
-    use runtime::context_compression::{wire_tool_output, WireRewrite};
+    use runtime::context_compression::wire_tool_output;
     use std::fmt::Write as _;
     let root = temp_path("write-overwrite");
     fs::create_dir_all(&root).expect("create root");
@@ -2049,7 +2049,7 @@ fn an_overwritten_file_reads_back_without_the_content_it_was_sent() {
     let result = run_tool("write_file", &json!({ "path": path.display().to_string(), "content": new }))
         .expect("overwritten");
     let _ = fs::remove_dir_all(&root);
-    let shown = wire_tool_output(&result, "write_file", false, WireRewrite::Full);
+    let shown = wire_tool_output(&result, "write_file", false);
     assert!(shown.starts_with("[write] ") && shown.contains("· 137 lines"), "{shown}");
     assert!(!shown.contains("new line 5 of the port"), "the content just sent is not sent back: {shown}");
     assert!(shown.contains("old line 5"), "what the overwrite took away stays: {shown}");

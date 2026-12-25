@@ -754,7 +754,8 @@ struct Ui {
     /// inline word beside the interrupt hint, replaced as the step governor
     /// moves the wire, cleared when the turn ends.
     route_fact: Option<RouteFact>,
-    /// Concrete effort resolved for the active wire request while a turn runs.
+    /// The effort the running turn's request goes out at, where it is another
+    /// than the one picked ([`Self::note_active_effort`]).
     active_effort: Option<api::EffortLevel>,
     parked: Option<Parked>,
     turn_prompt_guard: TurnPromptGuard,
@@ -1089,8 +1090,8 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
         self.app.session.as_mut()
     }
 
-    fn leaving(&self) -> bool {
-        self.app.is_closing() || self.events.inner.disconnected()
+    fn may_start(&self) -> bool {
+        self.app.can_drive_autonomy() && !self.events.inner.disconnected()
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
@@ -1119,6 +1120,15 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
         )
         .await;
         self.app.session.is_some().then_some(outcome)
+    }
+
+    async fn turn_recorded(&mut self, interrupted: bool) {
+        if self.app.is_closing() {
+            return;
+        }
+        if let Some(work) = self.app.typed_work(interrupted, self.events) {
+            Box::pin(self.app.run_turn_chain(work, self.events, None)).await;
+        }
     }
 
     fn status_changed(&mut self) {
@@ -4464,19 +4474,28 @@ impl Ui {
         }
     }
 
-    /// The footer's effort label. Beside `smart` a running turn's request that
-    /// goes out at another level than `smart` stands for says which: a step
-    /// the governor lowered, a retry after an empty answer, a model that does
-    /// not take the level.
+    /// Keep the level a request goes out at for the footer, where it is another
+    /// than the one picked. A fixed level the model does not take is read as the
+    /// one it goes out as; `smart` stands for one level on every model, and says
+    /// where a model takes less. Compared once a request, not on every frame.
+    fn note_active_effort(&mut self, sent: Option<api::EffortLevel>) {
+        self.active_effort = sent.filter(|sent| {
+            Effort::from_token(&self.effort).is_some_and(|effort| {
+                effort.level().is_some_and(|picked| {
+                    picked != *sent
+                        && (effort == Effort::Smart
+                            || *sent != api::effective_effort_for_model(picked, &api::wire_model_id(self.footer_model().0)))
+                })
+            })
+        });
+    }
+
+    /// The footer's effort label. Beside the level picked, a running turn's
+    /// request that goes out at another one says which: a skill that names its
+    /// own, a step the governor lowered, a retry after an empty answer.
     fn footer_effort(&self) -> String {
         let base = match self.active_effort {
-            Some(level)
-                if self.turn_running()
-                    && self.effort == Effort::Smart.canonical()
-                    && Effort::Smart.level() != Some(level) =>
-            {
-                view::format_smart_active_effort(&self.effort, level.label())
-            }
+            Some(level) if self.turn_running() => view::format_effort_in_force(&self.effort, level.label()),
             _ => self.effort.clone(),
         };
         fast::display_effort(&base, self.fast)
@@ -6136,6 +6155,15 @@ impl Ui {
         if let slash::Line::Command(command) =
             slash::classify(&trimmed, |path| std::path::Path::new(path).exists())
         {
+            // A prompt command is a prompt: it waits in the queue as the line
+            // typed, and is shown and opened once, when its turn comes
+            // ([`App::slash`]).
+            if word.is_some_and(|word| {
+                Slash::from_word(word).is_none() && crate::slash::names_prompt_command(&self.session_cwd, word)
+            }) {
+                self.pending_input.push_queued(Submission { text: trimmed, image_paths: submission.image_paths });
+                return;
+            }
             self.show_slash_input(&trimmed, command);
             self.turn_slash(command);
             return;
@@ -6289,17 +6317,7 @@ impl Ui {
                 self.deferred.push(Deferred::Slash { command: Slash::Loop, arg: arg.to_string() });
                 self.note(SystemLevel::Info, "↳ /loop runs when this turn ends");
             }
-            // A prompt command is a prompt: expanded, it waits in the queue
-            // like a line typed now.
-            None => match crate::slash::prompt_command(&self.session_cwd, name, arg, self.permission_mode, self.mode_origin()) {
-                Some(expansion) => {
-                    for line in &expansion.shown {
-                        self.note(SystemLevel::Info, line);
-                    }
-                    self.pending_input.push_queued(Submission { text: expansion.text, image_paths: Vec::new() });
-                }
-                None => self.note(SystemLevel::Info, &super::strings::unrecognized_command(name)),
-            },
+            None => self.note(SystemLevel::Info, &super::strings::unrecognized_command(name)),
             // `/exit` 는 여기 오지 않는다 — 제출 자리에서 먼저 걸러 턴을 끝까지
             // 돌리고 나간다.
             Some(Slash::Exit) => {}
@@ -6903,7 +6921,12 @@ impl Ui {
             // The model this request goes out on: the footer's model field
             // follows it, with the reason, while it is not the session model.
             RenderBlock::WireModel(wire) => {
-                self.wire = super::wire_model::badge(&wire);
+                let badge = super::wire_model::badge(&wire);
+                if self.wire != badge {
+                    // The level kept is one the model before took.
+                    self.active_effort = None;
+                    self.wire = badge;
+                }
             }
             // 유저 셀은 제출 순간 이미 넣었다. 나머지는 라이브 원장의 재료지
             // 트랜스크립트의 재료가 아니다.
@@ -7567,7 +7590,9 @@ impl App {
             if let Some(channel) = crate::ide::events::channel() {
                 channel.shells_left(self.ui.background_shells.load());
             }
-            let next_wakeup = self.session().next_autonomy_wakeup();
+            // While no autonomous turn may start, a due one wakes nothing: the
+            // event that changes that looks for it.
+            let next_wakeup = if self.can_drive_autonomy() { self.session().next_autonomy_wakeup() } else { None };
             // A background shell's row says how long it has run and goes once
             // it ends: while one runs the loop wakes at each second's turn,
             // and draws once more on the wake after the last has ended
@@ -7617,7 +7642,10 @@ impl App {
                         break ExitReason::UserExit;
                     }
                 },
-                event = next_opening(&mut self.opening) => self.on_opening_event(event),
+                event = next_opening(&mut self.opening) => {
+                    self.on_opening_event(event);
+                    self.drive_autonomy(&mut events).await;
+                }
                 result = next_session_scan(&mut self.ui.session_scan) => self.ui.on_session_scan(result),
                 Some(result) = self.file_search_rx.recv() => {
                     self.ui.on_file_search_result(result);
@@ -7645,6 +7673,8 @@ impl App {
                 command = crate::ide::events::next_command(crate::ide::events::channel()), if self.opening.is_none() => match command {
                     Command::ConversationAction { ticket, expected_session, action } => {
                         self.apply_conversation_action(ticket, &expected_session, &action);
+                        // A restore closes the rewind view, which held the next turn.
+                        self.drive_autonomy(&mut events).await;
                     }
                     Command::AccountSwitch { label } => {
                         let notice = crate::status_format::account_switch_notice(&label);
@@ -8357,7 +8387,12 @@ impl App {
                 self.ui.show_slash_input(trimmed, command);
                 self.asked = None;
                 self.slash(command);
-                return self.asked.take();
+                let mut asked = self.asked.take();
+                if let Some(Work::Turn(turn)) = asked.as_mut() {
+                    // The pictures pasted into the line go with its text.
+                    turn.image_paths.clone_from(&submission.image_paths);
+                }
+                return asked;
             }
             slash::Line::Plain | slash::Line::Path => {}
         }
@@ -8384,6 +8419,7 @@ impl App {
                     for line in &expansion.shown {
                         self.ui.note(SystemLevel::Info, line);
                     }
+                    self.session_mut().opening_effort = expansion.effort;
                     self.asked = Some(Work::Turn(Submission { text: expansion.text, image_paths: Vec::new() }));
                 }
                 None => self.ui.note(SystemLevel::Info, &super::strings::unrecognized_command(name)),
@@ -9079,6 +9115,8 @@ impl App {
         self.ui.exit.is_some() || self.close_requested.is_some() || self.session.is_none()
     }
 
+    /// Whether an autonomous turn may start now: not once the app is closing,
+    /// nor while a saved conversation opens or the rewind view stands open.
     fn can_drive_autonomy(&self) -> bool {
         can_drive_autonomy_parts(
             self.opening.is_some(),
@@ -9137,18 +9175,21 @@ impl App {
                 }
             }
 
-            let first = self.next_input_after_turn(completion.cancelled);
-            if let Some(work) = drain_pending_after_turn(
-                self,
-                first,
-                |app| app.ui.stop_on_input_loss(&events.inner) || app.is_closing(),
-                |app| app.ui.pending_input.clear(),
-                |app| app.ui.pending_input.pop_next_turn(),
-                Self::submit,
-            ) {
-                next_turn = Some((work, None));
-            }
+            next_turn = self.typed_work(completion.cancelled, events).map(|work| (work, None));
         }
+    }
+
+    /// The work what the person typed while the last turn ran starts now.
+    fn typed_work(&mut self, interrupted: bool, events: &AppEvents) -> Option<Work> {
+        let first = self.next_input_after_turn(interrupted);
+        drain_pending_after_turn(
+            self,
+            first,
+            |app| app.ui.stop_on_input_loss(&events.inner) || app.is_closing(),
+            |app| app.ui.pending_input.clear(),
+            |app| app.ui.pending_input.pop_next_turn(),
+            Self::submit,
+        )
     }
 
     /// Decide what starts after a turn boundary. A steer-specific Esc wins
@@ -9208,9 +9249,6 @@ impl App {
     }
 
     async fn drive_autonomy(&mut self, events: &mut AppEvents) {
-        if !self.can_drive_autonomy() || events.inner.disconnected() {
-            return;
-        }
         let mut front = TuiFrontend { app: self, events };
         driver::drive(&mut front).await;
     }
@@ -9228,6 +9266,8 @@ impl App {
         let images = match load_submission_images(&input.image_paths) {
             Ok(images) => images,
             Err(error) => {
+                // The effort of the skill typed goes with its turn.
+                self.session_mut().opening_effort = None;
                 self.ui.note(SystemLevel::Error, &error);
                 return TurnOutcome {
                     summary: None,
@@ -9418,7 +9458,7 @@ impl App {
                 }
                 changed = active_effort.changed(), if active_effort_open => {
                     if changed.is_ok() {
-                        ui.active_effort = *active_effort.borrow_and_update();
+                        ui.note_active_effort(*active_effort.borrow_and_update());
                         ui.draw_with_queue(|| block_rx.len());
                         last_draw = Instant::now();
                     } else {
@@ -24258,7 +24298,7 @@ mod tests {
     fn a_smart_footer_reads_the_same_idle_and_running() {
         let mut ui = test_ui();
         ui.effort = "smart".to_string();
-        ui.active_effort = Some(api::EffortLevel::Xhigh);
+        ui.note_active_effort(Some(api::EffortLevel::Xhigh));
         let idle = ui.footer_effort();
         ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
         assert_eq!(ui.footer_effort(), idle);
@@ -24269,7 +24309,7 @@ mod tests {
     fn footer_effort_shows_another_level_beside_smart_only_while_running() {
         let mut ui = test_ui();
         ui.effort = "smart".to_string();
-        ui.active_effort = Some(api::EffortLevel::High);
+        ui.note_active_effort(Some(api::EffortLevel::High));
         assert_eq!(ui.footer_effort(), "smart", "idle footer must keep static token");
 
         ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
@@ -24280,17 +24320,66 @@ mod tests {
 
         ui.fast = false;
         ui.effort = "high".to_string();
-        ui.active_effort = Some(api::EffortLevel::High);
+        ui.note_active_effort(Some(api::EffortLevel::High));
         assert_eq!(ui.footer_effort(), "high", "static effort pin does not repeat");
 
         ui.effort = "smart".to_string();
-        ui.active_effort = Some(api::EffortLevel::Xhigh);
+        ui.note_active_effort(Some(api::EffortLevel::High));
+        assert_eq!(ui.footer_effort(), "smart → high");
         ui.show_choice(Some("sample/top"), crate::effort::Effort::Max);
         assert_eq!(ui.active_effort, None);
 
-        ui.active_effort = Some(api::EffortLevel::Xhigh);
+        ui.note_active_effort(Some(api::EffortLevel::Xhigh));
+        assert_eq!(ui.footer_effort(), "max → xhigh");
         ui.reset_conversation();
         assert_eq!(ui.active_effort, None);
+    }
+
+    /// Beside a fixed level too the footer says which one a running turn works
+    /// at when it is another, as a skill's own. The level a model takes in
+    /// place of the one picked is no other one, whichever connection serves the
+    /// model, and `off` has none. A level the model before took is not said
+    /// beside the model that stands in for it.
+    #[test]
+    fn footer_effort_shows_another_level_beside_a_fixed_one() {
+        use api::EffortLevel::{High, Low, Max, Xhigh};
+        use runtime::message_stream::{WireModel, WireModelSource};
+
+        let _lock = crate::test_env_lock();
+        api::refresh_custom_providers_from_json(
+            r#"[{"name":"acme","base_url":"https://gateway.example.com/v1","models":["claude-sonnet-4-6"],"requires_auth":false}]"#,
+        )
+        .expect("a connection of the person's own");
+        let mut ui = test_ui();
+        ui.status = Some(crate::tui::view::Status::working(Duration::ZERO));
+        assert_eq!(api::effective_effort_for_model(Xhigh, "claude-sonnet-4-6"), High, "this model has no xhigh");
+        for model in ["claude-sonnet-4-6", "acme/claude-sonnet-4-6"] {
+            ui.model = model.to_string();
+            for (picked, sent, shown) in [
+                ("max", Low, "max → low"),
+                ("max", Max, "max"),
+                ("xhigh", High, "xhigh"),
+                ("xhigh", Low, "xhigh → low"),
+                ("off", Low, "off"),
+            ] {
+                ui.effort = picked.to_string();
+                ui.note_active_effort(Some(sent));
+                assert_eq!(ui.footer_effort(), shown, "{model}");
+            }
+        }
+        api::refresh_custom_providers_from_json("[]").expect("no connection");
+
+        ui.effort = "max".to_string();
+        ui.note_active_effort(Some(Low));
+        let fallback = WireModel { model: "gemini-3.5-flash".to_string(), source: WireModelSource::QuotaFallback };
+        assert_eq!(api::effective_effort_for_model(Max, &fallback.model), High, "this model has no max");
+        ui.block(RenderBlock::WireModel(fallback.clone()));
+        assert_eq!(ui.footer_effort(), "max", "the level went to the model before");
+        ui.note_active_effort(Some(Max));
+        assert_eq!(ui.footer_effort(), "max", "one level is not said twice");
+        ui.note_active_effort(Some(Low));
+        ui.block(RenderBlock::WireModel(fallback));
+        assert_eq!(ui.footer_effort(), "max → low", "the same model again");
     }
 
     #[test]
@@ -25175,33 +25264,6 @@ mod footer_key_tests {
         assert!(!viewer_open(&ui));
         assert_eq!(ui.composer.text(), "keep me", "the draft waited under it");
         assert_eq!(ui.footer_hints().warnings, 2);
-    }
-
-    /// A prompt command typed mid-turn shows what its `!` lines did the
-    /// moment it expands, before its turn waits in the queue.
-    #[test]
-    fn a_prompt_command_typed_mid_turn_shows_its_bang_lines_before_it_queues() {
-        let _lock = crate::test_env_lock();
-        let home = crate::support::IsolatedHome::new();
-        let root = tempfile::tempdir().expect("a test root");
-        let project = root.path().join("project");
-        std::fs::create_dir_all(home.zo_home.join("commands")).expect("zo home");
-        std::fs::create_dir_all(&project).expect("project");
-        std::fs::write(
-            home.zo_home.join("commands").join("probe.md"),
-            "---\nallowed-tools: Bash\n---\n!echo hi\nDone.\n",
-        )
-        .expect("the person's command");
-        let mut ui = test_ui();
-        ui.session_cwd = project;
-
-        ui.turn_slash("probe");
-        let history: Vec<String> = ui.pending_history.iter().map(super::Line::plain).collect();
-        let shown = history.join("\n");
-        // The cell wraps at the test screen's width, so the path may run on
-        // to the next row; the name and the `!` line each fit on one.
-        assert!(shown.contains("• /probe —"), "{shown}");
-        assert!(shown.contains("! echo hi → exit 0"), "{shown}");
     }
 
     #[test]

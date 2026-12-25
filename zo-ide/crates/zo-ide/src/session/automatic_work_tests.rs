@@ -11,12 +11,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mock_anthropic_service::MockAnthropicService;
-use runtime::message_stream::RenderBlock;
+use runtime::message_stream::{RenderBlock, SystemLevel};
 use runtime::{HookAbortSignal, PermissionMode};
 use serde_json::{json, Value};
 
 use crate::automation::Invocation;
+use crate::autonomy::driver::{self, Drive, LoopTurnEnd, TurnOutcome};
+use crate::autonomy::loops::LoopTurn;
 use crate::autonomy::runner::{BlockedReason, TurnReceipt};
+use crate::autonomy::TurnWrites;
 use crate::ide::render::{RenderOptions, Renderer};
 use crate::ide::run_loop::write_last_message;
 use super::plain_session::{OpenOptions, PlainSession, TeammateHarness};
@@ -450,6 +453,101 @@ fn the_persons_next_message_renews_the_unattended_budget() {
 
     executor.block_on(run_streaming_text_turn(&mut session)).unwrap();
     assert_eq!(session.autonomy.exhaustion(), None);
+}
+
+/// A frontend whose turns reach no model: each ends as `ended` says, and
+/// `asked` lists the turns the driver opened, each before the word on how the
+/// person left it.
+struct TurnsWithoutAModel<'a> {
+    session: &'a mut PlainSession,
+    /// Whether the turn stopped at an approval, and whether it was cancelled.
+    ended: (bool, bool),
+    /// The `/goal` the person types while the first turn runs.
+    goal: Option<&'static str>,
+    asked: Vec<String>,
+}
+
+impl driver::AutonomyFrontend for TurnsWithoutAModel<'_> {
+    fn session(&mut self) -> Option<&mut PlainSession> {
+        Some(&mut *self.session)
+    }
+
+    fn may_start(&self) -> bool {
+        true
+    }
+
+    fn note(&mut self, _: SystemLevel, text: &str) {
+        self.asked.extend(text.strip_prefix("autonomous → ").map(str::to_string));
+    }
+
+    async fn run_turn(&mut self, _: &str, _: TurnWrites) -> Option<TurnOutcome> {
+        if let Some(goal) = self.goal.take() {
+            assert!(self.session.goal_command(goal).unwrap().started);
+        }
+        let (permission_blocked, cancelled) = self.ended;
+        Some(TurnOutcome { permission_blocked, cancelled, ..TurnOutcome::default() })
+    }
+
+    async fn turn_recorded(&mut self, interrupted: bool) {
+        self.asked.push(if interrupted { "stopped" } else { "go on" }.to_string());
+    }
+
+    fn status_changed(&mut self) {}
+
+    fn loop_turn_started(&mut self, _: &LoopTurn, _: bool) {}
+
+    fn loop_turn_ended(&mut self, _: &LoopTurn, _: bool, _: LoopTurnEnd<'_>) {}
+}
+
+/// What the person typed during an autonomous turn goes before the next one:
+/// the driver asks for it after every turn it put on record, and says whether
+/// the person stopped that turn. One that stopped by itself at an approval is
+/// cancelled too, and is not that.
+#[test]
+fn the_persons_words_go_before_the_next_autonomous_turn() {
+    if isolated_process("the_persons_words_go_before_the_next_autonomous_turn") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    for (ended, then) in [((false, false), "go on"), ((true, true), "go on"), ((false, true), "stopped")] {
+        for work in ["goal", "loop", "cron"] {
+            match work {
+                "goal" => assert!(session.goal_command("ship it").unwrap().started),
+                "loop" => drop(session.loop_command("2 look again").unwrap()),
+                _ => {
+                    let minute = crate::autonomy::scheduler::now_unix_ms() / 60_000 * 60;
+                    registry(&session).create_at("* * * * *", "look", None, minute).unwrap();
+                }
+            }
+            let mut front = TurnsWithoutAModel { session: &mut session, ended, goal: None, asked: Vec::new() };
+            assert_eq!(executor.block_on(driver::drive(&mut front)), Drive::Idle);
+            let asked = front.asked;
+            assert!(
+                !asked.is_empty() && asked.chunks(2).all(|pair| pair.get(1).is_some_and(|word| word == then)),
+                "{work} {ended:?}: {asked:?}"
+            );
+        }
+    }
+}
+
+/// The driver looks at the goal first after every turn: one the person starts
+/// while a loop's turn runs goes before the loop's next, and to its end.
+#[test]
+fn a_goal_started_during_a_loops_turn_goes_before_the_loops_next() {
+    if isolated_process("a_goal_started_during_a_loops_turn_goes_before_the_loops_next") { return; }
+    let _lock = crate::test_env_lock();
+    let executor = executor();
+    let provider = executor.block_on(MockAnthropicService::spawn()).unwrap();
+    let world = World::new(&provider.base_url());
+    let mut session = world.open(PermissionMode::ReadOnly);
+    session.loop_command("2 look again").unwrap();
+    let mut front =
+        TurnsWithoutAModel { session: &mut session, ended: (false, false), goal: Some("ship it"), asked: Vec::new() };
+    assert_eq!(executor.block_on(driver::drive(&mut front)), Drive::Idle);
+    let turns: Vec<&str> = front.asked.iter().step_by(2).filter_map(|turn| turn.rsplit(" · ").next()).collect();
+    assert_eq!(turns, ["loop", "plan", "action", "action", "loop"], "{:?}", front.asked);
 }
 
 /// One turn of `messages` messages, recorded the way a turn is: the tools work

@@ -808,8 +808,9 @@ async fn run_frontend(
                                 drop(continue_reading);
                                 break ExitReason::UserExit;
                             }
-                            SlashOutcome::Turn(prompt) => {
+                            SlashOutcome::Turn(prompt, effort) => {
                                 allow_continue(continue_reading);
+                                session.opening_effort = effort;
                                 Some(prompt)
                             }
                             SlashOutcome::Compact(focus) => {
@@ -1077,8 +1078,9 @@ fn redirect_stderr_to_log() -> std::io::Result<()> {
 enum SlashOutcome {
     Continue,
     Exit,
-    /// 슬래시가 아닌 것으로 판정돼 프롬프트로 보낼 텍스트(예: `//` 이스케이프).
-    Turn(String),
+    /// 프롬프트로 보낼 텍스트 — `//` 이스케이프이거나 펼친 프롬프트 명령이고,
+    /// 뒤의 것은 그 파일이 적은 깊이를 함께 든다.
+    Turn(String, Option<api::EffortLevel>),
     /// `/compact [focus]` — run beside the input by [`run_compaction`] (t-10956).
     Compact(Option<String>),
 }
@@ -1094,7 +1096,7 @@ fn handle_slash<W: Write>(
     reporter: Option<&HookReporter>,
 ) -> SlashOutcome {
     if let Some(rest) = command.strip_prefix('/') {
-        return SlashOutcome::Turn(format!("/{rest}"));
+        return SlashOutcome::Turn(format!("/{rest}"), None);
     }
     let (name, arg) = match command.split_once(char::is_whitespace) {
         Some((name, arg)) => (name, arg.trim()),
@@ -1315,7 +1317,7 @@ fn unlisted_command<W: Write>(
             for line in &expansion.shown {
                 note(renderer, line);
             }
-            SlashOutcome::Turn(expansion.text)
+            SlashOutcome::Turn(expansion.text, expansion.effort)
         }
         None => unknown_command(renderer, name),
     }
@@ -2065,8 +2067,8 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
         Some(&mut *self.session)
     }
 
-    fn leaving(&self) -> bool {
-        false
+    fn may_start(&self) -> bool {
+        true
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
@@ -2090,6 +2092,9 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
         .await;
         (completion.exit == TurnExit::Continue).then_some(completion.outcome)
     }
+
+    /// A line typed here went into the running turn: none waits for its end.
+    async fn turn_recorded(&mut self, _interrupted: bool) {}
 
     fn status_changed(&mut self) {
         if let Some(channel) = events::channel() {
@@ -2538,7 +2543,7 @@ mod tests {
             )
         };
         assert!(
-            matches!(&expanded, SlashOutcome::Turn(text) if text.trim() == "Name the fruit pineapple in one word."),
+            matches!(&expanded, SlashOutcome::Turn(text, None) if text.trim() == "Name the fruit pineapple in one word."),
             "/fruit did not become its expanded turn"
         );
         assert!(matches!(unknown, SlashOutcome::Continue));
@@ -2566,7 +2571,7 @@ mod tests {
             let mut renderer = super::Renderer::new(&mut written, super::RenderOptions::default());
             unlisted_command(&mut renderer, &folder, mode, true, "probe", "")
         };
-        assert!(matches!(&outcome, SlashOutcome::Turn(text) if text == "hi\nDone.\n"));
+        assert!(matches!(&outcome, SlashOutcome::Turn(text, None) if text == "hi\nDone.\n"));
         let printed = String::from_utf8_lossy(&written);
         assert!(
             printed.contains(&format!("/probe — {} (repository)", commands.join("probe.md").display())),

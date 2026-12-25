@@ -15,8 +15,9 @@
 - **TUI**: codex 식 접기·리사이즈 재접기·인라인 팝업, Working 줄이 현재 도구·대상·경과와 헬퍼 파도, 15 s 뒤 모델 대기, 60 s 뒤 정적을 말한다.
 - **서브에이전트**: `Agent`·`SpawnMultiAgent`·`Workflow`·`Task`. 인라인 헬퍼 또는 팀메이트 판(`--teammate <dir>`, 창이 판을 연다). 나눌지는 모델이 정한다.
 - **걸음 effort 조절기**: 한 턴 안의 요청마다 추론 노력을 표 하나가 정한다 — 직전 도구 배치가 읽기뿐이면 한 단 아래, 같은 호출 반복·도구 오류 연속·검사 빨강이면
-  사람의 `--effort`로 돌아오고 그 위로는 가지 않는다. 낱말이 없으면 표만 돌고 `smart-router/step-effort-zo.jsonl`에 적으며 아무것도 적용하지 않는다; `smart.stepEffort: "on"`이 적용, `"shadow"`/`"auto"`는
+  사람의 `--effort`로 돌아오고 그 위로는 가지 않는다. 낱말이 없으면 표만 돌고 `smart-router/step-effort-zo.jsonl`에 적으며 아무것도 적용하지 않는다; `smart.zoStepEffort: "on"`이 적용, `"shadow"`/`"auto"`는
   엇갈린 걸음과 다섯 걸음마다 Jev에 한 번 묻는다(자리 `step_effort`) — `../docs/design/zo-step-effort-governor-20260921.md`.
+  깊이를 바꾸면 캐시한 대화를 잃을 수 있는 모델(GPT · Gemini · Grok)과 새 입력에서만 깊이가 바뀌는 Claude에서는 적기만 한다.
 - **자율 실행**: `/goal`, `/loop`, 헤드리스 `--loop-every/--loop-until/--loop-max`. 한도는 `autonomy/limits.rs` 표 하나, 429는 자동 재개.
 - **고정 하네스**: 시스템 핵심·도구 스키마·스킬 색인·리마인더를 계열별 예산 게이트로 관리(`--prompt-input`). 드리머 리마인더는 wire 채널.
 - **회상**: 본문 색인 + 세컨드 브레인 그래프 관계. 완료 영수증, 도구 습관 넛지, 긴 결과 다이제스트.
@@ -97,11 +98,14 @@ MCP 도구 호출 하나의 한도는 60초다. 서버 설정의 `toolCallTimeou
 | `TurnEnd`(`Stop`) | 까닭을 새 입력으로 삼아 이어서 일한다 | 턴이 끝난다 |
 | `PreCompact` | 자동 압축을 건너뛴다 | 그대로 압축한다 |
 
+본 대화의 한 답에서 함께 부른 읽기와 도우미는 그 뒤에 훅이 있어도 나란히 돈다. 훅은 부른 순서대로 하나씩 돈다.
+
 JSON의 다른 칸은 종료 코드가 `0`일 때 `hookSpecificOutput` 안에 적는다: `additionalContext`(모델만 읽는 글), `permissionDecision`과 `updatedInput`(`PreToolUse`), `updatedMCPToolOutput`(`PostToolUse`, 도구의 결과를 바꾼다). `systemMessage`는 맨 바깥에 적는다. `{"continue": false, "stopReason": …}`도 맨 바깥에 적으며 그 까닭으로 거절한다. `TurnEnd`에서는 턴을 그대로 끝낸다.
 
 GPT 모델은 파일을 `apply_patch`로 고친다. `matcher`가 `Edit`이나 `Write`에 맞고 `apply_patch`에는 맞지 않는 훅은 패치가 그렇게 바꾸는 파일마다 한 번씩, `tool_name`이 `Edit`이나 `Write`이고 `tool_input`이 `{"file_path": <전체 경로>}`인 호출로 돈다(`old_string`과 `content`는 없다). `PreToolUse`에서 한 파일을 거절하면 패치 전체가 멈추고, `"permissionDecision": "allow"`는 훅이 패치의 모든 파일을 허락해야 듣는다. 이 호출의 `updatedInput`은 쓰지 않고 경고로 한 번 알리며, 그와 함께 온 `allow`는 세지 않는다. `PostToolUse`에는 지워지거나 옮겨 가서 없는 파일을 알리지 않고, 한 파일을 거절해도 그 훅은 나머지 파일에 마저 돈다. `apply_patch`에 맞는 훅은 패치 전체를 `tool_input.input`으로 한 번 받는다.
 
 권한 모드 `read-only | workspace-write | danger-full-access`(Claude Code 별칭 수용), effort `off…max|ultra|smart`.
+스킬이나 명령 파일의 머리에 `effort: low`처럼 적으면 그 턴은 끝날 때까지 그 깊이로 일한다. 깊이를 바꾸면 캐시를 잃는 모델(GPT · Gemini · Grok, 옛 Claude와, 직접 붙인 연결이나 클라우드로 부르는 Claude)의 대화는 세션의 깊이로 남고, 거기서 시작한 도우미만 그 깊이를 따른다. 도우미는 시작한 깊이를 지켜, 나중에 이어서 시켜도 그대로다. ZeroCode 창에서 여는 워커의 깊이는 부르는 쪽이 적지 않으면 창이 정한다.
 
 ## 자동화 그래프
 

@@ -479,6 +479,8 @@ pub struct ModeOrigin {
 pub struct PromptExpansion {
     pub text: String,
     pub shown: Vec<String>,
+    /// The effort its file asks for, for the turn it opens.
+    pub effort: Option<api::EffortLevel>,
 }
 
 /// The turn a `/word` the keep-list does not have runs as, when it names a
@@ -554,7 +556,19 @@ pub fn prompt_command(
         format!("  hides {} — that file's /{} does not run", hidden.display(), command.name)
     }));
     shown.extend(rendered.trace.iter().map(|line| format!("  {line}")));
-    Some(PromptExpansion { text: rendered.text, shown })
+    let effort = command.effort.as_deref().and_then(api::parse_effort_level);
+    Some(PromptExpansion { text: rendered.text, shown, effort })
+}
+
+/// Whether [`prompt_command`] has something to open for `name`. Nothing of it
+/// is opened here: no `!` line and no plugin script runs.
+#[must_use]
+pub fn names_prompt_command(cwd: &Path, name: &str) -> bool {
+    commands::find_prompt_command(&commands::discover_prompt_commands(cwd), name).is_some()
+        || runtime::discover_all_skills(cwd).iter().any(|skill| skill.name.eq_ignore_ascii_case(name))
+        || crate::management_cli::manager(cwd)
+            .and_then(|manager| manager.plugin_registry().map_err(|error| error.to_string()))
+            .is_ok_and(|registry| registry.find_slash_command(name).is_some())
 }
 
 fn plugin_command(cwd: &Path, name: &str, arg: &str, mode: core_types::PermissionMode, origin: ModeOrigin) -> Option<PromptExpansion> {
@@ -602,7 +616,7 @@ fn plugin_command(cwd: &Path, name: &str, arg: &str, mode: core_types::Permissio
             Ok(text) => text,
             Err(error) => { shown.push(format!("plugin command failed: {error}")); format!("Plugin command failed: {error}") }
         }};
-    Some(PromptExpansion { text, shown })
+    Some(PromptExpansion { text, shown, effort: None })
 }
 
 /// The placeholder a skill's body may hold for the words after its name.
@@ -612,9 +626,9 @@ const ARGUMENTS_PLACEHOLDER: &str = "$ARGUMENTS";
 /// the skill's body, after the folder it lives in (so the files it points to
 /// resolve), with the words after the name where its body says
 /// `$ARGUMENTS`, or under `ARGUMENTS:` at its end. The line the person typed
-/// heads it, so what reads the turn's first words — the saved chat's title,
-/// the queue's preview — reads that line, not the skill's folder. The skill
-/// is the one listed under that name ([`runtime::discover_all_skills`],
+/// heads it, so what reads the turn's first words — the saved chat's title —
+/// reads that line, not the skill's folder. The skill is the one listed under
+/// that name ([`runtime::discover_all_skills`],
 /// proposed drafts left out): its folder's name, the name the `Skill` tool
 /// loads by; nothing in it runs here.
 fn skill_command(cwd: &Path, name: &str, arg: &str) -> Option<PromptExpansion> {
@@ -625,6 +639,7 @@ fn skill_command(cwd: &Path, name: &str, arg: &str) -> Option<PromptExpansion> {
     Some(PromptExpansion {
         text: skill_turn(&skill.name, folder, runtime::skill_body(&content), arg),
         shown: vec![format!("/{} — skill {}", skill.name, skill.path.display())],
+        effort: runtime::skill_effort(&content),
     })
 }
 
@@ -890,6 +905,28 @@ mod tests {
             prompt_command(folder.path(), "fill-in", "the lexer", mode).as_deref().and_then(|text| text.lines().last()),
             Some("Check the lexer now.")
         );
+    }
+
+    /// The effort a skill or a command file asks for goes with the turn it
+    /// opens. A file that asks for none, or for one zo does not know, brings
+    /// none.
+    #[test]
+    fn a_typed_name_brings_the_effort_its_file_asks_for() {
+        use api::EffortLevel::{Low, Max};
+        let _lock = crate::test_env_lock();
+        let _home = crate::support::IsolatedHome::new();
+        let folder = tempfile::tempdir().expect("a working folder");
+        write_skill(folder.path(), "calm", "---\ndescription: d\neffort: low\n---\nWork calmly.\n");
+        write_skill(folder.path(), "odd", "---\ndescription: d\neffort: calm\n---\nWork oddly.\n");
+        write_skill(folder.path(), "plain", "---\ndescription: d\n---\nWork.\n");
+        let commands = folder.path().join(".zo").join("commands");
+        std::fs::create_dir_all(&commands).expect("the command folder");
+        std::fs::write(commands.join("deep.md"), "---\neffort: max\n---\nThink it through.\n").expect("the command file");
+        let mode = core_types::PermissionMode::WorkspaceWrite;
+        let brought = ["calm", "odd", "plain", "deep"].map(|name| {
+            super::prompt_command(folder.path(), name, "", mode, ModeOrigin::default()).expect("a turn").effort
+        });
+        assert_eq!(brought, [Some(Low), None, None, Some(Max)]);
     }
 
     /// A skill whose `name:` cannot be typed as one word is listed, and runs,

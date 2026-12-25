@@ -548,7 +548,7 @@ fn given_no_enforcer_when_bash_then_executes_normally() {
 /// model is shown.
 #[test]
 fn a_redirected_sed_read_reads_as_the_read_tool_itself() {
-    use runtime::context_compression::{wire_tool_output, WireRewrite};
+    use runtime::context_compression::wire_tool_output;
     use std::fmt::Write as _;
     let cwd = sandbox_disabled_cwd("bash-redirected-read");
     let body = (1..=2_600).fold(String::new(), |mut body, n| {
@@ -564,8 +564,8 @@ fn a_redirected_sed_read_reads_as_the_read_tool_itself() {
             .expect("the read runs");
         let direct = run_tool_in_cwd_outside_windows(read_tool, &read.input(), &cwd)
             .expect("the read tool reads");
-        let shown = wire_tool_output(&redirected, "bash", false, WireRewrite::Lossless);
-        let as_read = wire_tool_output(&direct, read_tool, false, WireRewrite::Lossless);
+        let shown = wire_tool_output(&redirected, "bash", false);
+        let as_read = wire_tool_output(&direct, read_tool, false);
         assert!(
             shown.contains(&format!("ran as {wire_name} ")) && !shown.contains("read_file"),
             "the note names the tool the model is shown: {shown}"

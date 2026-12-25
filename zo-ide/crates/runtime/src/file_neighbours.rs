@@ -79,9 +79,8 @@ pub fn wants_neighbours(path: &Path, offset: Option<usize>) -> bool {
     offset.unwrap_or(0) == 0 && is_code_path(&path.to_string_lossy())
 }
 
-/// Whether `path` names a source file the outline and neighbour passes apply to.
-#[must_use]
-pub fn is_code_path(path: &str) -> bool {
+/// Whether `path` names a source file the neighbour pass applies to.
+fn is_code_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [
         ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".java", ".c", ".h",

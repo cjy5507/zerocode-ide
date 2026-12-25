@@ -128,7 +128,7 @@ fn step_effort_config(
         return None;
     }
     let effort = turn_effort?;
-    let held = held_on(api::detect_provider_kind(main_model));
+    let held = held_on(main_model);
     let asks = asks_on(word, held);
     let raised = asks && tools::step_effort_raised(cwd);
     let seat: Option<Arc<dyn runtime::StepEffortSeat>> =
@@ -163,19 +163,18 @@ fn step_effort_config(
     })
 }
 
-/// Why an applying word is held back on Anthropic's wire — the ledger's
-/// word for it.
-pub(crate) const HELD_ANTHROPIC_CACHE_PREFIX: &str = "anthropic_cache_prefix";
+/// Why an applying word is held back — the ledger's word for it.
+const HELD_CACHE_PREFIX: &str = "cache_prefix";
 
-/// What the governor may not apply on a provider's wire, whatever the word
-/// says (docs/design/zo-step-effort-governor-20260921.md §6): a wire whose
-/// prompt cache keys the conversation on the request's effort — the
-/// provider catalog's fact (`api::ProviderKind::effort_keys_the_cache`,
-/// Anthropic's), where one rung of thinking saved re-wrote the whole cached
-/// conversation twice. On that wire the governor records and never moves a
-/// request.
-fn held_on(provider: api::ProviderKind) -> Option<&'static str> {
-    provider.effort_keys_the_cache().then_some(HELD_ANTHROPIC_CACHE_PREFIX)
+/// What the governor may not apply on `model`, whatever the word says: a model
+/// whose cached conversation a changed effort would cost
+/// (`api::effort_change_keeps_the_cache`), and Claude, which hears a changed
+/// effort only at new input, and a step's tool results are none. There the
+/// governor records and never moves a request.
+fn held_on(model: &str) -> Option<&'static str> {
+    let moves = api::effort_change_keeps_the_cache(model)
+        && api::detect_provider_kind(model) != api::ProviderKind::Anthropic;
+    (!moves).then_some(HELD_CACHE_PREFIX)
 }
 
 /// Whether the governor asks its seat: a word that asks, on a wire it may
@@ -259,32 +258,46 @@ mod tests {
         }
     }
 
-    /// An applying word is held on Anthropic's wire and nowhere else.
+    /// An applying word is held on a model whose cached conversation a changed
+    /// effort would cost, whoever serves it, and on Claude. It moves a model of
+    /// the person's own connection.
     #[test]
-    fn the_governor_is_held_on_anthropics_wire_and_applies_elsewhere() {
-        assert_eq!(held_on(api::ProviderKind::Anthropic), Some(HELD_ANTHROPIC_CACHE_PREFIX));
-        assert_eq!(held_on(api::ProviderKind::OpenAi), None);
-        assert_eq!(held_on(api::detect_provider_kind("claude-opus-5")), Some(HELD_ANTHROPIC_CACHE_PREFIX));
-        assert_eq!(held_on(api::detect_provider_kind("gpt-5.6-sol")), None);
+    fn the_governor_moves_no_model_whose_cache_a_changed_effort_costs() {
+        let _lock = crate::test_env_lock();
+        api::refresh_custom_providers_from_json(
+            r#"[{"name":"acme","base_url":"https://gateway.example.com/v1","models":["coder-1","claude-opus-5-5","gpt-6.2-sol"],"requires_auth":false}]"#,
+        )
+        .expect("the connection reads");
+        for held in [
+            "claude-opus-5-5",
+            "claude-opus-4-8",
+            "acme/claude-opus-5-5",
+            "gpt-6.2-sol",
+            "acme/gpt-6.2-sol",
+            "gemini-3.8-flash",
+            "grok-5",
+        ] {
+            assert_eq!(held_on(held), Some(HELD_CACHE_PREFIX), "{held}");
+        }
+        assert_eq!(held_on("acme/coder-1"), None);
+        api::refresh_custom_providers_from_json("[]").expect("no connection");
     }
 
-    /// A wire the governor may not move asks its seat nothing (t-6342):
-    /// every one of the seat's 239 questions on this machine was about a step
-    /// held on Anthropic's wire, recorded and never applied. The table still
+    /// Where the governor may not move a request it asks its seat nothing
+    /// (t-6342): every one of the seat's 239 questions on this machine was
+    /// about a step held back, recorded and never applied. The table still
     /// decides and files its held row; a word that asks asks only where the
     /// answer can be carried.
     #[test]
-    fn a_held_wire_asks_the_seat_nothing() {
+    fn a_held_step_asks_the_seat_nothing() {
         use zerocode_core::jev::JevMode;
-        let anthropic = held_on(api::detect_provider_kind("claude-opus-5"));
-        let openai = held_on(api::detect_provider_kind("gpt-5.6-sol"));
         for mode in [JevMode::Shadow, JevMode::On, JevMode::Auto] {
             let word = tools::StepEffortWord::Set(mode);
-            assert!(!asks_on(word, anthropic), "{mode:?} on Anthropic");
-            assert!(asks_on(word, openai), "{mode:?} on OpenAI");
+            assert!(!asks_on(word, Some(HELD_CACHE_PREFIX)), "{mode:?} held");
+            assert!(asks_on(word, None), "{mode:?} free to move");
         }
         for word in [tools::StepEffortWord::Absent, tools::StepEffortWord::Set(JevMode::Off)] {
-            assert!(!asks_on(word, openai), "{word:?}");
+            assert!(!asks_on(word, None), "{word:?}");
         }
     }
 

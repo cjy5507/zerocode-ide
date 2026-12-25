@@ -350,9 +350,8 @@ pub(crate) fn finish_successful_tool_output(
         return enriched;
     }
 
-    // Compute the model-facing compressed/outline view first: it is what
-    // bounds the wire size for JSON-envelope tools (read_file) whose raw
-    // envelope must stay valid JSON and therefore cannot be char-truncated.
+    // The model-facing view first: a result the model reads as text is
+    // measured on that text, not on the JSON that carries it.
     let compressed = compress_tool_output(
         &enriched,
         canonical_ref,
@@ -1315,7 +1314,7 @@ mod auto_format_guard_tests {
     fn enrich_restores_the_sent_file_after_formatter_timeout() {
         use nix::sys::stat::Mode;
         use runtime::auto_format::{FormatOutcome, Formatter};
-        use runtime::context_compression::{wire_tool_output, WireRewrite};
+        use runtime::context_compression::wire_tool_output;
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
@@ -1400,7 +1399,7 @@ mod auto_format_guard_tests {
             let envelope = runtime::result_envelope(&output).expect("file result envelope");
             assert!(!envelope["reformatted"].as_bool().unwrap_or_default(), "{tool}");
             assert_ne!(envelope["formatRestoreFailed"].as_bool(), Some(true), "{tool}");
-            let shown = wire_tool_output(&output, tool, false, WireRewrite::Full);
+            let shown = wire_tool_output(&output, tool, false);
             assert!(shown.contains("[format-timeout]"), "{shown}");
             assert!(shown.contains("File left as sent"), "{shown}");
             assert!(!shown.contains("[auto-format]"), "{shown}");
@@ -1408,29 +1407,24 @@ mod auto_format_guard_tests {
     }
 
     /// Regression: a `read_file` result larger than the 30k ceiling must stay
-    /// valid JSON on the wire and produce an *outline* view — not a JSON
-    /// envelope cut mid-string. The old path char-truncated the envelope
-    /// (`chars().take(30_000)`), storing invalid JSON, which then made the wire
-    /// compressor fail-open so the outline never fired. This reproduces the
-    /// truncation dispatch does and then the wire seam, asserting both
-    /// invariants.
+    /// valid JSON on the wire — not a JSON envelope cut mid-string. The old path
+    /// char-truncated the envelope (`chars().take(30_000)`), storing invalid
+    /// JSON, which then made the wire compressor fail-open. This reproduces the
+    /// truncation dispatch does and then the wire seam, asserting both.
     ///
     /// r27 changed what "not cut mid-string" is achieved BY: the envelope is no
     /// longer exempt from the cap, its `content` FIELD is shortened and the
-    /// envelope re-serialized. The JSON-validity and outline invariants this
-    /// test was written for are unchanged; the exemption it also asserted is
-    /// gone, and the assertion below now pins its replacement.
+    /// envelope re-serialized. What the wire hands over is that stored text
+    /// itself, never a second, shorter view of it.
     #[test]
-    fn oversized_read_file_stays_valid_json_and_outlines_on_the_wire() {
+    fn an_oversized_read_file_stays_valid_json_and_goes_out_as_it_is_stored() {
         use runtime::context_compression::wire_tool_output;
         use runtime::file_ops::{ReadFileOutput, TextFilePayload};
         use runtime::{truncate_tool_output, TruncationConfig};
         use std::fmt::Write as _;
 
-        // A code file whose deep bodies push the lossless envelope well past the
-        // 30k ceiling. Bodies are indented deeper than `OUTLINE_KEEP_INDENT` (4)
-        // so the outline elides them; the `fn` signatures sit at column 0 and
-        // are kept.
+        // A code file whose deep bodies push the envelope well past the 30k
+        // ceiling.
         let mut content = String::new();
         for n in 0..400 {
             let _ = writeln!(content, "fn item_{n}() {{");
@@ -1477,14 +1471,11 @@ mod auto_format_guard_tests {
         assert!(body.ends_with("}\n"), "the tail survives");
 
         // Wire seam: because the stored JSON is valid, the compressor can parse
-        // it and emit the outline view (full file structure, deep bodies elided
-        // with re-read instructions) instead of failing open.
-        let wired = wire_tool_output(&truncated.content, "read_file", false, runtime::context_compression::WireRewrite::Full);
+        // it, and the model reads the stored text instead of the envelope.
+        let wired = wire_tool_output(&truncated.content, "read_file", false);
         let preview: String = wired.chars().take(200).collect();
-        assert!(
-            wired.contains("[file:outline]"),
-            "the wire view must be the outline, got: {preview}"
-        );
+        assert!(wired.starts_with("[file] /tmp/big.rs · lines 1-"), "the envelope is unwrapped: {preview}");
+        assert!(wired.ends_with(body), "the stored text goes out whole: {preview}");
         assert!(
             wired.contains("re-read a narrower window"),
             "the wire view must still tell the model how to get the rest"
@@ -1536,7 +1527,7 @@ mod auto_format_guard_tests {
     /// that carries the text.
     #[test]
     fn a_run_whose_text_fits_the_cap_is_kept_whole() {
-        use runtime::context_compression::{wire_tool_output, WireRewrite};
+        use runtime::context_compression::wire_tool_output;
 
         let artifact_dir = unique_temp_path("bash-text-fits");
         // The bash call spawns from the process cwd, which the tests that
@@ -1563,7 +1554,7 @@ mod auto_format_guard_tests {
         let run: runtime::BashCommandOutput =
             serde_json::from_str(&content).expect("the result is still the run's own");
         assert_eq!(run.stdout.lines().count(), 1300, "with every line");
-        let shown = wire_tool_output(&content, "bash", false, WireRewrite::Full);
+        let shown = wire_tool_output(&content, "bash", false);
         assert!(shown.chars().count() <= cap && shown.contains("\"row\" 0650\n"), "{shown}");
         assert!(!shown.contains("retrieve_tool_output"), "nothing is missing from it");
     }
@@ -1572,7 +1563,7 @@ mod auto_format_guard_tests {
     /// out: the model is told where the log is.
     #[test]
     fn a_long_test_log_the_model_reads_folded_can_be_asked_for() {
-        use runtime::context_compression::{wire_tool_output, WireRewrite};
+        use runtime::context_compression::wire_tool_output;
 
         let artifact_dir = unique_temp_path("folded-test-log");
         // The bash call spawns from the process cwd, which the tests that
@@ -1596,7 +1587,7 @@ mod auto_format_guard_tests {
         let run: runtime::BashCommandOutput =
             serde_json::from_str(&content).expect("the result is still the run's own");
         assert_eq!(run.stdout.lines().count(), 727);
-        let shown = wire_tool_output(&content, "bash", false, WireRewrite::Full);
+        let shown = wire_tool_output(&content, "bash", false);
         assert!(shown.contains("725 passed tests collapsed") && !shown.contains("pass_0700"), "{shown}");
         let log = std::fs::read_to_string(artifact_dir.join(extract_notice_sha(&shown)))
             .expect("the notice resolves");
@@ -1741,7 +1732,7 @@ mod auto_format_guard_tests {
     /// to the disk before the result went out, and no one was told their ids.
     #[test]
     fn a_result_that_was_not_cut_leaves_no_file() {
-        use runtime::context_compression::{wire_tool_output, WireRewrite};
+        use runtime::context_compression::wire_tool_output;
 
         let artifact_dir = unique_temp_path("bash-small-artifacts");
         // The bash call spawns from the process cwd, which the tests that
@@ -1766,7 +1757,7 @@ mod auto_format_guard_tests {
             !content.contains("retrieve_tool_output"),
             "nothing was cut, so there is nothing to ask for: {content}"
         );
-        let model_view = wire_tool_output(&content, "bash", false, WireRewrite::Full);
+        let model_view = wire_tool_output(&content, "bash", false);
         assert!(
             !model_view.contains("retrieve_tool_output"),
             "nor does the wire's view say so: {model_view}"
@@ -1797,7 +1788,7 @@ mod auto_format_guard_tests {
             Some(&artifact_dir),
         )
         .expect("bash dispatch succeeds even with failing tests");
-        let model_view = wire_tool_output(&session_content, "bash", false, runtime::context_compression::WireRewrite::Full);
+        let model_view = wire_tool_output(&session_content, "bash", false);
 
         assert!(model_view.contains("test result: FAILED. 900 passed; 1 failed"));
         assert!(model_view.contains("failures:"));

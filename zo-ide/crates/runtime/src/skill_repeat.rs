@@ -102,7 +102,7 @@ mod tests {
 
     use super::fold_repeated_skill;
     use crate::compact::MICROCOMPACT_PLACEHOLDER;
-    use crate::context_compression::{wire_tool_output, WireRewrite};
+    use crate::context_compression::wire_tool_output;
     use crate::{ContentBlock, ConversationMessage};
 
     const PATH: &str = "/Users/dev/.zo/skills/release-notes/SKILL.md";
@@ -147,7 +147,7 @@ mod tests {
         assert!(!line.contains("Step 1:"), "the text is not repeated: {line}");
         assert!(line.len() * 5 < again.len(), "{} of {} chars", line.len(), again.len());
         // The line is plain text: the wire sends it as it is stored.
-        assert_eq!(wire_tool_output(&line, "Skill", false, WireRewrite::Full), line);
+        assert_eq!(wire_tool_output(&line, "Skill", false), line);
     }
 
     /// Once the earlier copy is gone — the trim cleared it — the same call is

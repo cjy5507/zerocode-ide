@@ -348,6 +348,18 @@ impl ProviderClient {
         }
     }
 
+    /// This client for a request whose last message its conversation never
+    /// gets, as the summary a turn asks for: a change of effort placed behind
+    /// that message stays the request's own. If the summary fails and the turn
+    /// goes on, the change would stand between a tool call and its result.
+    #[must_use]
+    pub fn with_own_effort_marks(self) -> Self {
+        match self {
+            Self::Anthropic(client) => Self::Anthropic(client.with_own_effort_marks()),
+            other => other,
+        }
+    }
+
     /// This client for a request that runs beside the turn's own and leaves
     /// nothing behind for the turn's next one. `None` where the two cannot
     /// run at once: the native CLI owns a whole turn, and Ollama answers one

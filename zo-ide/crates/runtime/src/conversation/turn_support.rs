@@ -677,8 +677,8 @@ where
             wire_reminders,
             messages: self.session.tool_consistent_messages(),
             tool_choice,
-            // The step governor's effort for this request, when one is
-            // installed and applies; `None` leaves the client's own effort.
+            // The effort of a skill the turn works by, else the step
+            // governor's; `None` leaves the client's own effort.
             effort_step: self.effective_effort_step(),
             effort_ceiling: self.effective_effort_ceiling(),
             // Per-turn wire-model override: the refusal fallback wins over the

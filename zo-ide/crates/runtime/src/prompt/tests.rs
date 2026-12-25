@@ -1,6 +1,6 @@
 use super::{
     collapse_blank_lines, display_context_path, normalize_instruction_content,
-    render_instruction_files, split_system_with_identity, truncate_git_status_snapshot,
+    render_instruction_files, skill_effort, split_system_with_identity, truncate_git_status_snapshot,
     ContextFile, ProjectContext, PromptMode, PromptToolReach, SkillIndexEntry,
     SystemPromptBuilder,
     CLAUDE_CODE_IDENTITY, MAX_GIT_STATUS_CHARS, MAX_GIT_STATUS_LINES,
@@ -1311,6 +1311,21 @@ fn split_real_built_prompt_preserves_identity_and_caches_context_trust_label() {
         found_trust_label,
         "static cached block should include the context trust label"
     );
+}
+
+/// The effort a skill asks for is the word its heading gives `effort`, read as
+/// `--effort` reads one. A word zo does not know asks for none.
+#[test]
+fn a_skills_effort_is_the_word_in_its_heading() {
+    use ::api::EffortLevel::{High, Low, Max};
+    let asked = |heading: &str| skill_effort(&format!("---\nname: calm\n{heading}\n---\nWork at effort: max.\n"));
+    assert_eq!(asked("effort: low"), Some(Low));
+    assert_eq!(asked("effort: \"max\"\r"), Some(Max));
+    assert_eq!(asked("effort: low\neffort: high"), Some(High), "the last one, as for the other fields");
+    for none in ["effort: calm", "effort:", "description: effort"] {
+        assert_eq!(asked(none), None, "{none}");
+    }
+    assert_eq!(skill_effort("effort: low\n"), None, "a body without a heading");
 }
 
 #[test]

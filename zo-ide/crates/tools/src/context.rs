@@ -266,15 +266,21 @@ pub struct HandedOn {
     /// names ([`ToolContext::with_handed_on`] writes them so): `web_search`
     /// turns off the same handler as `WebSearch`.
     pub disabled_tools: BTreeSet<String>,
+    /// The effort the skill read last names, for the rest of this turn. A
+    /// helper zo starts meanwhile, in this process or in a pane, starts at it
+    /// and keeps it, and hands on what its own skills name. A worker of the
+    /// window's ledger starts at the ledger's level.
+    pub skill_effort: Option<api::EffortLevel>,
 }
 
 impl HandedOn {
     /// What a helper runs under: all of it, without the hooks that are the
-    /// main conversation's alone ([`runtime::RuntimeHookConfig::for_subagent`]).
+    /// main conversation's alone ([`runtime::RuntimeHookConfig::for_subagent`])
+    /// and without the effort of the turn's skill, which the start itself reads.
     /// One that `answers_a_schema` keeps the tool it answers with.
     #[must_use]
     pub fn for_helper(&self, answers_a_schema: bool) -> Self {
-        let mut handed_on = Self { hooks: self.hooks.for_subagent(), ..self.clone() };
+        let mut handed_on = Self { hooks: self.hooks.for_subagent(), skill_effort: None, ..self.clone() };
         if answers_a_schema {
             handed_on.disabled_tools.remove("StructuredOutput");
         }
@@ -1383,6 +1389,24 @@ impl ToolContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .disabled_tools
             .clone()
+    }
+
+    /// Hold `level` as the effort of the turn's skill ([`HandedOn::skill_effort`]),
+    /// or end it with `None`.
+    pub fn set_skill_effort(&self, level: Option<api::EffortLevel>) {
+        self.handed_on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .skill_effort = level;
+    }
+
+    /// The effort a skill of this turn names, when one does.
+    #[must_use]
+    pub fn skill_effort(&self) -> Option<api::EffortLevel> {
+        self.handed_on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .skill_effort
     }
 
     /// A new user turn needs fresh design reading, including in headless sessions.

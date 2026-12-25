@@ -186,8 +186,8 @@ pub fn build_message_request(
         .as_ref()
         .and_then(|t| t.budget_tokens)
         .filter(|&budget| budget > 0);
-    // The step governor's effort for THIS request, when it decided one, else
-    // the turn's (`request_effort`).
+    // A skill's effort for THIS request, else the step governor's, else the
+    // turn's (`request_effort`).
     let requested = request_effort(request, named_effort, configured_budget);
     let thinking = requested.budget.map_or(thinking, |b| Some(api::ThinkingConfig::enabled(b)));
     // Preserve a named preset independently of its legacy numeric budget while
@@ -221,13 +221,14 @@ pub(crate) fn resolved_wire_effort(wire: &MessageRequest) -> Option<api::EffortL
     wire.effort.map(|level| api::effective_effort_for_model(level, &wire.model))
 }
 
-/// The effort a request goes out with: the turn's own, or — when the step
-/// effort governor decided one for this request
-/// (`ApiRequest::effort_step`) — the governor's level, with the
+/// The effort a request goes out with: the turn's own, or — when a skill of
+/// the turn names one, or the step effort governor decided one for this
+/// request (`ApiRequest::effort_step`) — that level, with the
 /// legacy thinking budget re-sized from the ladder preset that sends
-/// that level (`Effort::for_level`). Re-sizing is what lets a step go DOWN:
+/// it (`Effort::for_level`). Re-sizing is what lets a step go DOWN:
 /// the budget merge below is a maximum, and the turn's own budget would
-/// otherwise raise a lowered level straight back.
+/// otherwise raise a lowered level straight back. With the effort off no
+/// request names a level, whoever asks for one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct RequestEffort {
     pub(crate) named: Option<api::EffortLevel>,
@@ -239,7 +240,7 @@ pub(crate) fn request_effort(
     named_effort: Option<api::EffortLevel>,
     configured_budget: Option<u32>,
 ) -> RequestEffort {
-    let mut resolved = match request.effort_step {
+    let mut resolved = match request.effort_step.filter(|_| named_effort.is_some()) {
         Some(step) => RequestEffort {
             named: Some(step.effort),
             budget: configured_budget
@@ -481,9 +482,11 @@ impl AsyncApiClient for LiveAsyncApiClient {
             let ids = BlockIdGen(Arc::new(AtomicU64::new(text_block_id.0)));
             let retry_ids = ids.clone();
             let retry_tx = render_tx.clone();
-            let client = self
-                .client
-                .clone()
+            let mut client = self.client.clone();
+            if compaction_summary {
+                client = client.with_own_effort_marks();
+            }
+            let client = client
                 .with_anthropic_retry_notice_callback(move |notice| {
                     // One classifier for the label, the backoff schedule, and the
                     // quota-escape decision: a row that says "rate limited" while
@@ -944,8 +947,8 @@ pub(in crate::session) mod tests {
             RequestEffort { named: Some(L::High), budget: Some(crate::effort::Effort::High.budget()) }
         );
         assert_eq!(effort_with_budget_floor(down.named, down.budget), Some(L::High));
-        // Thinking off stays off whatever the step says.
-        assert_eq!(request_effort(&request, None, None).budget, None);
+        // Thinking off stays off whatever the step says, and names no level.
+        assert_eq!(request_effort(&request, None, None), RequestEffort { named: None, budget: None });
     }
 
     #[test]
@@ -1390,7 +1393,6 @@ pub(in crate::session) mod tests {
     #[test]
     fn a_heavy_ask_in_a_long_conversation_goes_out_at_xhigh_at_smart_on_every_wire() {
         use crate::effort::Effort;
-        use tokio::io::AsyncWriteExt;
         let _lock = crate::test_env_lock();
         let _world = NoLoginAnywhere::new();
         let request = ApiRequest {
@@ -1408,20 +1410,7 @@ pub(in crate::session) mod tests {
             .build()
             .expect("tokio runtime");
         runtime.block_on(async {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind the endpoint");
-            let base_url = format!("http://{}", listener.local_addr().expect("addr"));
-            // Each request is heard and refused: what left is all that counts.
-            let (heard, mut requests) = mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                while let Ok((mut socket, _)) = listener.accept().await {
-                    let _ = heard.send(one_request(&mut socket).await);
-                    let reply = "HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
-                    let _ = socket.write_all(reply.as_bytes()).await;
-                    let _ = socket.shutdown().await;
-                }
-            });
+            let (base_url, mut requests) = an_endpoint_that_refuses().await;
             let claude = api::AnthropicClient::from_auth(api::AuthSource::ApiKey("test-key".to_string()))
                 .with_base_url(&base_url);
             let responses = api::ChatGptBackendClient::new("test-key", None).with_base_url(&base_url);
@@ -1449,6 +1438,70 @@ pub(in crate::session) mod tests {
                 // A refusal sent again would be read as the next wire's request.
                 while requests.try_recv().is_ok() {}
             }
+        });
+    }
+
+    /// A summary asked for inside a turn changes the effort behind its own
+    /// instruction, a message the conversation never gets. The turn's next
+    /// request goes out without that change.
+    #[test]
+    fn a_summary_inside_a_turn_leaves_the_turns_effort_as_it_was() {
+        use api::EffortLevel::{High, Low};
+        let _lock = crate::test_env_lock();
+        let _world = NoLoginAnywhere::new();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        runtime.block_on(async {
+            let (base_url, mut requests) = an_endpoint_that_refuses().await;
+            let live = LiveAsyncApiClient::new(
+                ProviderClient::Anthropic(
+                    api::AnthropicClient::from_auth(api::AuthSource::ApiKey("test-key".to_string()))
+                        .with_base_url(&base_url),
+                ),
+                "claude-opus-5-5".to_string(),
+                AuthRoute::Auto,
+                false,
+                None,
+                GlobalToolRegistry::builtin(),
+                Some(api::ThinkingConfig::enabled(High.preset_budget_tokens())),
+                Some(High),
+            );
+            let said = |words: &str| runtime::ConversationMessage::user_text(words);
+            let answer = runtime::ConversationMessage::assistant(vec![runtime::ContentBlock::Text {
+                text: "read".to_string(),
+            }]);
+            let mut changes = Vec::new();
+            for (messages, effort, compaction_summary) in [
+                (vec![said("go on")], High, false),
+                (vec![said("go on"), answer.clone(), said("sum it up")], Low, true),
+                (vec![said("go on"), answer, said("and now")], High, false),
+            ] {
+                let request = ApiRequest {
+                    messages: Arc::new(messages),
+                    effort_step: Some(runtime::EffortStep { effort }),
+                    compaction_summary,
+                    ..go_on()
+                };
+                let (render_tx, _render_rx) = mpsc::channel(256);
+                assert!(live.stream_async(request, render_tx, BlockId(1)).await.is_err(), "the endpoint refuses");
+                let sent = requests.recv().await.expect("a request left");
+                let (_, body) = sent.split_once("\r\n\r\n").expect("a body");
+                let body: serde_json::Value = serde_json::from_str(body).expect("json");
+                assert_eq!(body["output_config"]["effort"], "high");
+                let sent_changes: Vec<serde_json::Value> = body["messages"]
+                    .as_array()
+                    .expect("messages")
+                    .iter()
+                    .map(|message| message["output_config"]["effort"].clone())
+                    .filter(|effort| !effort.is_null())
+                    .collect();
+                changes.push(sent_changes);
+                // A refusal sent again would be read as the next request.
+                while requests.try_recv().is_ok() {}
+            }
+            assert_eq!(changes, [vec![], vec![json!("low")], vec![]]);
         });
     }
 
@@ -1639,6 +1692,26 @@ pub(in crate::session) mod tests {
             }
         }
         String::from_utf8_lossy(&request).to_string()
+    }
+
+    /// An endpoint that hears each request and refuses it: what left is all
+    /// that counts.
+    async fn an_endpoint_that_refuses() -> (String, mpsc::UnboundedReceiver<String>) {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the endpoint");
+        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
+        let (heard, requests) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = heard.send(one_request(&mut socket).await);
+                let reply = "HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base_url, requests)
     }
 
     /// `body` as a whole streamed answer.

@@ -196,6 +196,10 @@ impl ToolExecutor for SubagentToolExecutor {
         self.context.begin_skill_turn();
     }
 
+    fn skill_effort(&self) -> Option<api::EffortLevel> {
+        self.context.skill_effort()
+    }
+
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, RuntimeToolError> {
         // Same contract as the main executor: unwrap the indirection first and
         // re-enter, so the sub-agent's own allow-list is checked against the
@@ -349,12 +353,12 @@ fn build_subagent_tool_executor(
     tool_executor
 }
 
-/// The route effort the provider client floors and merges by. A tier the
-/// person pinned below `ultra` (the session helper's effort) already rides
-/// as the agent's thinking budget — that tier's preset, which reads back as
-/// the tier — so the client gets none and the router's floor cannot lift it
-/// to `max`. `ultra`, which no budget reads back as, and a tier the router
-/// chose pass as they are.
+/// The route effort the provider client floors and merges by. On a route the
+/// person chose, a tier below `ultra` — theirs, or a skill's — already rides
+/// as the agent's thinking budget: that tier's preset, which reads back as the
+/// tier. The client gets none there, and the router's floor cannot lift it to
+/// `max`. `ultra`, which no budget reads back as, and every tier on another
+/// route pass as they are.
 fn client_route_effort(route_effort: Option<api::EffortLevel>, route_source: Option<&str>) -> Option<api::EffortLevel> {
     let pinned = route_source.is_some_and(super::super::smart_router::route_source_is_a_persons);
     route_effort.filter(|effort| !pinned || *effort == api::EffortLevel::Ultra)

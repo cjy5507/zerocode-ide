@@ -325,7 +325,9 @@ where
         // uncollapsed one so a first appearance stays free, and the post-dedup
         // one so a pointer-only recall clause omitted above — or a told turn
         // notice — does not make the surviving blocks look new on every
-        // iteration.
+        // iteration. A skill's effort is written though the last turn said the
+        // same: its line is the new input the changed effort starts at.
+        let news = untold.iter().any(|text| text.starts_with(super::step_effort::SKILL_EFFORT_PREFIX));
         let said = self
             .session
             .messages
@@ -334,7 +336,7 @@ where
             .rev()
             .take(PERSISTED_REMINDER_DEDUPE_WINDOW)
             .find(|(_, message)| message.role == crate::session::MessageRole::System)
-            .filter(|(_, message)| message.blocks == raw_blocks || message.blocks == blocks)
+            .filter(|(_, message)| !news && (message.blocks == raw_blocks || message.blocks == blocks))
             .map(|(at, _)| at);
         if let Some(at) = said {
             // Nothing is persisted, so nothing was delivered: undo exactly the
@@ -639,6 +641,8 @@ where
         // counter resets each turn, so a stale advisory from a prior turn must not
         // linger into one that never treadmills.
         self.replace_transient_system_reminder_by_prefix(VERIFY_TREADMILL_REMINDER_PREFIX, None);
+        // A skill's effort ends with its turn, and so does the line that says it.
+        self.replace_transient_system_reminder_by_prefix(super::step_effort::SKILL_EFFORT_PREFIX, None);
     }
 }
 

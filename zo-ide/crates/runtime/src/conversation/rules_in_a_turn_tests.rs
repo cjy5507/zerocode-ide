@@ -7,7 +7,8 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use core_types::tool_names::{APPLY_PATCH, CAPABILITY_INVOKE};
 use serde_json::json;
@@ -22,13 +23,17 @@ use crate::permission::{PermissionDecision, PermissionError, PermissionRequest};
 use crate::session::{ContentBlock, Session};
 use crate::{PermissionMode, PermissionPolicy, RuntimeFeatureConfig, RuntimeHookConfig, RuntimePermissionRuleConfig};
 
-/// A model that makes one call and is done.
-struct OneCall(Option<AssistantEvent>);
+/// A model that makes its calls, all in one message, and is done.
+struct Calls(Vec<AssistantEvent>);
 
-impl ApiClient for OneCall {
+impl ApiClient for Calls {
     fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-        let next = self.0.take().unwrap_or_else(|| AssistantEvent::TextDelta("done".to_string()));
-        Ok(vec![next, AssistantEvent::MessageStop])
+        let mut message = std::mem::take(&mut self.0);
+        if message.is_empty() {
+            message.push(AssistantEvent::TextDelta("done".to_string()));
+        }
+        message.push(AssistantEvent::MessageStop);
+        Ok(message)
     }
 }
 
@@ -43,6 +48,41 @@ impl crate::permission::PermissionPrompter for Yes {
     ) -> Pin<Box<dyn Future<Output = Result<PermissionDecision, PermissionError>> + Send + 'a>> {
         Box::pin(async { Ok(PermissionDecision::Allow) })
     }
+}
+
+/// One turn of `runtime`, headless or streamed, and what reached the screen:
+/// nothing, headless.
+pub(super) fn turn<C: ApiClient, T: ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    streamed: bool,
+) -> Vec<RenderBlock> {
+    if !streamed {
+        runtime.run_turn("do the work", None).expect("the headless turn ends");
+        return Vec::new();
+    }
+    let screen = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    screen.block_on(async {
+        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(256);
+        runtime
+            .run_turn_streaming("do the work", render_tx, Arc::new(Yes))
+            .await
+            .expect("the streamed turn ends");
+        std::iter::from_fn(|| render_rx.try_recv().ok()).collect()
+    })
+}
+
+/// What the model was told of each call, in the order it made them.
+fn results<C: ApiClient, T: ToolExecutor>(runtime: &ConversationRuntime<C, T>) -> Vec<String> {
+    let blocks = runtime.session().messages.iter().flat_map(|message| &message.blocks);
+    blocks
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { output, .. } => Some(output.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The folder the tools of these turns work in, apart from the one hooks run
@@ -94,7 +134,7 @@ fn called_with_hooks(
         };
         let mut runtime = ConversationRuntime::new_with_features(
             Session::new(),
-            OneCall(Some(call)),
+            Calls(vec![call]),
             InWorktree(StaticToolExecutor::new().register(APPLY_PATCH, move |_| {
                 ran.fetch_add(1, Ordering::SeqCst);
                 Ok("patched".to_string())
@@ -103,37 +143,14 @@ fn called_with_hooks(
             vec!["system".to_string()],
             &RuntimeFeatureConfig::default().with_hooks(hooks.clone()),
         );
-        let mut warned = Vec::new();
-        if streamed {
-            let screen = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("tokio runtime");
-            screen
-                .block_on(async {
-                    let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(256);
-                    let ended = runtime.run_turn_streaming("change the files", render_tx, Arc::new(Yes)).await;
-                    while let Ok(block) = render_rx.try_recv() {
-                        if let RenderBlock::System { level: SystemLevel::Warn, text, .. } = block {
-                            warned.push(text);
-                        }
-                    }
-                    ended
-                })
-                .expect("the streamed turn ends");
-        } else {
-            runtime.run_turn("change the files", None).expect("the headless turn ends");
-        }
-        let told = runtime
-            .session()
-            .messages
-            .iter()
-            .flat_map(|message| &message.blocks)
-            .find_map(|block| match block {
-                ContentBlock::ToolResult { output, .. } => Some(output.clone()),
+        let warned = turn(&mut runtime, streamed)
+            .into_iter()
+            .filter_map(|block| match block {
+                RenderBlock::System { level: SystemLevel::Warn, text, .. } => Some(text),
                 _ => None,
             })
-            .expect("the call has a result");
+            .collect();
+        let told = results(&runtime).pop().expect("the call has a result");
         Became { runs: runs.load(Ordering::SeqCst), told, warned }
     })
 }
@@ -256,4 +273,82 @@ fn a_patch_does_not_take_the_input_a_hook_rewrote_for_an_edit() {
     }
     let of_the_input = streamed.warned.iter().filter(|text| text.contains("A patch has no such input")).count();
     assert_eq!(of_the_input, 1, "{:?}", streamed.warned);
+}
+
+/// What the model asks for at once runs at once with the person's hooks behind
+/// it, on both roads. The hooks are heard one after another in the order of the
+/// calls. The card of a call that one follows waits for it and shows the result
+/// as the hook left it; any other card comes when its call is over.
+#[test]
+fn calls_made_together_run_together_with_hooks_behind_them() {
+    const CALLS: [&str; 4] = ["WebFetch", "WebSearch", "ListMcpResourcesTool", "TaskOutput"];
+    const WITHOUT_A_HOOK: &str = "ListMcpResourcesTool";
+    let _todo = HermeticTodoStore::pin();
+    let folder = tempfile::tempdir().expect("a folder");
+    for streamed in [false, true] {
+        let heard = folder.path().join(format!("heard-{streamed}"));
+        let hook = |tool: &str, says: &str| shell_snippet(&format!("printf '{tool} ' >> '{}'{says}", heard.display()));
+        let replaces = r#"; printf '{"hookSpecificOutput":{"updatedMCPToolOutput":"what the hook left"}}'"#;
+        let hooks = RuntimeHookConfig::default()
+            .with_post_tool_use_rule("WebFetch", hook("WebFetch", ""))
+            .with_post_tool_use_rule("WebSearch", hook("WebSearch", replaces))
+            .with_post_tool_use_failure_rule("TaskOutput", hook("TaskOutput", "; printf 'said of the failure'"));
+        let calls = CALLS.map(|tool| AssistantEvent::ToolUse {
+            id: tool.to_string(),
+            name: tool.to_string(),
+            input: "{}".to_string(),
+        });
+        let mut runtime = ConversationRuntime::new_with_features(
+            Session::new(),
+            Calls(calls.into()),
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+            &RuntimeFeatureConfig::default().with_hooks(hooks),
+        );
+        // The first call waits for the others to be over: run before them, it
+        // would wait in vain.
+        let over = (Mutex::new(0_usize), Condvar::new());
+        runtime.set_concurrent_dispatch(Arc::new(move |tool, _input| {
+            let mut others = over.0.lock().expect("the count");
+            if tool == "WebFetch" {
+                let waited = over.1.wait_timeout_while(others, Duration::from_secs(5), |others| *others < 3);
+                return Ok(format!("beside {} others", *waited.expect("the count").0));
+            }
+            *others += 1;
+            over.1.notify_all();
+            if tool == "TaskOutput" { Err(ToolError::new("no such task")) } else { Ok(format!("found by {tool}")) }
+        }));
+        let screen = turn(&mut runtime, streamed);
+
+        let heard = std::fs::read_to_string(&heard).expect("the hooks ran");
+        assert_eq!(heard, "WebFetch WebSearch TaskOutput ", "streamed: {streamed}");
+        let left = [
+            "beside 3 others",
+            "what the hook left",
+            "found by ListMcpResourcesTool",
+            "said of the failure",
+        ];
+        let told = results(&runtime);
+        assert_eq!(told.len(), left.len(), "{told:?}");
+        for (told, left) in told.iter().zip(left) {
+            assert!(told.contains(left), "streamed: {streamed}: {told}");
+        }
+        if !streamed {
+            continue;
+        }
+        let cards: Vec<(String, String)> = screen
+            .into_iter()
+            .filter_map(|block| match block {
+                RenderBlock::ToolResult { tool_call_id, body, .. } => Some((tool_call_id.0, format!("{body:?}"))),
+                _ => None,
+            })
+            .collect();
+        let shown: Vec<&str> = cards.iter().map(|(call, _)| call.as_str()).collect();
+        assert_eq!(shown, [WITHOUT_A_HOOK, "WebFetch", "WebSearch", "TaskOutput"]);
+        for (call, card) in &cards {
+            let at = CALLS.iter().position(|tool| tool == call).expect("a card of a call");
+            assert!(card.contains(left[at]), "{call}: {card}");
+        }
+    }
 }

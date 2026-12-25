@@ -13,7 +13,12 @@ use std::fmt::Write as _;
 
 use crate::bash::BashCommandOutput;
 use crate::context_compression::compact_bash_stream;
-use crate::file_ops::ReadFileOutput;
+use crate::file_ops::{ReadFileOutput, TextFilePayload};
+
+/// The cap of a result whose tool names none, and of the text a read hands
+/// back: held when the result is stored, and on the wire for a read stored
+/// before reads had a cap (`context_compression`).
+pub(crate) const RESULT_MAX_CHARS: usize = 30_000;
 
 /// Configuration for the output-truncation middleware.
 #[derive(Debug, Clone)]
@@ -62,7 +67,7 @@ impl Default for TruncationConfig {
         tool_overrides.insert(core_types::tool_names::CoreTool::Bash.handler().to_string(), 16_384);
         tool_overrides.insert(SKILL_TOOL.to_string(), SKILL_RESULT_CHARS);
         Self {
-            default_max_chars: 30_000,
+            default_max_chars: RESULT_MAX_CHARS,
             tool_overrides,
         }
     }
@@ -79,9 +84,9 @@ pub struct TruncatedOutput {
 
 /// Tools whose result is a JSON envelope that downstream consumers re-parse
 /// (the TUI renderer reads `filePath`/`content`/`structuredPatch`, and the wire
-/// seam re-parses it to build the outline view). A blind `chars().take()` on
-/// such an envelope cuts it mid-JSON and yields invalid JSON, which both breaks
-/// the renderer and forces the wire compressor to fail-open (no outline).
+/// seam re-parses it to unwrap it). A blind `chars().take()` on such an
+/// envelope cuts it mid-JSON and yields invalid JSON, which both breaks the
+/// renderer and forces the wire compressor to fail-open (the JSON goes out).
 ///
 /// These tools are exempt from RAW-envelope char truncation — but no longer
 /// from the cap itself: [`digest_read_file_envelope`] shortens the `content`
@@ -114,8 +119,7 @@ pub fn truncate_tool_output(
     // JSON-envelope tools are returned intact when oversized: cutting their
     // envelope mid-string would store invalid JSON. An EXPLICIT per-tool override
     // is an opt-in to raw truncation and still wins, so the documented override
-    // capability is preserved; absent one, the envelope is left whole and its
-    // model-facing size is bounded by the structural/outline compression pass.
+    // capability is preserved; absent one, the envelope is left whole.
     if explicit_override.is_none() && is_json_envelope_tool(tool_name) {
         // Cap the envelope's BODY rather than the envelope: `content` becomes a
         // head+tail digest and the payload gains `contentTruncated` /
@@ -212,21 +216,30 @@ pub fn truncate_tool_output(
 #[must_use]
 fn digest_read_file_envelope(output: &str, limit: usize) -> Option<String> {
     let mut parsed: ReadFileOutput = serde_json::from_str(output).ok()?;
-    let original_chars = parsed.file.content.chars().count();
-    if original_chars <= limit {
+    if !shorten_read_body(&mut parsed.file, limit) {
         return None;
     }
-    parsed.file.content = digest_text_head_tail(&parsed.file.content, limit, "file content", "re-read a narrower window");
-    parsed.file.content_truncated = true;
-    parsed.file.original_content_chars = Some(original_chars);
+    serde_json::to_string_pretty(&parsed).ok()
+}
+
+/// Cut a read's text to `limit` chars, its head and its tail kept, and say so
+/// in its notice. `false`, and nothing changed, when it already fits.
+pub(crate) fn shorten_read_body(file: &mut TextFilePayload, limit: usize) -> bool {
+    let original_chars = file.content.chars().count();
+    if original_chars <= limit {
+        return false;
+    }
+    file.content = digest_text_head_tail(&file.content, limit, "file content", "re-read a narrower window");
+    file.content_truncated = true;
+    file.original_content_chars = Some(original_chars);
     let note = format!(
         "content shortened to {limit} chars of {original_chars} — re-read a narrower window with offset/limit (offset: the first line, counted from 1)"
     );
-    parsed.file.notice = Some(match parsed.file.notice.take() {
+    file.notice = Some(match file.notice.take() {
         Some(existing) => format!("{existing} · {note}"),
         None => note,
     });
-    serde_json::to_string_pretty(&parsed).ok()
+    true
 }
 
 /// Shorten an over-cap skill envelope inside its JSON — `Skill`'s one skill,
@@ -1394,12 +1407,7 @@ mod tests {
             let capped = truncate_tool_output(raw, tool, &cfg);
             assert!(capped.was_truncated && capped.content.chars().count() <= cfg.limit_for(tool));
             serde_json::from_str::<serde_json::Value>(&capped.content).expect("the envelope is still JSON");
-            let shown = crate::context_compression::wire_tool_output(
-                &capped.content,
-                tool,
-                false,
-                crate::context_compression::WireRewrite::Lossless,
-            );
+            let shown = crate::context_compression::wire_tool_output(&capped.content, tool, false);
             assert!(shown.contains("\nStep 1: do what") && shown.contains("Step 1500: do what"), "{tool}: head and tail stay");
             let note = shown
                 .lines()

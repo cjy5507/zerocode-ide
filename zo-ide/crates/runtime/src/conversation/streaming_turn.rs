@@ -640,6 +640,8 @@ struct PrecomputedStreamingToolResult {
     finished: std::time::Instant,
     /// The person stopped it before it came back on its own.
     cancelled: bool,
+    /// Its card stands on the screen. One that a hook follows is still to come.
+    rendered: bool,
 }
 
 struct StreamingWaveCompletion {
@@ -896,7 +898,6 @@ where
         self.heuristic_stop_nudges = 0;
         self.progress_marker_at_last_signal = 0;
         self.full_compactions_this_turn = 0;
-        self.begin_step_effort_turn(false);
         self.fold_finished_refusal_turn();
         self.refusal_compaction = None;
         // Reset the per-leg refusal override before deciding whether the
@@ -921,6 +922,8 @@ where
         // Refusal-dry sees the would-be wire model only after the ordinary
         // refusal reset and quota/escalation state have settled.
         self.begin_turn_refusal_fallback();
+        // Behind them all: the turn's first step is read on the model it runs on.
+        self.begin_step_effort_turn(false);
         // A user turn is genuine new intent: reset the cross-turn re-read tally
         // so legitimately re-reading the same file across separate user-driven
         // turns never accumulates into a false cross-turn stop.
@@ -3134,32 +3137,25 @@ where
             // in one message ran one after another before, each waiting for
             // the previous subagent to finish although the model had asked
             // for them together, as Claude Code runs its `Task` calls
-            // ("병렬로 돌리지 않음", 2026-09-03). Only a batch with no
-            // post-tool hooks takes waves; otherwise every tool runs serially
-            // in model order so hook order is kept.
+            // ("병렬로 돌리지 않음", 2026-09-03). The person's hooks behind the
+            // calls of a wave run in Pass 3, one after another in model order.
             let mut precomputed: HashMap<usize, PrecomputedStreamingToolResult> = HashMap::new();
-            let has_matching_post_hook = prepared.iter().any(|p| {
-                [HookEvent::PostToolUse, HookEvent::PostToolUseFailure]
-                    .into_iter()
-                    .any(|event| self.hook_runner.matching_rule_count(event, &p.tool_name, &p.effective_input) > 0)
-            });
-            let waves = if !has_matching_post_hook
-                && !self.streaming_parallel_batch_has_repetition_risk(&prepared)
-            {
+            let waves = if self.streaming_parallel_batch_has_repetition_risk(&prepared) {
+                Vec::new()
+            } else {
                 parallel_waves(
                     prepared
                         .iter()
                         .enumerate()
                         .map(|(idx, p)| (idx, p.tool_name.as_str(), &p.permission_outcome)),
                 )
-            } else {
-                Vec::new()
             };
             let mut waves = waves.into_iter().peekable();
 
             // ── Pass 3: Process results in order ──
-            // Precomputed parallel tools have already rendered as they completed;
-            // this pass only appends them to the transcript in model order.
+            // Precomputed parallel tools have already rendered as they completed,
+            // but for those a hook follows; this pass appends them to the
+            // transcript in model order.
             // Non-precomputed tools execute one-by-one. In the live TUI path a
             // `concurrent_dispatch` seam is installed; send every ordinary tool
             // through `spawn_blocking` there so even single Read/Edit/Skill calls
@@ -3169,6 +3165,7 @@ where
             // batch actually accomplished rather than what it merely attempted.
             let batch_results_from = tool_results.len();
             let mut batch_hard_stops = ToolBatchRepetitionHardStops::default();
+            let skill_effort = self.skill_effort_step();
             for (idx, p) in prepared.iter().enumerate() {
                 if waves.peek().is_some_and(|wave| wave[0] == idx) {
                     let wave = waves.next().unwrap_or_default();
@@ -3201,7 +3198,7 @@ where
                             id_gen: &id_gen,
                             rollback_message_count: message_count_before,
                         },
-                        false,
+                        !precomputed_result.rendered,
                         &mut batch_hard_stops,
                     )
                     .await?
@@ -3546,6 +3543,7 @@ where
             // turn loop) so the next streamed request keeps the plan in view.
             self.nudge_serial_reads_after_batch();
             self.govern_step_after_batch();
+            self.tell_skill_effort(skill_effort);
             self.reinject_todo_progress_reminder();
             self.fire_post_batch_lifecycle_hooks_async().await;
         }
@@ -3613,14 +3611,21 @@ where
             }
             let StreamingWaveCompletion { idx, tool_start, finished, outcome } = completion;
             let (output, kind, cancelled) = outcome;
+            let p = &prepared[idx];
             if cancelled {
-                self.mark_streaming_tool_cancelled(iterations, &prepared[idx], render_tx, id_gen, message_count_before).await?;
+                self.mark_streaming_tool_cancelled(iterations, p, render_tx, id_gen, message_count_before).await?;
             }
-            self.render_precomputed_streaming_tool_result(
-                iterations, &prepared[idx], &output.text, kind,
-                StreamingToolRenderContext { render_tx, id_gen, rollback_message_count: message_count_before },
-            ).await?;
-            precomputed.insert(idx, PrecomputedStreamingToolResult { output, kind, tool_start, finished, cancelled });
+            // A hook behind the call may change its result or refuse it: the
+            // card waits for what it leaves.
+            let hook = if kind.is_error() { HookEvent::PostToolUseFailure } else { HookEvent::PostToolUse };
+            let rendered = self.hook_runner.matching_rule_count(hook, &p.tool_name, &p.effective_input) == 0;
+            if rendered {
+                self.render_precomputed_streaming_tool_result(
+                    iterations, p, &output.text, kind,
+                    StreamingToolRenderContext { render_tx, id_gen, rollback_message_count: message_count_before },
+                ).await?;
+            }
+            precomputed.insert(idx, PrecomputedStreamingToolResult { output, kind, tool_start, finished, cancelled, rendered });
         }
         Ok(())
     }

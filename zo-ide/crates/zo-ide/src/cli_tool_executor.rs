@@ -247,6 +247,10 @@ impl ToolExecutor for CliToolExecutor {
         self.tool_registry.context().begin_skill_turn();
     }
 
+    fn skill_effort(&self) -> Option<api::EffortLevel> {
+        self.tool_registry.context().skill_effort()
+    }
+
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         self.execute_result(tool_name, input).map(|result| result.text)
     }

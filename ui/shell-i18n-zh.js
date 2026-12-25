@@ -1353,7 +1353,7 @@ registerI18nCatalog("zh", {
     "settings.typesafe.effortSummary": "判断工作者的这一轮是否卡住，并决定下一轮的思考深度是提高、降低还是保持。开启后，在下一轮之前调整一级。",
     "settings.typesafe.step_effort": "逐步思考深度调节",
     "settings.typesafe.step_effortSummary": "判断 zo 在一轮中的每一步应思考多深。开启后，普通步骤想得更少，卡住时回到所选的深度。",
-    "settings.typesafe.step_effortHint": "在 zo 的一轮中按每次请求调节思考深度（推理力度）。现有规则查看之前的工具调用（是否只读取、是否重复同一调用、测试是否失败），把下一次请求的深度调到比所选低一级，或调回所选的深度；只在规则拿不准的步骤以及每五步一次时请求判断。发送的只是该轮前 2,000 个字符，外加一行数字。不设置时只运行规则并记录，不发送任何内容。",
+    "settings.typesafe.step_effortHint": "在 zo 的一轮中按每次请求调节思考深度（推理力度）。现有规则查看之前的工具调用（是否只读取、是否重复同一调用、测试是否失败），把下一次请求的深度调到比所选低一级，或调回所选的深度；只在规则拿不准的步骤以及每五步一次时请求判断。发送的只是该轮前 2,000 个字符，外加一行数字。不设置时只运行规则并记录，不发送任何内容。在 Claude、GPT、Gemini 和 Grok 上，即使开启也不改变深度，只作记录。",
     "settings.typesafe.agent_tool": "代理专用的判断工具",
     "settings.typesafe.custom": "我创建的决策",
     "settings.typesafe.customSummary": "设置问题、触发时机和提交给模型的输入。保存后仅记录结果，开启后可将达标的回答传给智能体。",
