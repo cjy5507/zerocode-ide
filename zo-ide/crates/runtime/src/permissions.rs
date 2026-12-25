@@ -1710,8 +1710,10 @@ impl PermissionRule {
                 PermissionRuleMatcher::Any => !name.by_path || action == PermissionRuleAction::Allow,
                 PermissionRuleMatcher::Files(files) if action == PermissionRuleAction::Allow => any(&|text| files.let_through(text)),
                 PermissionRuleMatcher::Files(files) => any(&|text| files.hold_back(text)),
+                // `also` is the name the call gives. The whole input, the first of
+                // `named`, is no name, whatever letters it holds.
                 PermissionRuleMatcher::Exact(skill) if self.tool_name == "skill" && action != PermissionRuleAction::Allow => {
-                    any(&|asked| loads_skill(asked, skill))
+                    any(&|text| text == skill) || also.iter().any(|asked| loads_skill(asked, skill))
                 }
                 PermissionRuleMatcher::Exact(expected) => any(&|text| text == expected),
                 PermissionRuleMatcher::Prefix(prefix) => any(&|text| text.starts_with(prefix.as_str())),
@@ -3495,6 +3497,11 @@ mod tests {
         }
         assert_eq!(rules_say(&under("Skill(deploy-prod)=deny"), "Skill", &asked("deploy-prod-2")), "nothing");
         assert_eq!(rules_say(&under("Skill(deploy-prod)=allow"), "Skill", &asked("deploy-prod")), "allow");
+        // The letters of the whole input, `{"skill":"review"}`, are no name of a
+        // skill; the letters of what stands in the field are, as the loader reads them.
+        assert_eq!(rules_say(&under("Skill(skill-review)=deny"), "Skill", &asked("review")), "nothing");
+        assert_eq!(rules_say(&under("Skill(skill-review)=deny"), "Skill", &asked("skill_review")), "deny");
+        assert_eq!(rules_say(&under("Skill(deploy-prod)=deny"), "Skill", &asked("{deploy-prod}")), "deny");
         // A skill may have a name that ends like a range, and no other tool looks
         // past the letters.
         assert_eq!(rules_say(&under("Skill(odd#L2)=deny"), "Skill", &asked("Odd#L2")), "deny");
