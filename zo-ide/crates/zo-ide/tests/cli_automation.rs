@@ -684,6 +684,74 @@ async fn provider_failure_is_a_failed_result_and_nonzero_exit() {
     assert!(events(&result).iter().any(|event|event["type"]=="result" && event["status"]=="failed"));
 }
 
+/// A model that says nothing, however often it is asked, has given no answer:
+/// the run fails with the sentence zo puts in its place, and leaves the file
+/// the answer was to go to as it was.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_run_that_gets_no_answer_is_a_failed_run() {
+    let f = Fixture::new();
+    let service = ScriptedAnthropicService::text("").await.unwrap();
+    let answer = f.cwd.join("answer.txt");
+    fs::write(&answer, "prior").unwrap();
+    let args = ["--json", "--model", "claude-sonnet-4-6", "--last-message", answer.to_str().unwrap(), "plain question"];
+    let run = f.run(&args, "", Some(&service)).await;
+    let sentence = "The model returned no assistant content after retries.";
+    failed(&run, sentence);
+    let result = events(&run).pop().unwrap();
+    assert_eq!((&result["type"], &result["status"]), (&json!("result"), &json!("failed")), "{result}");
+    assert!(result["error"].as_str().unwrap().starts_with(sentence), "{result}");
+    assert_eq!(fs::read_to_string(&answer).unwrap(), "prior");
+}
+
+/// The last turn decides: a loop that answers after a question that got no
+/// answer leaves a run that has one.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_loop_that_answers_after_a_question_without_an_answer_ends_the_run_well() {
+    use tokio::io::AsyncBufReadExt;
+
+    let f = Fixture::new();
+    let model = ["--json", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only"];
+    let silent = ScriptedAnthropicService::text("").await.unwrap();
+    failed(&f.run(&[&model[..], &["plain question"]].concat(), "", Some(&silent)).await, "no assistant content");
+    // As many empty answers as one question is asked for, and then the loop's.
+    let mut answers = vec![plain_text_sse("msg_silent", ""); silent.request_bodies().await.len()];
+    answers.push(plain_text_sse("msg_loop", "loop answer"));
+    let (address, _requests, server) = spawn_cancel_sse_server(answers).await;
+
+    let answer = f.cwd.join("answer.txt");
+    let mut command = f.command(&[&model[..], &["--stdin-lines", "--last-message", answer.to_str().unwrap()]].concat(), None);
+    command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+    let mut child = command.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output_lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut seen = Vec::new();
+    for (line, told) in [("plain question\n", "no assistant content"), ("/loop 1 look again\n", "loop answer")] {
+        input.write_all(line.as_bytes()).await.unwrap();
+        input.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !output_lines.next_line().await.unwrap().expect("the session goes on").contains(told) {}
+        })
+        .await
+        .expect(told);
+        wait_for_idle_model_reply(&mut input, &mut output_lines, &mut seen).await;
+    }
+    drop(input);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(line) = output_lines.next_line().await.unwrap() {
+            seen.push(serde_json::from_str(&line).unwrap());
+        }
+    })
+    .await
+    .expect("the session ends with its input");
+    let status = child.wait().await.unwrap();
+    server.abort();
+
+    let result = seen.last().unwrap();
+    assert_eq!((&result["type"], &result["status"]), (&json!("result"), &json!("succeeded")), "{seen:#?}");
+    assert!(status.success());
+    assert_eq!(fs::read_to_string(&answer).unwrap(), "loop answer");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor="multi_thread", worker_threads=2)]
 async fn plugin_management_and_discovery_use_enabled_provenance_without_execution() {

@@ -714,6 +714,7 @@ async fn run_frontend(
         CancelPolicy::InteractivePlain
     };
     let mut last_turn_cancelled = false;
+    let mut last_turn_unanswered = None;
     let mut stale_prompt: Option<CancelledPrompt> = None;
 
     // 첫 idle 표시 전에 지속 수신기를 등록해 유휴 Ctrl-C 가 기본 시그널로
@@ -865,6 +866,7 @@ async fn run_frontend(
         if let Some(prompt) = turn {
             last_interrupt = None;
             let completion = run_one_turn(&mut session, &prompt, &mut renderer, &mut input_rx, &mut ctrl_c, reporter.as_ref(), None).await;
+            last_turn_unanswered = completion.outcome.summary.as_ref().and_then(unanswered);
             if let Some(reason) = exit_after_turn(&completion, &mut last_turn_cancelled) {
                 break reason;
             }
@@ -877,6 +879,7 @@ async fn run_frontend(
             &mut ctrl_c,
             reporter.as_ref(),
             headless_loop.as_ref().and_then(HeadlessLoopRun::id),
+            &mut last_turn_unanswered,
         )
         .await
             == Drive::Leaving
@@ -904,6 +907,7 @@ async fn run_frontend(
             reason,
             invocation_failure: session.invocation_failure().map(str::to_string),
             last_turn_cancelled,
+            last_turn_unanswered,
             has_schema: session.invocation.schema.is_some(),
             cancel_policy,
         },
@@ -925,9 +929,20 @@ fn exit_after_turn(
     })
 }
 
+/// The sentence that stands where a turn's answer would: the model declined
+/// the request to the end, or said nothing however often it was asked. Such a
+/// turn ends well, so that the conversation goes on from it.
+fn unanswered(summary: &runtime::TurnSummary) -> Option<String> {
+    let decline = summary.assistant_messages.last().and_then(|message| message.decline);
+    (summary.unanswered_attempts.is_some() || decline.is_some_and(|kind| !kind.is_tool_verdict()))
+        .then(|| crate::automation::final_assistant_text(summary))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CancelPolicy {
     InteractivePlain,
+    /// The caller waits for an answer: a run that ends without one, cancelled
+    /// or [`unanswered`], has failed.
     FailOnCancel,
     HeadlessLoop,
 }
@@ -936,6 +951,7 @@ struct RunExitInput {
     reason: ExitReason,
     invocation_failure: Option<String>,
     last_turn_cancelled: bool,
+    last_turn_unanswered: Option<String>,
     has_schema: bool,
     cancel_policy: CancelPolicy,
 }
@@ -947,8 +963,8 @@ fn finalize_run<W: Write>(
 ) -> Result<HeadlessRunOutcome, String> {
     let cancelled = input.last_turn_cancelled || input.reason == ExitReason::Interrupted;
     let mut failure = input.invocation_failure;
-    if failure.is_none() && input.cancel_policy == CancelPolicy::FailOnCancel && cancelled {
-        failure = Some(TurnAborted::UserCancelled.to_string());
+    if failure.is_none() && input.cancel_policy == CancelPolicy::FailOnCancel {
+        failure = if cancelled { Some(TurnAborted::UserCancelled.to_string()) } else { input.last_turn_unanswered };
     }
     let stopped = matches!(input.reason, ExitReason::AutonomousLimit | ExitReason::Interrupted)
         .then(|| format!("run ended: {:?}", input.reason));
@@ -2060,6 +2076,8 @@ struct HeadlessFrontend<'a, W: Write> {
     reporter: Option<&'a HookReporter>,
     /// The `--loop-*` loop, whose iterations get a machine-facing boundary record.
     headless_id: Option<&'a str>,
+    /// What stands in place of the last asked turn's answer ([`unanswered`]).
+    unanswered: &'a mut Option<String>,
 }
 
 impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
@@ -2080,6 +2098,8 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
         prompt: &str,
         writes: crate::autonomy::TurnWrites,
     ) -> Option<TurnOutcome> {
+        // The goal or the loop says how its own turns ended.
+        *self.unanswered = None;
         let completion = run_one_turn(
             self.session,
             prompt,
@@ -2132,6 +2152,7 @@ async fn drive_autonomy<W: Write>(
     ctrl_c: &mut CtrlC,
     reporter: Option<&HookReporter>,
     headless_id: Option<&str>,
+    unanswered: &mut Option<String>,
 ) -> Drive {
     let mut front = HeadlessFrontend {
         session,
@@ -2140,6 +2161,7 @@ async fn drive_autonomy<W: Write>(
         ctrl_c,
         reporter,
         headless_id,
+        unanswered,
     };
     driver::drive(&mut front).await
 }
@@ -2913,6 +2935,7 @@ mod tests {
             reason,
             invocation_failure: None,
             last_turn_cancelled,
+            last_turn_unanswered: None,
             has_schema,
             cancel_policy,
         };
@@ -2988,6 +3011,25 @@ mod tests {
         assert_eq!(loop_res.expect("headless loop exit").exit_code, crate::autonomy::limits::HEADLESS_LOOP_EXIT_INTERRUPTED);
         assert_eq!(std::fs::read_to_string(&last_path).expect("read"), "prior");
         assert!(loop_events.iter().any(|event| event["type"] == "result" && event["status"] == "failed"));
+    }
+
+    /// A decline that stood to the end and an answer that never came are told
+    /// from an answer by what the turn recorded, not by its words.
+    #[test]
+    fn a_turn_without_an_answer_is_known_by_its_record() {
+        use core_types::session::{ContentBlock, ConversationMessage, DeclineKind};
+        let ended_on = |decline, unanswered_attempts| {
+            let mut message = ConversationMessage::assistant(vec![ContentBlock::Text { text: "a sentence".into() }]);
+            message.decline = decline;
+            let assistant_messages = vec![message];
+            let summary = crate::session::stream::tests::test_summary(0);
+            super::unanswered(&runtime::TurnSummary { assistant_messages, unanswered_attempts, ..summary })
+        };
+        let sentence = Some("a sentence".to_string());
+        assert_eq!(ended_on(None, None), None, "an answer");
+        assert_eq!(ended_on(None, Some(6)), sentence);
+        assert_eq!(ended_on(Some(DeclineKind::Surfaced), None), sentence);
+        assert_eq!(ended_on(Some(DeclineKind::Standing), None), sentence);
     }
 
     #[test]

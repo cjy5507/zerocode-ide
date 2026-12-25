@@ -22,7 +22,7 @@ use super::{
 };
 use crate::message_stream::types::{BlockId, RenderBlock};
 use crate::permissions::{PermissionMode, PermissionPolicy};
-use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
+use crate::session::{ContentBlock, ConversationMessage, DeclineKind, MessageRole, Session};
 use core_types::retry_signal::{
     REFUSAL_CONTEXT_CLEANED_WARN, REFUSAL_STANDING_NOTICE, REFUSAL_STANDING_REPEAT_NOTICE,
 };
@@ -455,6 +455,7 @@ fn the_same_words_after_a_decline_that_stood_send_nothing_and_record_nothing() {
         );
         assert_eq!(summary.iterations, 0, "and makes no round-trip");
         assert_eq!(answer_of(summary), Some(REFUSAL_STANDING_REPEAT_NOTICE), "and answers with that line");
+        assert_eq!(summary.assistant_messages[0].decline, Some(DeclineKind::Standing), "marked as no answer");
     }
 }
 
@@ -501,6 +502,7 @@ fn the_headless_loop_sends_nothing_for_the_same_words_either() {
             Some(REFUSAL_STANDING_REPEAT_NOTICE),
             "and its headless result is the one line"
         );
+        assert_eq!(summary.assistant_messages[0].decline, Some(DeclineKind::Standing), "marked as no answer");
     }
     let last = runtime.session.messages.last().expect("the standing notice");
     assert_eq!(words_of(last), Some(REFUSAL_STANDING_NOTICE), "the conversation still ends on it");
