@@ -271,6 +271,15 @@ pub const BROWSER_DOOR_BUDGET_MS: u64 = BROWSER_WAIT_MAX_MS;
 /// byte it returns, so the engine's wait is bounded here, once — and a page
 /// verb can hold a walk no longer than this.
 pub const BROWSER_CALLBACK_DEADLINE_MS: u64 = 5_000;
+
+/// How long the person's card stands for a press in a page (§1.5). Under a
+/// desktop press's ([`crate::computer_use::COMPUTER_CONFIRM_TIMEOUT_MS`]): an
+/// agent's shell gives a command two minutes by default, and one that nobody
+/// answered is to say so inside them.
+pub const BROWSER_ASK_MS: u64 = 100_000;
+/// The shim's own clock: its usual one on each side of that card.
+pub const BROWSER_LONGEST_DEADLINE_SECONDS: u64 =
+    BROWSER_ASK_MS.div_ceil(1_000) + 2 * SHIM_DEADLINE_SECONDS as u64;
 /// The name an `eval` expression reaches the form pair by (t-37883):
 /// `zerocode.fields()` and `zerocode.fill({handle: value})` inside one script.
 pub const BROWSER_EVAL_FORM_OBJECT: &str = "zerocode";
@@ -2468,6 +2477,11 @@ pub fn usage() -> String {
             "사람이 「내가 조작」으로 쥔 작업 탭은 {WORKSPACE_PERSON_CONTROLLED}로 바로 답합니다(--json 답은 error.resume={RESUME_PERSON}). 「다시 맡기기」 뒤 marks로 다시 보고 이어 가세요."
         )
         .as_str(),
+        format!(
+            "결제·이체·삭제라고 적힌 단추를 누르면 창이 먼저 사람에게 묻습니다(다른 페이지를 열거나 고르기만 하는 것과 이 컴퓨터의 페이지(localhost)는 빼고, 설정에서 켠 종류만). 답이 올 때까지 그 명령이 {}초까지 기다립니다. 거부되거나 답이 없으면 누르지 않고 그렇게 말합니다 — 다시 누르지 말고 사람에게 알리세요.",
+            BROWSER_ASK_MS / 1_000
+        )
+        .as_str(),
         "",
         "라벨은 `list`가 말해 줍니다. 주소는 http(s)·file·about:blank만 —",
         "창의 주소창과 같은 규칙입니다.",
@@ -2653,7 +2667,7 @@ fn bridge_shim<'a>(
         capability_header: "x-zerocode-browser-token",
         capability_missing: "this pane has no browser capability",
         hook_token_var,
-        deadline_seconds: u64::from(SHIM_DEADLINE_SECONDS),
+        deadline_seconds: BROWSER_LONGEST_DEADLINE_SECONDS,
         stdin_flags: true,
         pane_header: Some(PANE_HEADER),
         cwd_verbs: &[],
@@ -3034,7 +3048,7 @@ printf 'ok\n200'
             "$env:ZEROCODE_PANE_KEY",
             "'x-zerocode-pane', $pane",
             "this pane has no browser capability",
-            "$request.Timeout = 15000",
+            "$request.Timeout = 130000",
             "zerocode-browser list",
         ] {
             assert!(

@@ -5,16 +5,19 @@
 //! the CLI request that needs it, bounded by the table.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zerocode_core::agent_browser::BROWSER_ASK_MS;
 use zerocode_core::computer_use::{COMPUTER_CONFIRM_TIMEOUT_MS, ConfirmKind, handoff_ms};
 use zerocode_core::computer_use_protocol::error_code;
 use zerocode_core::guarded::COMMIT_WORDS;
 use zerocode_core::handoff_code::{CodeLimits, OneTimeCode, reason_names_a_secret};
+use zerocode_core::localhost_label::LOOPBACK_HOSTS;
 
 use super::ComputerUseError;
 use crate::cmd::browser::Unread;
@@ -136,6 +139,25 @@ tokio::task_local! {
     static RECORDED: bool;
     /// What stands unread behind an agent's press ([`behind_unread`]).
     static UNREAD: Option<Unread>;
+    /// How an agent's own press stands with the person ([`may_ask`]).
+    static ASKS: std::cell::RefCell<Asks>;
+}
+
+/// How an agent's own browser press stands with the person.
+struct Asks {
+    /// What the control they have just allowed said.
+    allowed: Option<String>,
+    /// What its page left to them.
+    held: Option<HeldPress>,
+}
+
+/// A control its page did not press: what it does, what it says, and the site
+/// it stands on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldPress {
+    pub kind: ConfirmKind,
+    pub said: String,
+    pub site: String,
 }
 
 /// Run `press` — an agent's own — told what of its page the agent has not read
@@ -207,15 +229,72 @@ pub fn held_on_this_walk() -> Option<Value> {
     };
     let sends =
         matches!(unread, Some(Unread::Leaving | Unread::Left)).then_some(("commit", COMMIT_WORDS));
-    Some(Value::Array(
-        ConfirmKind::ALL
-            .into_iter()
-            .filter(|kind| held.asks(*kind))
-            .map(|kind| (kind.as_str(), kind.words()))
-            .chain(sends)
-            .map(|(kind, words)| serde_json::json!({ "kind": kind, "words": words }))
-            .collect(),
-    ))
+    Some(rows(held, sends))
+}
+
+/// The words of the kinds `held` asks about, as a page looks for them.
+fn rows(held: Policy, sends: Option<(&'static str, &'static [&'static str])>) -> Value {
+    ConfirmKind::ALL
+        .into_iter()
+        .filter(|kind| held.asks(*kind))
+        .map(|kind| (kind.as_str(), kind.words()))
+        .chain(sends)
+        .map(|(kind, words)| serde_json::json!({ "kind": kind, "words": words }))
+        .collect()
+}
+
+/// Run `command` — an agent's own, over its bridge — so that its page leaves
+/// a control the person's settings ask about to them, unpressed, and say what
+/// that was. `allowed`: they have just said yes to it, and the page is to
+/// press it if it still says so.
+pub(crate) async fn may_ask<T>(
+    allowed: Option<&HeldPress>,
+    command: impl std::future::Future<Output = T>,
+) -> (T, Option<HeldPress>) {
+    let asks = std::cell::RefCell::new(Asks {
+        allowed: allowed.map(|held| held.said.clone()),
+        held: None,
+    });
+    ASKS.scope(asks, async {
+        let answer = command.await;
+        (answer, ASKS.with(|asks| asks.borrow_mut().held.take()))
+    })
+    .await
+}
+
+/// Tell a browser press which controls it is not to press by itself
+/// (`zcHeldPress`). On a walk or behind an act not yet read they are left
+/// alone ([`held_on_this_walk`]); an agent's own press leaves them to the
+/// person — on any page but this machine's own, where it tries what it builds.
+pub(crate) fn hold_press(request: &mut Value) {
+    if let Some(held) = held_on_this_walk() {
+        request["held"] = held;
+    } else if let Ok(allowed) = ASKS.try_with(|asks| asks.borrow().allowed.clone()) {
+        request["held"] = rows(policy(), None);
+        request["asks"] = serde_json::json!({ "allowed": allowed, "own": LOOPBACK_HOSTS });
+    }
+}
+
+/// Keep what a page `held` back, unpressed, for [`may_ask`] to say, if that is
+/// the person's to allow.
+pub(crate) fn left_to_person(held: &Value) {
+    if held_on_this_walk().is_some() {
+        return;
+    }
+    let word = |key: &str| held[key].as_str().unwrap_or_default().to_string();
+    let _ = ASKS.try_with(|asks| {
+        asks.borrow_mut().held = ConfirmKind::parse(&word("kind")).map(|kind| HeldPress {
+            kind,
+            said: word("said"),
+            site: word("site"),
+        });
+    });
+}
+
+/// Whether this command's press waits for the person's word.
+pub(crate) fn waits_for_person() -> bool {
+    ASKS.try_with(|asks| asks.borrow().held.is_some())
+        .unwrap_or(false)
 }
 
 /// [`holding`] for a press made on the thread that asks for it.
@@ -625,6 +704,30 @@ pub fn ask(kind: ConfirmKind, label: &str, verb: &str) -> Decision {
     ASKER.get().map_or(Decision::Refused, |asker| asker(&ask))
 }
 
+/// Put a `question` about a press in a page, away from the threads commands
+/// run on, for [`BROWSER_ASK_MS`] at most. It ends when its command does: the
+/// card of a caller that has left is taken away, and a late yes presses
+/// nothing.
+pub(crate) async fn ask_apart(question: impl FnOnce() -> Decision + Send + 'static) -> Decision {
+    struct Caller(Arc<AtomicBool>);
+    impl Drop for Caller {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let waits = Arc::new(AtomicBool::new(true));
+    let _caller = Caller(Arc::clone(&waits));
+    let asked = std::time::Instant::now();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _scope = crate::computer_use::enter_request_scope(asked, BROWSER_ASK_MS, move || {
+            waits.load(Ordering::SeqCst)
+        });
+        question()
+    })
+    .await
+    .unwrap_or(Decision::TimedOut)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,6 +817,98 @@ mod tests {
             Decision::Refused,
             "nobody installed to ask"
         );
+    }
+
+    /// An agent's own browser press leaves what the settings ask about to the
+    /// person, and goes to its page with their yes. One behind an act not yet
+    /// read, and a walk's, are refused as before with nobody asked, and a step
+    /// of neither kind is told nothing.
+    #[test]
+    fn an_agents_own_browser_press_is_the_persons_to_allow() {
+        let _hand = one_hand();
+        let held = serde_json::json!({
+            "ok": false, "code": crate::cmd::browser::HELD_PRESS, "kind": "delete", "said": "모두 삭제",
+            "site": "shop.example",
+        });
+        let press = || async {
+            let mut request = serde_json::json!({});
+            hold_press(&mut request);
+            left_to_person(&held);
+            (request, waits_for_person())
+        };
+        // One switch is off for this one press alone: other tests read them too.
+        let persons = policy();
+        set_policy(Policy {
+            payment: false,
+            ..Policy::default()
+        });
+        let ((told, waits), left) = tauri::async_runtime::block_on(may_ask(None, press()));
+        set_policy(persons);
+        let kinds: Vec<&Value> = told["held"].as_array().expect("rows").iter().collect();
+        assert_eq!(
+            kinds.iter().map(|row| &row["kind"]).collect::<Vec<_>>(),
+            ["transfer", "delete"],
+            "the kinds the settings ask about"
+        );
+        assert!(told["asks"]["allowed"].is_null(), "{told}");
+        assert_eq!(told["asks"]["own"][0], "localhost");
+        let asked = HeldPress {
+            kind: ConfirmKind::Delete,
+            said: "모두 삭제".to_string(),
+            site: "shop.example".to_string(),
+        };
+        assert!(waits && left.as_ref() == Some(&asked), "{left:?}");
+
+        tauri::async_runtime::block_on(async {
+            let ((told, _), _) = may_ask(Some(&asked), press()).await;
+            assert_eq!(told["asks"]["allowed"], "모두 삭제");
+
+            let unread = behind_unread(Some(Unread::Written), press());
+            let walk = holding(policy(), press());
+            for ((told, waits), left) in [may_ask(None, unread).await, may_ask(None, walk).await] {
+                assert!(told["held"].is_array() && told["asks"].is_null(), "{told}");
+                assert!(!waits && left.is_none(), "{left:?}");
+            }
+            assert_eq!(press().await, (serde_json::json!({}), false));
+        });
+    }
+
+    /// The card of a command whose caller has left goes away by itself, and a
+    /// yes that comes after is nobody's. One that waits hears the answer.
+    #[test]
+    fn a_question_about_a_page_ends_with_the_command_that_asked_it() {
+        let _hand = one_hand();
+        for stays in [true, false] {
+            let id = next_id();
+            let _open = Open(id.clone());
+            let (ended, heard) = mpsc::channel();
+            let receiver = open(&id);
+            let asked = id.clone();
+            let question = move || {
+                let decision = wait(&receiver, Duration::from_secs(60));
+                close(&asked);
+                let _ = ended.send(decision);
+                decision
+            };
+            tauri::async_runtime::block_on(async {
+                let asking = ask_apart(question);
+                if stays {
+                    assert!(answer(&id, true));
+                    assert_eq!(asking.await, Decision::Allowed);
+                } else {
+                    let left = tokio::time::timeout(Duration::from_millis(100), asking).await;
+                    assert!(left.is_err(), "nobody has answered");
+                }
+            });
+            let decision = heard.recv_timeout(Duration::from_secs(10));
+            let wanted = if stays {
+                Decision::Allowed
+            } else {
+                Decision::TimedOut
+            };
+            assert_eq!(decision, Ok(wanted), "stays: {stays}");
+            assert!(!answer(&id, true), "a yes after the card has gone");
+        }
     }
 
     /// A question that closes itself when its test ends — passed or failed —

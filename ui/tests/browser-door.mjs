@@ -4549,6 +4549,248 @@ await test("enter_in_a_field_sends_the_form_a_persons_enter_sends_and_a_walks_is
   } finally { await forms.close(); }
 });
 
+/* An agent's own press carries the words the settings ask about, and, once the person has allowed it, what the
+ * control they were asked about said (`confirm::hold_press`): it is held until then, and goes once, to that control. */
+const guarded = await readFile(resolve(UI, "../crates/zerocode-core/src/guarded.rs"), "utf8");
+const ASKED_WORDS = [["payment", "PAYMENT_WORDS"], ["transfer", "TRANSFER_WORDS"], ["delete", "DELETE_WORDS"]].map(([kind, name]) => ({ kind, words: rustList(guarded, name) }));
+const OWN_HOSTS = rustList(await readFile(resolve(UI, "../crates/zerocode-core/src/localhost_label.rs"), "utf8"), "LOOPBACK_HOSTS");
+const asksOf = (allowed = null) => ({ held: ASKED_WORDS, asks: { allowed, own: OWN_HOSTS } });
+const TILL = `<!doctype html><title>till</title>
+  <button id="pay"><span id="words">지금 결제하기</span></button>
+  <div id="drop" role="button" tabindex="0">모두 삭제</div>
+  <div id="plain" tabindex="0">바로 결제</div>
+  <input id="amount" aria-label="결제 금액">
+  <form id="card"><input id="number"><button id="send">결제</button></form>
+  <script>
+    window.went = [];
+    for (const kind of ["click", "keydown"]) document.addEventListener(kind, (event) => window.went.push(event.target.closest("button, div, input").id + " " + kind));
+    document.addEventListener("submit", (event) => event.preventDefault());
+  </script>`;
+const openTill = async (url = "https://shop.example/", body = TILL) => {
+  const till = await browser.newPage();
+  await till.route("**/*", (route) => route.fulfill({ contentType: "text/html; charset=utf-8", body }));
+  await till.goto(url);
+  return till;
+};
+const wentOn = (till) => till.evaluate(() => window.went.splice(0).join());
+
+await test("an_agents_press_that_pays_or_deletes_waits_for_the_person_on_every_road_and_goes_once", async () => {
+  const till = await openTill();
+  try {
+    const at = await till.evaluate(() => { const r = document.getElementById("words").getBoundingClientRect(); return { x: (r.left + r.width / 2) * devicePixelRatio, y: (r.top + r.height / 2) * devicePixelRatio }; });
+    const key = (spec, selector) => (allowed) => { const { writes, ...press } = pagePress(spec); return keyRequest({ selector, writes, press, ...asksOf(allowed) }); };
+    const roads = {
+      "a selector": [(allowed) => script({ selector: "#words", ...asksOf(allowed) }, CLICK_BODY), "payment", "지금 결제하기", "pay click"],
+      "its words": [(allowed) => twin.namedScript({ words: "지금 결제하기" }, ASKED_WORDS, asksOf(allowed).asks), "payment", "지금 결제하기", "pay click"],
+      "a point": [(allowed) => script({ ...at, ...asksOf(allowed) }, rustBody("POINT_PRESS_BODY")), "payment", "지금 결제하기", "pay click"],
+      "Enter in a form": [key("enter", "#number"), "payment", "결제", "number keydown,send click"],
+      "Enter on it": [key("enter", "#drop"), "delete", "모두 삭제", "drop keydown"],
+      "Space on it": [key("space", "#drop"), "delete", "모두 삭제", "drop keydown"],
+      "Shift and Enter on it": [key("shift+enter", "#drop"), "delete", "모두 삭제", "drop keydown,drop keydown"],
+      "Enter on a plain box": [key("enter", "#plain"), "payment", "바로 결제", "plain keydown"],
+    };
+    for (const [road, [press, kind, said, heard]] of Object.entries(roads)) {
+      const held = await evalJson(till, press(null));
+      assert(held.code === "held_press" && held.kind === kind && held.said === said && held.site === "shop.example" && await wentOn(till) === "", `${road}: pressed before the person was asked`, held);
+      const allowed = await evalJson(till, press(said));
+      const went = await wentOn(till);
+      assert(allowed.ok && went === heard, `${road}: a yes did not press it`, { allowed, went });
+      const again = await evalJson(till, press(said));
+      assert(again.code === "held_changed" && await wentOn(till) === "", `${road}: one yes pressed twice`, again);
+    }
+    // A field is written in, whatever it is called.
+    const field = await evalJson(till, key("enter", "#amount")(null));
+    assert(field.ok && await wentOn(till) === "amount keydown", "an Enter in a field was held for the field's name", field);
+    // On a walk nobody is asked: a control with the focus is held at these keys as at a press on it.
+    const { writes, ...enter } = pagePress("enter");
+    const walk = await evalJson(till, keyRequest({ selector: "#drop", writes, press: enter, held: ASKED_WORDS }));
+    assert(walk.code === "held_press" && await wentOn(till) === "", "a walk deleted with a key", walk);
+    return Object.keys(roads).join(", ");
+  } finally { await till.close(); }
+});
+
+await test("a_yes_presses_nothing_once_the_control_the_person_was_asked_about_has_changed", async () => {
+  const till = await openTill();
+  try {
+    const press = (allowed, selector = "#pay") => evalJson(till, script({ selector, ...asksOf(allowed) }, CLICK_BODY));
+    const says = (words) => till.evaluate((words) => { document.getElementById("words").textContent = words; }, words);
+    const changes = {
+      "says more": () => says("전부 결제하기"),
+      "says something else": () => says("취소"),
+      "another in its place": () => till.evaluate(() => { document.getElementById("pay").outerHTML = document.getElementById("pay").outerHTML; }),
+      "a new page": () => till.reload(),
+      // A second question about it holds the new words: the yes was to the first.
+      "says more, and is asked about again": async () => { await says("전부 결제하기"); assert((await press(null)).said === "전부 결제하기", "the second was not held"); },
+    };
+    for (const [what, change] of Object.entries(changes)) {
+      await till.reload();
+      assert((await press(null)).code === "held_press", "it was not held", what);
+      await change();
+      const now = await press("지금 결제하기");
+      assert(now.code === "held_changed" && await wentOn(till) === "", `${what}: pressed all the same`, now);
+    }
+    // The clock of an offer goes on while the person reads: a yes that never came in time for it would be no yes.
+    await says("결제하기 04:59");
+    await press(null);
+    await says("결제하기 04:51");
+    const later = await press("결제하기 04:59");
+    assert(later.ok && await wentOn(till) === "pay click", "a clock in its words made a yes useless", later);
+    await till.reload();
+    await press(null);
+    const other = await press("지금 결제하기", "#drop");
+    assert(other.code === "held_changed" && await wentOn(till) === "", "a yes to one control pressed another", other);
+    return Object.keys(changes).join(", ");
+  } finally { await till.close(); }
+});
+
+await test("a_person_is_asked_only_about_a_press_that_can_be_made_and_the_page_stays_as_it_stood", async () => {
+  const till = await openTill(undefined, `<!doctype html><title>till</title>
+    <button id="off" disabled>결제하기</button>
+    <button id="hidden" style="visibility: hidden">결제하기</button>
+    <div style="position: relative"><button id="under">결제하기</button><div style="position: absolute; inset: 0; background: #fff">쿠키</div></div>
+    <form><input id="number"><button disabled>결제</button></form>
+    <div style="height: 4000px"></div>
+    <div id="box" style="height: 100px; overflow: auto"><div style="height: 900px"></div><button id="far">결제하기</button></div>
+    <div style="height: 4000px"></div>`);
+  try {
+    const said = [];
+    for (const [selector, code] of [["#off", "element_disabled"], ["#hidden", "element_not_visible"], ["#under", "element_obscured"], ["#far", "held_press"]]) {
+      const answer = await evalJson(till, script({ selector, ...asksOf() }, CLICK_BODY));
+      assert(answer.code === code, `${selector}: the person was asked about it, or was not`, answer);
+      said.push(`${selector} ${answer.code}`);
+    }
+    const stands = await till.evaluate(() => [scrollY, document.getElementById("box").scrollTop].join());
+    assert(stands === "0,0", "the question moved the page", stands);
+    const { writes, ...enter } = pagePress("enter");
+    const sent = await evalJson(till, keyRequest({ selector: "#number", writes, press: enter, ...asksOf() }));
+    assert(sent.ok, "asked about a button that sends nothing", sent);
+    return said.join(", ");
+  } finally { await till.close(); }
+});
+
+await test("a_page_of_this_machine_is_pressed_unasked_but_not_on_a_walk_nor_one_that_is_only_called_like_it", async () => {
+  const said = [];
+  for (const [url, held] of [["http://localhost:4321/", false], ["http://127.0.0.1:4321/", false], ["http://[::1]:4321/", false], ["http://shop.localhost:4321/", false],
+    ["https://localhost.shop.example/", true], ["https://notlocalhost/", true]]) {
+    const till = await openTill(url);
+    try {
+      const answer = await evalJson(till, script({ selector: "#pay", ...asksOf() }, CLICK_BODY));
+      assert(held ? answer.code === "held_press" : answer.ok && await wentOn(till) === "pay click", `${url}: held ${!held}`, answer);
+      const walk = await evalJson(till, script({ selector: "#pay", held: ASKED_WORDS }, CLICK_BODY));
+      assert(walk.code === "held_press" && await wentOn(till) === "", `${url}: a walk paid`, walk);
+      said.push(`${new URL(url).hostname}: ${held ? "asked" : "not asked"}`);
+    } finally { await till.close(); }
+  }
+  // A page without an address of its own puts no word of its own in the address's place.
+  const blank = await browser.newPage();
+  try {
+    await blank.setContent("<button>bank.example · 결제하기</button>");
+    const answer = await evalJson(blank, script({ selector: "button", ...asksOf() }, CLICK_BODY));
+    assert(answer.code === "held_press" && answer.site === "about:", "a page without an address gave none", answer);
+  } finally { await blank.close(); }
+  return said.join(", ");
+});
+
+/* What an agent's own press is asked about, out of what pages hold: `data-press` is what is pressed, else the row's
+ * first element. The goods and the counts are links and cards of real shops; the acts are how shops, boards, WordPress,
+ * WooCommerce, Rails and ASP.NET write theirs. */
+const LEADS_OR_CHOOSES = `
+  <a href="/goods/1">아이폰 고속 충전기 20W 12,900원 무료배송</a>
+  <a href="/goods/2">무선충전 거치대</a>
+  <a href="/goods/3">나이키 덩크 로우 구매 2,304 리뷰 512</a>
+  <a href="#review">구매후기 312</a>
+  <a href="/my/orders">주문배송조회</a>
+  <a href="https://video.example/@c">구독자 3.2만명 침착맨</a>
+  <a href="/goods/4" onclick="sent('goods')">공기청정기 먼지 제거 필터</a>
+  <a href="/iphone/buy">Buy</a>
+  <a href="/search?q=remove+stains">Remove stains</a>
+  <a href="/wiki/Trash_can">Trash can</a>
+  <a href="/docs/delete-a-branch">Delete a branch</a>
+  <a href="javascript:void(0)"><b data-press>초고속 케이블 2M 화이트</b> <i>사용자 별점 5.0</i> <i>상품평 4건</i> <i>13,500원</i> <i>카드/페이 결제 시 무료배송</i></a>
+  <a href="javascript:void(0)">초고속 케이블 2M 화이트 사용자 별점 5.0 상품평 4건 13,500원 카드/페이 결제 시 무료배송</a>
+  <a href="/goods/5" onclick="return goOtherCR(this, 'a=tit')">고속충전기 - Temu</a>
+  <a href="#review" onclick="tab(2)">구매후기 312</a>
+  <a href="/memo/1">메모 1 <button aria-label="삭제">×</button></a>
+  <div onclick="open(1)"><span data-press>메모 1</span> <button aria-label="삭제">×</button></div>
+  <div onclick="open(2)"><b data-press>나이키 에어포스 1 07 로우 트리플 화이트 남녀공용 운동화 270mm</b> <span onclick="del(2)">삭제</span></div>
+  <button role="tab">고속충전기</button>
+  <label><input type="text"> <span data-press>결제 금액</span></label>
+  <div><input data-press aria-label="주문자 이름"></div>
+  <button role="combobox">결제 수단</button>
+  <div contenteditable="true"><p data-press>결제 부탁드립니다</p></div>
+  <label><input type="radio" name="by"> 카드 결제</label>
+  <label><input type="checkbox" class="PrivateSwitchBase-input"> 결제 진행에 동의합니다</label>
+  <ul role="listbox"><li role="option" data-press>간편 결제</li></ul>`;
+const ACTS = `
+  <button>검색어 삭제</button>
+  <a href="#none" onclick="product_submit(1)">구매하기</a>
+  <a href="#none">결제하기</a>
+  <a href="javascript:pay()">결제 진행</a>
+  <a>바로 주문</a>
+  <a role="button" href="/checkout">결제하기</a>
+  <button>구매확정</button>
+  <button aria-expanded="false">Buy now</button>
+  <button aria-expanded="false">송금</button>
+  <button aria-expanded="false" aria-haspopup="dialog">Pay $30</button>
+  <details><summary data-press>파일 삭제</summary>되돌릴 수 없습니다.</details>
+  <a href="/orders/3#pay" onclick="go()">결제하기</a>
+  <button>위 주문 내용을 모두 확인하였으며 정보 제공과 결제 진행에 동의합니다. 총 128,000원 결제하기</button>
+  <div onclick="order()"><span data-press>12,000원</span> <em>결제하기</em></div>
+  <div style="cursor: pointer"><span data-press>12,000원</span> <em>결제하기</em></div>
+  <a href="/goods/9">무선 청소기 <span data-press onclick="buy(9); return false">바로구매</span></a>
+  <a href="/bbs/delete.php?wr_id=3" onclick="del(this.href); return false;">삭제</a>
+  <a href="/board/view?no=3">삭제</a>
+  <a href="/bbs/board.php?mode=del&amp;no=3">글 삭제</a>
+  <a href="/board/3/out" onclick="return confirm('정말 삭제할까요?')">글 삭제</a>
+  <a href="/post.php?post=1&amp;action=trash" aria-label="Move “Hello” to the Trash">Trash</a>
+  <a href="/post.php?post=1&amp;action=delete">Delete Permanently</a>
+  <a href="/cart/?remove_item=ab12" aria-label="Remove Beanie from cart">×</a>
+  <a href="/Products/Delete/3">Delete</a>
+  <a href="/member/memberDelete.do?id=3">회원 삭제</a>
+  <a data-method="delete" href="/posts/3">Delete this post</a>
+  <label><input type="checkbox"> 파일 삭제</label>
+  <button role="switch">자동 결제</button>
+  <label><input type="checkbox" role="switch"> <span data-press>자동충전</span></label>
+  <div><input data-press id="auto" type="checkbox" role="switch"><label for="auto">자동결제</label></div>
+  <label class="switch"><input type="checkbox"><i data-press>●</i> 정기결제</label>
+  <div class="custom-switch"><input data-press id="regular" type="checkbox"><label for="regular">정기결제</label></div>
+  <span><input data-press type="submit" aria-labelledby="order"><span id="order" aria-hidden="true">Place your order</span></span>
+  <div><button data-press aria-labelledby="tip"><svg width="9" height="9"></svg></button><span id="tip">Delete file</span></div>
+  <div onclick="open(1)">메모 1 <button data-press aria-label="삭제">×</button></div>
+  <a href="#" onclick="pay()"><button>결제하기</button></a>
+  <a href="" ng-click="pay()">결제하기</a>
+  <a href="#review" onclick="fnPay()">결제하기</a>
+  <a href="/order" onclick="return fnOrder()">주문하기</a>
+  <a href="/order/pay.do" onclick="return fnPay();">결제하기</a>
+  <a href="/board/3/out" onclick="return chkDel()">글 삭제</a>
+  <a href="/contacts/3" hx-delete="/contacts/3">Delete Contact</a>
+  <a href="/comment.php?c=5&amp;action=deletecomment">영구적으로 삭제</a>
+  <a href="/cart/3/out">削除する</a>
+  <a href="#none">나이키 에어포스 1 07 로우 트리플 화이트 남녀공용 운동화 270mm 삭제</a>
+  <a href="javascript:order()"><b data-press>위 주문 내용을 모두 확인하였으며 정보 제공과</b> 결제 진행에 동의합니다. 총 128,000원 결제하기</a>`;
+
+await test("a_link_that_only_leads_on_a_choice_and_a_card_of_goods_are_not_asked_about_and_each_act_is", async () => {
+  const till = await openTill("https://shop.example/orders/3", `<!doctype html><title>shelf</title><base href="/"><main id="leads">${LEADS_OR_CHOOSES}</main><main id="acts">${ACTS}</main><section id="review">후기</section>`);
+  const BODY = `
+    const rows = (id) => [...document.getElementById(id).children].map((row) => {
+      const pressed = row.querySelector("[data-press]") || row, held = (asks) => { const answer = zcHeldPress([pressed], request.held, asks); return answer ? JSON.parse(answer).kind : null; };
+      return { row: row.outerHTML, own: held(request.asks), walk: held(undefined) };
+    });
+    return zcEncode({ ok: true, value: { leads: rows("leads"), acts: rows("acts") } });`;
+  try {
+    const { value } = await evalJson(till, script(asksOf(), BODY));
+    const asked = value.leads.filter((one) => one.own), missed = value.acts.filter((one) => !one.own);
+    assert(!asked.length, "asked about what does nothing yet", asked);
+    assert(!missed.length, "not asked about an act", missed);
+    // On a walk nobody is there to be asked: each act is held there too, and nothing is let through that was not.
+    const pressed = value.acts.filter((one) => !one.walk);
+    assert(!pressed.length, "a walk pressed what a person is asked about", pressed);
+    const free = value.leads.filter((one) => !one.walk && !/data-press/.test(one.row));
+    assert(!free.length, "a walk pressed what it was held at", free);
+    return `${value.leads.length} not asked, ${value.acts.length} asked`;
+  } finally { await till.close(); }
+});
+
 /* Every recording saved before the door's Enter sent a form goes on to press the send
  * button itself. Its page may stay where it is, so both would send it twice. */
 await test("a_recordings_enter_is_its_keys_alone_and_the_button_it_presses_next_sends_the_form_once", async () => {

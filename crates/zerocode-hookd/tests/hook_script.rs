@@ -790,6 +790,15 @@ fn the_shim_waits_longer_than_the_window_is_allowed_to_take() {
         "the shim hangs up before the window can refuse: {shim:?} vs {:?}",
         zerocode_hookd::TEAM_DEADLINE
     );
+    // A browser press the person is asked about: their card, and the shim past
+    // all the bridge gives it.
+    let browser = std::time::Duration::from_secs(
+        zerocode_core::agent_browser::BROWSER_LONGEST_DEADLINE_SECONDS,
+    );
+    assert!(
+        browser > zerocode_hookd::TEAM_DEADLINE + zerocode_hookd::PERSON_DEADLINE,
+        "the browser's shim hangs up on a person who is still answering: {browser:?}"
+    );
     // And a `check --wait` gives up before EITHER of them. Three deadlines in a
     // row, and the order is the whole of their meaning: the sleeper first, so
     // an empty inbox answers `{"count":0}` — which the ninth invariant says is

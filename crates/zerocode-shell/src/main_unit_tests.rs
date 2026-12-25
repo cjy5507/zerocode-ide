@@ -42462,7 +42462,7 @@ fn a_scheduled_flow_with_no_agent_is_walked_through_the_windows_own_door() {
     );
     // The browser's presses have no helper to hand one back: the walk's road
     // holds each browser step by the same rule, a goal walk's as a job's, and
-    // both press roads tell the page the words that hold a press back.
+    // the one road to a page tells it the words that hold a press back.
     assert!(
         looped.contains("let guards_pages = unwatched\n")
             && looped.contains(
@@ -42473,12 +42473,26 @@ fn a_scheduled_flow_with_no_agent_is_walked_through_the_windows_own_door() {
         "a browser step of a walk is run as any other"
     );
     let door = include_str!("cmd/browser.rs");
-    assert_eq!(
-        door.matches("crate::computer_use::confirm::held_on_this_walk()")
-            .count(),
-        4,
-        "a press by selector, a press by point and a key each ask what the walk holds, and a typing whether it is a walk's"
+    let road = block_after(door, "async fn send_press(");
+    assert!(
+        road.contains("confirm::hold_press(&mut request)")
+            && road.find("confirm::hold_press(&mut request)")
+                < road.find("automation_script(&request")
+            && road.find("page_json(") < road.find("confirm::left_to_person(&reply)"),
+        "{road}"
     );
+    for press in [
+        "async fn press(",
+        "pub(crate) async fn automate_click_named(",
+        "pub(crate) async fn automate_press(",
+        "pub(crate) async fn automate_click_at(",
+    ] {
+        let press = block_after(door, press);
+        assert!(
+            press.contains("send_press(") && !press.contains("automation_script("),
+            "a press goes to its page by another road:\n{press}"
+        );
+    }
     let pressing = block_after(shipped_backend(), "fn call_with_confirmation_asker(");
     assert!(
         pressing.contains("let policy = asking.guards(confirm::policy());")
@@ -43034,6 +43048,82 @@ async fn a_press_behind_an_act_not_yet_read_leaves_what_cannot_be_taken_back() {
     let door = block_after(shipped_backend(), "async fn answer_browser_command(");
     let step = &door[door.find("behind_unread(").expect("the press's step")..];
     assert!(step.find("dispatch_browser_command(") < step.find("note_act("));
+}
+
+/// An agent's own press that pays, moves money or deletes: the person is asked
+/// with the tab let go and nothing told of its page yet, and their yes sends
+/// the command once more, from its start. A walk's step asks nobody. What an
+/// agent hears of a no, of a silence and of a control that changed meanwhile
+/// says what to do next, and is no walk's.
+#[test]
+fn an_agents_press_is_asked_about_with_its_tab_let_go() {
+    use crate::computer_use::confirm::{Decision, HeldPress};
+
+    let backend = shipped_backend();
+    let in_order = |block: &str, steps: &[&str]| {
+        let at: Vec<usize> = steps
+            .iter()
+            .map(|step| {
+                block
+                    .find(step)
+                    .unwrap_or_else(|| panic!("no {step} in\n{block}"))
+            })
+            .collect();
+        assert!(at.is_sorted(), "{at:?} of {steps:?} in\n{block}");
+    };
+    in_order(
+        block_after(backend, "async fn answer_asking_first("),
+        &[
+            "may_ask(None, Box::pin(command))",
+            "asked.say();",
+            "confirm::ask(kind, &card, &verb)",
+            "if decision != Decision::Allowed {",
+            "line_unread(label)",
+            "answer_browser_command(app, argv, pane, expected_revision, control);\n    may_ask(Some(&held), Box::pin(command))",
+        ],
+    );
+    in_order(
+        block_after(backend, "async fn answer_browser_command("),
+        &[
+            "operation.settle(dispatched)",
+            "    if computer_use::confirm::waits_for_person() {\n        return answer;\n",
+            "take_boxes(label)",
+            "take_new_tabs(label",
+            "answer = undone(answer);",
+        ],
+    );
+    let looped = block_after(backend, "async fn browser_loop(");
+    assert!(looped.contains("Some(&asked))"), "{looped}");
+    let walks = block_after(backend, "async fn browser_step(");
+    assert!(walks.contains("logged, None, None)"), "{walks}");
+
+    let held = HeldPress {
+        kind: zerocode_core::computer_use::ConfirmKind::Payment,
+        said: "지금\u{202E} 결제하기".to_string(),
+        site: "shop.example".to_string(),
+    };
+    assert_eq!(
+        cmd::browser::held_on_card(&held),
+        "shop.example · 지금 결제하기"
+    );
+    for (decision, why) in [
+        (Decision::Refused, "거부해"),
+        (Decision::TimedOut, "답이 없어"),
+    ] {
+        let said = cmd::browser::not_allowed(decision, &held);
+        assert!(
+            said.contains("「지금 결제하기」 단추는 결제 누름")
+                && said.contains(why)
+                && said.contains("다시 누르지 말고")
+                && !said.contains(zerocode_core::computer_use::WALK_HELD_PRESS_SAID),
+            "{said}"
+        );
+    }
+    let changed = cmd::browser::page_failure(&serde_json::json!({
+        "ok": false, "code": "held_changed",
+    }));
+    assert!(changed.contains("화면을 다시 보고"), "{changed}");
+    assert!(cmd::browser::UNSENT_PAGE_CODES.contains(&"held_changed"));
 }
 
 /// A refused save, and a refused 「다시 승인」, are answered with the

@@ -961,14 +961,15 @@ fn a_pages_unsent_refusals_come_before_its_first_event() {
             && unsent.len() == 13,
         "{unsent:?}"
     );
-    // Two more are named by their constants. The press a walk nobody is
-    // watching leaves to the person: both press scripts answer it before
-    // their first event too — through `zcHeldPress`, not `zcFail`. And words
+    // Three more are named by their constants. A press left to the person, and
+    // one they allowed on a control that has changed since: both press scripts
+    // answer them before their first event too — through `zcHeldPress`. And words
     // that name no one element: answered before the page is so much as scrolled.
     assert!(
         table.contains("\n    HELD_PRESS,\n")
+            && table.contains("\n    HELD_CHANGED,\n")
             && table.contains("\n    NOT_ONE_NAMED,\n")
-            && table.contains("[&str; 15]")
+            && table.contains("[&str; 16]")
     );
     let press = raw_body(BROWSER, "pub(crate) const CLICK_BODY: &str");
     assert!(
