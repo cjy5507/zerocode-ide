@@ -80,6 +80,13 @@ impl TurnReceipt {
         }
     }
 
+    /// The person stopped the turn. One that stopped by itself at an approval
+    /// or a question is not that.
+    #[must_use]
+    pub fn interrupted(&self) -> bool {
+        self.blocked == Some(BlockedReason::Interrupted)
+    }
+
     #[must_use]
     pub fn into_goal_report(self) -> GoalTurnReport {
         let (permission_blocked, question_blocked, cancelled, error) = match self.blocked {

@@ -1090,8 +1090,8 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
         self.app.session.as_mut()
     }
 
-    fn leaving(&self) -> bool {
-        self.app.is_closing() || self.events.inner.disconnected()
+    fn may_start(&self) -> bool {
+        self.app.can_drive_autonomy() && !self.events.inner.disconnected()
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
@@ -1120,6 +1120,15 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
         )
         .await;
         self.app.session.is_some().then_some(outcome)
+    }
+
+    async fn turn_recorded(&mut self, interrupted: bool) {
+        if self.app.is_closing() {
+            return;
+        }
+        if let Some(work) = self.app.typed_work(interrupted, self.events) {
+            Box::pin(self.app.run_turn_chain(work, self.events, None)).await;
+        }
     }
 
     fn status_changed(&mut self) {
@@ -7581,7 +7590,9 @@ impl App {
             if let Some(channel) = crate::ide::events::channel() {
                 channel.shells_left(self.ui.background_shells.load());
             }
-            let next_wakeup = self.session().next_autonomy_wakeup();
+            // While no autonomous turn may start, a due one wakes nothing: the
+            // event that changes that looks for it.
+            let next_wakeup = if self.can_drive_autonomy() { self.session().next_autonomy_wakeup() } else { None };
             // A background shell's row says how long it has run and goes once
             // it ends: while one runs the loop wakes at each second's turn,
             // and draws once more on the wake after the last has ended
@@ -7631,7 +7642,10 @@ impl App {
                         break ExitReason::UserExit;
                     }
                 },
-                event = next_opening(&mut self.opening) => self.on_opening_event(event),
+                event = next_opening(&mut self.opening) => {
+                    self.on_opening_event(event);
+                    self.drive_autonomy(&mut events).await;
+                }
                 result = next_session_scan(&mut self.ui.session_scan) => self.ui.on_session_scan(result),
                 Some(result) = self.file_search_rx.recv() => {
                     self.ui.on_file_search_result(result);
@@ -7659,6 +7673,8 @@ impl App {
                 command = crate::ide::events::next_command(crate::ide::events::channel()), if self.opening.is_none() => match command {
                     Command::ConversationAction { ticket, expected_session, action } => {
                         self.apply_conversation_action(ticket, &expected_session, &action);
+                        // A restore closes the rewind view, which held the next turn.
+                        self.drive_autonomy(&mut events).await;
                     }
                     Command::AccountSwitch { label } => {
                         let notice = crate::status_format::account_switch_notice(&label);
@@ -9099,6 +9115,8 @@ impl App {
         self.ui.exit.is_some() || self.close_requested.is_some() || self.session.is_none()
     }
 
+    /// Whether an autonomous turn may start now: not once the app is closing,
+    /// nor while a saved conversation opens or the rewind view stands open.
     fn can_drive_autonomy(&self) -> bool {
         can_drive_autonomy_parts(
             self.opening.is_some(),
@@ -9157,18 +9175,21 @@ impl App {
                 }
             }
 
-            let first = self.next_input_after_turn(completion.cancelled);
-            if let Some(work) = drain_pending_after_turn(
-                self,
-                first,
-                |app| app.ui.stop_on_input_loss(&events.inner) || app.is_closing(),
-                |app| app.ui.pending_input.clear(),
-                |app| app.ui.pending_input.pop_next_turn(),
-                Self::submit,
-            ) {
-                next_turn = Some((work, None));
-            }
+            next_turn = self.typed_work(completion.cancelled, events).map(|work| (work, None));
         }
+    }
+
+    /// The work what the person typed while the last turn ran starts now.
+    fn typed_work(&mut self, interrupted: bool, events: &AppEvents) -> Option<Work> {
+        let first = self.next_input_after_turn(interrupted);
+        drain_pending_after_turn(
+            self,
+            first,
+            |app| app.ui.stop_on_input_loss(&events.inner) || app.is_closing(),
+            |app| app.ui.pending_input.clear(),
+            |app| app.ui.pending_input.pop_next_turn(),
+            Self::submit,
+        )
     }
 
     /// Decide what starts after a turn boundary. A steer-specific Esc wins
@@ -9228,9 +9249,6 @@ impl App {
     }
 
     async fn drive_autonomy(&mut self, events: &mut AppEvents) {
-        if !self.can_drive_autonomy() || events.inner.disconnected() {
-            return;
-        }
         let mut front = TuiFrontend { app: self, events };
         driver::drive(&mut front).await;
     }

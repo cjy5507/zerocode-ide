@@ -2067,8 +2067,8 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
         Some(&mut *self.session)
     }
 
-    fn leaving(&self) -> bool {
-        false
+    fn may_start(&self) -> bool {
+        true
     }
 
     fn note(&mut self, level: SystemLevel, text: &str) {
@@ -2092,6 +2092,9 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
         .await;
         (completion.exit == TurnExit::Continue).then_some(completion.outcome)
     }
+
+    /// A line typed here went into the running turn: none waits for its end.
+    async fn turn_recorded(&mut self, _interrupted: bool) {}
 
     fn status_changed(&mut self) {
         if let Some(channel) = events::channel() {

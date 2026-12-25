@@ -156,8 +156,10 @@ struct GoalState {
     continuations: u32,
     assistant_turns: u32,
     output_tokens: u64,
+    /// What the goal's own turns took. The person's turns and the waits
+    /// between two of them are not in it, nor, like its tokens, one during
+    /// which the goal was edited or stopped.
     active_millis: u64,
-    active_since_unix_ms: Option<u64>,
     dispatched_turns: u32,
     #[serde(default)]
     action_turns: u32,
@@ -233,7 +235,6 @@ impl GoalState {
             assistant_turns: 0,
             output_tokens: 0,
             active_millis: 0,
-            active_since_unix_ms: can_run.then(now_unix_ms),
             dispatched_turns: 0,
             action_turns: 0,
             gates_passed: 0,
@@ -271,31 +272,10 @@ impl GoalState {
         self.assistant_turns = 0;
         self.output_tokens = 0;
         self.active_millis = 0;
-        self.active_since_unix_ms = None;
         self.stalled_turns = 0;
     }
 
-    fn elapsed_millis(&self, now: u64) -> u64 {
-        self.active_millis.saturating_add(
-            self.active_since_unix_ms
-                .map_or(0, |since| now.saturating_sub(since)),
-        )
-    }
-
-    fn stop_clock(&mut self) {
-        let now = now_unix_ms();
-        self.active_millis = self.elapsed_millis(now);
-        self.active_since_unix_ms = None;
-    }
-
-    fn start_clock(&mut self) {
-        if self.active_since_unix_ms.is_none() {
-            self.active_since_unix_ms = Some(now_unix_ms());
-        }
-    }
-
     fn pause(&mut self, reason: impl Into<String>) {
-        self.stop_clock();
         self.phase = GoalPhase::Paused;
         self.pending = None;
         self.next_at_unix_ms = None;
@@ -304,7 +284,6 @@ impl GoalState {
     }
 
     fn complete(&mut self) {
-        self.stop_clock();
         self.phase = GoalPhase::Completed;
         self.pending = None;
         self.next_at_unix_ms = None;
@@ -325,9 +304,7 @@ impl GoalState {
                 self.output_tokens, self.max_output_tokens
             ));
         }
-        if self.elapsed_millis(now_unix_ms())
-            >= self.max_wall_clock_secs.saturating_mul(1_000)
-        {
+        if self.active_millis >= self.max_wall_clock_secs.saturating_mul(1_000) {
             return Some(format!(
                 "wall-clock limit reached ({}s)",
                 self.max_wall_clock_secs
@@ -431,7 +408,6 @@ impl GoalController {
                     assistant_turns: 0,
                     output_tokens: 0,
                     active_millis: 0,
-                    active_since_unix_ms: None,
                     dispatched_turns: 0,
                     action_turns: 0,
                     gates_passed: 0,
@@ -461,7 +437,6 @@ impl GoalController {
                 .as_mut()
                 .filter(|state| state.phase == GoalPhase::Running)
             {
-                state.stop_clock();
                 state.phase = GoalPhase::Paused;
                 state.pause_reason = Some(
                     "session resumed; use /goal resume to continue autonomously".to_string(),
@@ -610,7 +585,6 @@ impl GoalController {
                     });
                     state.next_at_unix_ms = None;
                     state.scheduled_trigger = Some(Trigger::Immediate);
-                    state.start_clock();
                     "goal: verification queued".to_string()
                 }
             }
@@ -647,7 +621,6 @@ impl GoalController {
                     state.pending.get_or_insert(GoalTurnKind::Action);
                     state.next_at_unix_ms = None;
                     state.scheduled_trigger = Some(Trigger::Immediate);
-                    state.start_clock();
                     armed = true;
                     "goal: autonomous continuation resumed · four limits renewed".to_string()
                 }
@@ -695,7 +668,6 @@ impl GoalController {
                 if was_running {
                     "goal: edited · next autonomous prompt will announce the change".to_string()
                 } else {
-                    state.stop_clock();
                     "goal: edited · autonomous off".to_string()
                 }
             }
@@ -725,7 +697,6 @@ impl GoalController {
         }
         state.next_at_unix_ms = None;
         state.scheduled_trigger = None;
-        state.start_clock();
         if let Some(exhausted) = state.exhaustion() {
             state.pause(exhausted);
             self.persist().map_err(|error| error.to_string())?;
@@ -792,7 +763,7 @@ impl GoalController {
         }
         let GoalTurnReport {
             output_tokens,
-            active_millis: _,
+            active_millis,
             workspace_before,
             workspace_fingerprint,
             gate,
@@ -804,6 +775,7 @@ impl GoalController {
         } = report;
         state.assistant_turns = state.assistant_turns.saturating_add(1);
         state.output_tokens = state.output_tokens.saturating_add(output_tokens);
+        state.active_millis = state.active_millis.saturating_add(active_millis);
         let workspace_label = if workspace_before == workspace_fingerprint {
             "workspace unchanged"
         } else {
@@ -831,7 +803,6 @@ impl GoalController {
                     at_unix_ms: reset_at,
                 });
                 state.pause_reason = Some(format!("provider limit; resumes at {reset_at}"));
-                state.stop_clock();
             } else if is_transient_error(&error) && state.transient_failures < backoff_secs.len() {
                 let attempt = state.transient_failures;
                 let next_at = now.saturating_add(backoff_secs[attempt].saturating_mul(1_000));
@@ -844,7 +815,6 @@ impl GoalController {
                     state.transient_failures,
                     backoff_secs.len()
                 ));
-                state.stop_clock();
             } else {
                 state.pause(format!("autonomous turn failed: {error}"));
             }
@@ -889,7 +859,6 @@ impl GoalController {
                             let next_at = now.saturating_add(seconds.saturating_mul(1_000));
                             state.next_at_unix_ms = Some(next_at);
                             state.scheduled_trigger = Some(Trigger::Every { seconds });
-                            state.stop_clock();
                         } else {
                             state.scheduled_trigger = Some(Trigger::Immediate);
                         }
@@ -951,7 +920,6 @@ impl GoalController {
                             let next_at = now.saturating_add(seconds.saturating_mul(1_000));
                             state.next_at_unix_ms = Some(next_at);
                             state.scheduled_trigger = Some(Trigger::Every { seconds });
-                            state.stop_clock();
                         } else {
                             state.scheduled_trigger = Some(Trigger::Immediate);
                         }
@@ -1013,7 +981,7 @@ impl GoalController {
             return ("none".to_string(), "off".to_string());
         };
         let goal = format!("{} ({})", one_line(&state.objective, 72), state.phase.label());
-        let elapsed = state.elapsed_millis(now_unix_ms()) / 1_000;
+        let elapsed = state.active_millis / 1_000;
         let gates_total = if state.until.is_some() {
             1
         } else {
@@ -1787,6 +1755,31 @@ mod tests {
         assert_eq!(bounded.stop_line(), None);
     }
 
+    /// A goal's time is what its own turns took, whatever stands between two of
+    /// them, and its limit stops the run once they have used it. The state file
+    /// of a zo that also ran a clock beside them is read all the same.
+    #[test]
+    fn a_goals_time_is_what_its_own_turns_took() {
+        let (temp, mut controller) = controller();
+        controller.apply("ship it --no-plan", None).expect("start");
+        let limit = controller.limits.max_wall_clock_secs * 1_000;
+        for (took, so_far) in [(7_000, 7_000), (limit - 7_001, limit - 1), (1, limit)] {
+            let turn = controller.dispatch_next().expect("dispatch").expect("a turn within the limit");
+            let report = GoalTurnReport { active_millis: took, ..turn_report("a", "b") };
+            let notice = controller.record_turn(&turn, report).expect("record");
+            let spent = controller.state.as_ref().expect("state").active_millis;
+            assert_eq!((spent, controller.is_running()), (so_far, so_far < limit), "{notice}");
+        }
+        assert!(controller.status_report().contains("wall-clock limit reached"));
+
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&controller.path).expect("state file")).expect("state");
+        stored["active_since_unix_ms"] = serde_json::json!(1);
+        fs::write(&controller.path, stored.to_string()).expect("older state file");
+        let loaded = GoalController::load(&temp.path().join("session.jsonl"), Some("ship it"), false);
+        assert_eq!(loaded.state, controller.state);
+    }
+
     /// A limit stopped the run. Reopening the session renews nothing — the
     /// run comes back paused with its counts — while the person's
     /// `/goal resume` renews the four limits, so the next dispatch runs: the
@@ -2268,10 +2261,7 @@ mod tests {
                 }
                 "assistant turns" => state.assistant_turns = state.max_assistant_turns,
                 "tokens" => state.output_tokens = state.max_output_tokens,
-                "wall clock" => {
-                    state.active_millis = state.max_wall_clock_secs * 1_000;
-                    state.active_since_unix_ms = None;
-                }
+                "wall clock" => state.active_millis = state.max_wall_clock_secs * 1_000,
                 _ => unreachable!(),
             }
             assert!(bounded.dispatch_next().expect("dispatch").is_none(), "{start}: {axis}");

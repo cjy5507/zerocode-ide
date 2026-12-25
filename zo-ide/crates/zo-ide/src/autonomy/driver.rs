@@ -50,7 +50,8 @@ pub enum LoopTurnEnd<'a> {
 pub enum Drive {
     /// Nothing is due — back to waiting for input or the next wakeup.
     Idle,
-    /// The frontend is on its way out (EOF, `/exit`, session gone).
+    /// The frontend takes no turn now, or is on its way out (EOF, `/exit`,
+    /// session gone).
     Leaving,
 }
 
@@ -58,12 +59,15 @@ pub enum Drive {
 /// trait would want auto-trait bounds neither frontend needs.
 pub(crate) trait AutonomyFrontend {
     fn session(&mut self) -> Option<&mut PlainSession>;
-    /// Already leaving (the TUI's exit reason is set).
-    fn leaving(&self) -> bool;
+    /// Whether a turn may start now. Asked again before every one.
+    fn may_start(&self) -> bool;
     fn note(&mut self, level: SystemLevel, text: &str);
     /// Run `prompt` as one autonomous turn that may write what `writes` says;
     /// `None` when the frontend is leaving.
     async fn run_turn(&mut self, prompt: &str, writes: TurnWrites) -> Option<TurnOutcome>;
+    /// The turn is on record: what the person typed while it ran goes before
+    /// the next one is dispatched. `interrupted`: they stopped it.
+    async fn turn_recorded(&mut self, interrupted: bool);
     /// The goal/loop status changed — a turn was dispatched or recorded.
     fn status_changed(&mut self);
     /// A loop turn is about to run; `dynamic_iteration` is a self-paced
@@ -72,33 +76,36 @@ pub(crate) trait AutonomyFrontend {
     fn loop_turn_ended(&mut self, turn: &LoopTurn, dynamic_iteration: bool, end: LoopTurnEnd<'_>);
 }
 
-/// Drive every due `/goal` turn, then every due `/loop` (and wakeup) turn,
-/// then every due cron turn — and go around again after a cron turn, since
-/// the model may have scheduled a wakeup in it that only the loop leg sweeps.
+/// Run every due turn, one at a time: a `/goal` turn before a `/loop` (or
+/// wakeup) turn before a cron turn. Each look starts again at the goal, so a
+/// turn armed meanwhile, by the last one or by the person's words behind it,
+/// is found in its place.
 pub(crate) async fn drive<F: AutonomyFrontend>(front: &mut F) -> Drive {
-    loop {
-        if front.session().as_deref().is_some_and(PlainSession::goal_running)
-            && drive_goal(front).await == Drive::Leaving
-        {
-            return Drive::Leaving;
+    while front.may_start() {
+        let mut step = goal_turn(front).await;
+        if step == Step::Idle {
+            step = loop_turn(front).await;
         }
-        if drive_loops(front).await == Drive::Leaving {
-            return Drive::Leaving;
+        if step == Step::Idle {
+            step = cron_turn(front).await;
         }
-        match drive_crons(front).await {
-            CronPass::Leaving => return Drive::Leaving,
-            CronPass::Ran => {}
-            CronPass::Idle => return Drive::Idle,
+        match step {
+            Step::Idle => return Drive::Idle,
+            Step::Ran { interrupted } => front.turn_recorded(interrupted).await,
+            Step::Leaving => break,
         }
     }
+    Drive::Leaving
 }
 
-/// How the cron leg ended: nothing was due, at least one turn ran, or the
-/// frontend is leaving.
+/// What one look for a due turn came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CronPass {
+enum Step {
+    /// None is due, or its state could not be saved (said already).
     Idle,
-    Ran,
+    /// One ran and is on record. `interrupted`: the person stopped it.
+    Ran { interrupted: bool },
+    /// The frontend is on its way out.
     Leaving,
 }
 
@@ -110,58 +117,56 @@ pub(crate) async fn wait_for_wakeup(at_unix_ms: Option<u64>) {
     tokio::time::sleep(Duration::from_millis(at_unix_ms.saturating_sub(now_unix_ms()))).await;
 }
 
-/// The turns a `/goal <objective>` armed, until a gate succeeds (a goal with
-/// none never completes itself) or one of the limits / permission / no-change
-/// guards pauses it. There is no idle timer: when the goal is off this is
-/// never entered.
-async fn drive_goal<F: AutonomyFrontend>(front: &mut F) -> Drive {
-    loop {
-        if front.leaving() {
-            return Drive::Leaving;
+/// The next turn of a `/goal <objective>`, which has one until a gate succeeds
+/// (a goal with none never completes itself) or one of the limits / permission
+/// / no-change guards pauses it.
+async fn goal_turn<F: AutonomyFrontend>(front: &mut F) -> Step {
+    let Some(session) = front.session() else {
+        return Step::Leaving;
+    };
+    if !session.goal_running() {
+        return Step::Idle;
+    }
+    let turn = match session.dispatch_goal_turn() {
+        Ok(Some(turn)) => turn,
+        Ok(None) => {
+            // A spent limit pauses the run at its dispatch, with no turn
+            // to report it: say once what stopped it (t-122771).
+            let stopped = (!session.goal_running())
+                .then(|| session.goal_stop_line())
+                .flatten();
+            if let Some(line) = stopped {
+                front.note(SystemLevel::Info, &line);
+            }
+            front.status_changed();
+            return Step::Idle;
         }
-        let Some(session) = front.session() else {
-            return Drive::Leaving;
-        };
-        let was_running = session.goal_running();
-        let turn = match session.dispatch_goal_turn() {
-            Ok(Some(turn)) => turn,
-            Ok(None) => {
-                // A spent limit pauses the run at its dispatch, with no turn
-                // to report it: say once what stopped it (t-122771).
-                let stopped = (was_running && !session.goal_running())
-                    .then(|| session.goal_stop_line())
-                    .flatten();
-                if let Some(line) = stopped {
-                    front.note(SystemLevel::Info, &line);
-                }
-                front.status_changed();
-                return Drive::Idle;
-            }
-            Err(error) => {
-                front.note(SystemLevel::Error, &format!("goal state could not be saved: {error}"));
-                return Drive::Idle;
-            }
-        };
-        let expected_gate = session.expected_goal_gate(&turn).map(str::to_string);
-        let started = TurnStart::capture(session);
-        front.status_changed();
-        front.note(SystemLevel::Info, &format!("autonomous → {}", turn.kind.label()));
-        let Some(outcome) = front.run_turn(&turn.prompt, turn.writes()).await else {
-            return Drive::Leaving;
-        };
-        let Some(session) = front.session() else {
-            return Drive::Leaving;
-        };
-        let report = started.receipt(session, expected_gate.as_deref(), outcome).into_goal_report();
-        match session.record_goal_turn(&turn, report) {
-            Ok(notice) => {
-                front.note(SystemLevel::Info, &notice);
-                front.status_changed();
-            }
-            Err(error) => {
-                front.note(SystemLevel::Error, &format!("goal state could not be saved: {error}"));
-                return Drive::Idle;
-            }
+        Err(error) => {
+            front.note(SystemLevel::Error, &format!("goal state could not be saved: {error}"));
+            return Step::Idle;
+        }
+    };
+    let expected_gate = session.expected_goal_gate(&turn).map(str::to_string);
+    let started = TurnStart::capture(session);
+    front.status_changed();
+    front.note(SystemLevel::Info, &format!("autonomous → {}", turn.kind.label()));
+    let Some(outcome) = front.run_turn(&turn.prompt, turn.writes()).await else {
+        return Step::Leaving;
+    };
+    let Some(session) = front.session() else {
+        return Step::Leaving;
+    };
+    let receipt = started.receipt(session, expected_gate.as_deref(), outcome);
+    let interrupted = receipt.interrupted();
+    match session.record_goal_turn(&turn, receipt.into_goal_report()) {
+        Ok(notice) => {
+            front.note(SystemLevel::Info, &notice);
+            front.status_changed();
+            Step::Ran { interrupted }
+        }
+        Err(error) => {
+            front.note(SystemLevel::Error, &format!("goal state could not be saved: {error}"));
+            Step::Idle
         }
     }
 }
@@ -181,112 +186,103 @@ fn flush_notices<F: AutonomyFrontend>(front: &mut F) -> bool {
     any
 }
 
-async fn drive_loops<F: AutonomyFrontend>(front: &mut F) -> Drive {
-    loop {
-        if front.leaving() {
-            return Drive::Leaving;
+/// The next due `/loop` (or wakeup) turn.
+async fn loop_turn<F: AutonomyFrontend>(front: &mut F) -> Step {
+    let Some(session) = front.session() else {
+        return Step::Leaving;
+    };
+    let dispatched = session.dispatch_loop_turn();
+    if flush_notices(front) {
+        front.status_changed();
+    }
+    let Some(session) = front.session() else {
+        return Step::Leaving;
+    };
+    let turn = match dispatched {
+        Ok(Some(turn)) => turn,
+        Ok(None) => return Step::Idle,
+        Err(error) => {
+            front.note(SystemLevel::Error, &format!("loop state could not be saved: {error}"));
+            return Step::Idle;
         }
-        let Some(session) = front.session() else {
-            return Drive::Leaving;
-        };
-        let dispatched = session.dispatch_loop_turn();
-        if flush_notices(front) {
+    };
+    let expected_gate = session.expected_loop_gate(&turn).map(str::to_string);
+    let started = TurnStart::capture(session);
+    let dynamic_iteration = turn.dynamic && PlainSession::loop_turn_is_iteration(&turn);
+    front.loop_turn_started(&turn, dynamic_iteration);
+    front.note(
+        SystemLevel::Info,
+        &format!("autonomous → {} · {}", turn.id, turn.kind.label()),
+    );
+    let Some(outcome) = front.run_turn(&turn.prompt, turn.writes()).await else {
+        front.loop_turn_ended(&turn, dynamic_iteration, LoopTurnEnd::Dropped);
+        return Step::Leaving;
+    };
+    let Some(session) = front.session() else {
+        front.loop_turn_ended(&turn, dynamic_iteration, LoopTurnEnd::Dropped);
+        return Step::Leaving;
+    };
+    let receipt = started.receipt(session, expected_gate.as_deref(), outcome);
+    let interrupted = receipt.interrupted();
+    match session.record_loop_turn(&turn, receipt) {
+        Ok((notice, noop)) => {
+            let quiet_streak = session.loop_quiet_streak(&turn.id).unwrap_or_default();
+            front.loop_turn_ended(
+                &turn,
+                dynamic_iteration,
+                LoopTurnEnd::Recorded { noop, quiet_streak, notice: &notice },
+            );
+            let _ = flush_notices(front);
             front.status_changed();
+            Step::Ran { interrupted }
         }
-        let Some(session) = front.session() else {
-            return Drive::Leaving;
-        };
-        let turn = match dispatched {
-            Ok(Some(turn)) => turn,
-            Ok(None) => return Drive::Idle,
-            Err(error) => {
-                front.note(SystemLevel::Error, &format!("loop state could not be saved: {error}"));
-                return Drive::Idle;
-            }
-        };
-        let expected_gate = session.expected_loop_gate(&turn).map(str::to_string);
-        let started = TurnStart::capture(session);
-        let dynamic_iteration = turn.dynamic && PlainSession::loop_turn_is_iteration(&turn);
-        front.loop_turn_started(&turn, dynamic_iteration);
-        front.note(
-            SystemLevel::Info,
-            &format!("autonomous → {} · {}", turn.id, turn.kind.label()),
-        );
-        let Some(outcome) = front.run_turn(&turn.prompt, turn.writes()).await else {
+        Err(error) => {
             front.loop_turn_ended(&turn, dynamic_iteration, LoopTurnEnd::Dropped);
-            return Drive::Leaving;
-        };
-        let Some(session) = front.session() else {
-            front.loop_turn_ended(&turn, dynamic_iteration, LoopTurnEnd::Dropped);
-            return Drive::Leaving;
-        };
-        let receipt = started.receipt(session, expected_gate.as_deref(), outcome);
-        match session.record_loop_turn(&turn, receipt) {
-            Ok((notice, noop)) => {
-                let quiet_streak = session.loop_quiet_streak(&turn.id).unwrap_or_default();
-                front.loop_turn_ended(
-                    &turn,
-                    dynamic_iteration,
-                    LoopTurnEnd::Recorded { noop, quiet_streak, notice: &notice },
-                );
-                let _ = flush_notices(front);
-                front.status_changed();
-            }
-            Err(error) => {
-                front.loop_turn_ended(&turn, dynamic_iteration, LoopTurnEnd::Dropped);
-                front.note(SystemLevel::Error, &format!("loop state could not be saved: {error}"));
-                return Drive::Idle;
-            }
+            front.note(SystemLevel::Error, &format!("loop state could not be saved: {error}"));
+            Step::Idle
         }
     }
 }
 
-/// Due cron records, one turn each, under the session's own permission mode
+/// The next due cron record's turn, under the session's own permission mode
 /// (registering a cron already took full access). The run was recorded in
 /// the registry at dispatch, so a blocked or failed turn is said, not retried
 /// for the same minute.
-async fn drive_crons<F: AutonomyFrontend>(front: &mut F) -> CronPass {
-    let mut ran = CronPass::Idle;
-    loop {
-        if front.leaving() {
-            return CronPass::Leaving;
+async fn cron_turn<F: AutonomyFrontend>(front: &mut F) -> Step {
+    let Some(session) = front.session() else {
+        return Step::Leaving;
+    };
+    let turn = match session.dispatch_cron_turn() {
+        Ok(Some(turn)) => turn,
+        Ok(None) => return Step::Idle,
+        Err(refusal) => {
+            front.note(SystemLevel::Warn, &refusal);
+            return Step::Idle;
         }
-        let Some(session) = front.session() else {
-            return CronPass::Leaving;
-        };
-        let turn = match session.dispatch_cron_turn() {
-            Ok(Some(turn)) => turn,
-            Ok(None) => return ran,
-            Err(refusal) => {
-                front.note(SystemLevel::Warn, &refusal);
-                return ran;
-            }
-        };
-        let started = TurnStart::capture(session);
-        front.status_changed();
-        front.note(
-            SystemLevel::Info,
-            &format!("autonomous → {} {}", crons::TURN_LABEL, turn.id),
-        );
-        let Some(outcome) = front.run_turn(&turn.prompt, TurnWrites::Session).await else {
-            return CronPass::Leaving;
-        };
-        let Some(session) = front.session() else {
-            return CronPass::Leaving;
-        };
-        ran = CronPass::Ran;
-        let receipt = started.receipt(session, None, outcome);
-        match session.record_cron_turn(&turn, &receipt) {
-            Ok(notice) => {
-                front.note(SystemLevel::Info, &notice);
-                front.status_changed();
-            }
-            Err(error) => {
-                front.note(SystemLevel::Error, &format!("cron budget could not be saved: {error}"));
-                return ran;
-            }
+    };
+    let started = TurnStart::capture(session);
+    front.status_changed();
+    front.note(
+        SystemLevel::Info,
+        &format!("autonomous → {} {}", crons::TURN_LABEL, turn.id),
+    );
+    let Some(outcome) = front.run_turn(&turn.prompt, TurnWrites::Session).await else {
+        return Step::Leaving;
+    };
+    let Some(session) = front.session() else {
+        return Step::Leaving;
+    };
+    let receipt = started.receipt(session, None, outcome);
+    match session.record_cron_turn(&turn, &receipt) {
+        Ok(notice) => {
+            front.note(SystemLevel::Info, &notice);
+            front.status_changed();
+        }
+        Err(error) => {
+            front.note(SystemLevel::Error, &format!("cron budget could not be saved: {error}"));
         }
     }
+    Step::Ran { interrupted: receipt.interrupted() }
 }
 
 /// The two things a receipt needs from before the turn ran.

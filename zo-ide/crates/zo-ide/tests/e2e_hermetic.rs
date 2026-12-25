@@ -4623,6 +4623,91 @@ async fn e2e_esc_with_pending_steer_resubmits_it_as_a_fresh_turn() {
     );
 }
 
+/// What the person types while a `/loop` turn runs starts its turn as that one
+/// ends, before the loop's next: a line queued with Tab, and the words Esc
+/// sends at once. A queued line waited until a turn of another kind had ended,
+/// and the words Esc sent for whatever turn came next. After Esc alone a queued
+/// line stays in the queue, as after a person's own turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_words_typed_during_a_loop_turn_go_before_the_loops_next() {
+    const QUEUED: &str = "Queued follow-up inputs";
+    const STEERED: &str = "Messages to be submitted after next tool call";
+    for (typed, waits_as, esc, requests, theirs) in [
+        // The loop's first turn in two requests, the person's, the loop's second.
+        ("TYPED_MEANWHILE\t", QUEUED, false, 4, Some(2)),
+        // The turn Esc stopped, and the person's; the loop is paused.
+        ("TYPED_MEANWHILE\r", STEERED, true, 2, Some(1)),
+        ("TYPED_MEANWHILE\t", QUEUED, true, 1, None),
+    ] {
+        let layout = Layout::new();
+        let hold = layout.root.path().join("hold");
+        fs::create_dir(&hold).expect("make the held command's folder");
+        let service = ScriptedAnthropicService::held_tool(&hold, "Answered.\n").await.expect("start held-tool script");
+        let mut run = pty(&layout, service.base_url(), &interactive_args());
+        run.wait_for(READY, TEST_TIMEOUT);
+        run.send(b"/loop 2 Run the held command\r").expect("start a loop of two turns");
+        wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+        run.send(typed.as_bytes()).expect("type during the loop's turn");
+        run.wait_for(waits_as, TEST_TIMEOUT);
+        if esc {
+            run.send(b"\x1b").expect("stop the loop's turn");
+            run.wait_for("· paused ·", TEST_TIMEOUT);
+        } else {
+            fs::write(hold.join("release"), "").expect("let the held command end");
+        }
+        wait_for_request_count(&service, requests).await;
+        wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+        let bodies = service.request_bodies().await;
+        let _ = run.finish();
+
+        let first = bodies.iter().position(|body| body.contains("TYPED_MEANWHILE"));
+        assert_eq!((bodies.len(), first), (requests, theirs), "{typed:?}, Esc {esc}: {bodies:#?}");
+    }
+}
+
+/// What the person opens during a `/loop` or `/goal` turn, the next one waits
+/// for: the rewind view, queued with Tab, until they close it, and a saved
+/// conversation that cannot be opened, until that is said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_the_next_autonomous_turn_waits_for_what_is_opened_during_one() {
+    const NEXT: &str = "autonomous → ";
+    for (start, rewinds) in [("/loop 2 Run the held command\r", true), ("/goal Run the held command --no-plan\r", false)] {
+        let layout = Layout::new();
+        let hold = layout.root.path().join("hold");
+        fs::create_dir(&hold).expect("make the held command's folder");
+        let service = ScriptedAnthropicService::held_tool(&hold, "Answered.\n").await.expect("start held-tool script");
+        let mut run = pty(&layout, service.base_url(), &interactive_args());
+        run.wait_for(READY, TEST_TIMEOUT);
+        run.send(start.as_bytes()).expect("start a run of two turns");
+        let first = run.wait_for(NEXT, TEST_TIMEOUT);
+        wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+        // Behind the space no list of commands is open, so Tab queues the line.
+        let (typed, taken) = if rewinds {
+            ("/rewind \t".to_string(), "Queued follow-up inputs")
+        } else {
+            (format!("/resume {}\r", layout.root.path().join("missing.jsonl").display()), "/resume runs when this turn ends")
+        };
+        run.send(typed.as_bytes()).expect("type during the first turn");
+        run.wait_for(taken, TEST_TIMEOUT);
+        fs::write(hold.join("release"), "").expect("let the held command end");
+        let over = if rewinds {
+            run.wait_for_screen("Return to an earlier turn", 40, TEST_TIMEOUT);
+            wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
+            assert_eq!(service.request_bodies().await.len(), 2, "the loop went on under the view");
+            let closed = run.output_len();
+            run.send(b"\x03").expect("close the view");
+            closed
+        } else {
+            run.wait_for_after("Could not open saved conversation", first, TEST_TIMEOUT)
+        };
+        run.wait_for_after(NEXT, over, TEST_TIMEOUT);
+        // A closed view gives back the rows under it, the first turn's note
+        // among them. The second turn's own request says that it runs.
+        wait_for_request_count(&service, 3).await;
+        let _ = run.finish();
+    }
+}
+
 /// The model's own latency in the t-11354 scenarios: every answer is held
 /// this long, so "answered" is measured against a model that takes time.
 const TALK_LATENCY_MS: u64 = 300;
