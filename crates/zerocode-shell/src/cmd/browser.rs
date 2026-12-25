@@ -1260,7 +1260,7 @@ const zcSaid = (el) => {
   return read(el);
 };
 // A control's words as those of the table are looked for in them (`guarded::folded`).
-const zcFolded = (words) => ` ${words.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
+const zcFolded = (words) => `  ${words.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()}  `;
 // The control a press on an element presses: the one it stands in, or is.
 const zcControls = "button, a, input, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=radio]";
 const zcControl = (element) => {
@@ -1300,9 +1300,9 @@ const zcLeads = (el) => {
   } catch (_) { return null; }
 };
 // The acts of a row of words said as one: "결제하기", "削除する", a bare "delete".
-const zcActs = ({ kind, words }) => words.flatMap((word) => [`${word}하기`, `${word}する`, ...(kind === "delete" ? [word] : [])]).map(zcFolded);
+const zcActs = ({ kind, words }) => words.map((word) => word.trim().replace(/하기?$/, "")).flatMap((word) => [`${word}하기`, `${word}する`, ...(kind === "delete" ? [word] : [])]).map(zcFolded);
 // Whether a line of what it shows ends in one of them.
-const zcEndsInAct = (el, rows) => zcSaid(el).split("\n").some((line) => rows.flatMap(zcActs).some((act) => zcFolded(line).endsWith(act)));
+const zcEndsInAct = (el, rows) => zcSaid(el).split("\n").some((line) => rows.flatMap(zcActs).some((act) => zcFolded(line).endsWith(act.slice(1))));
 // More than a button says, sixty letters with a Korean, Chinese or Japanese one
 // counted twice, on what is no button and no plain link: a card of goods. But a
 // script's link with a line that ends in the act is a pay bar, or a "delete"

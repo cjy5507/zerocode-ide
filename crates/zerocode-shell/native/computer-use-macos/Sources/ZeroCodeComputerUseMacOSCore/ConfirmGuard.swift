@@ -7,11 +7,11 @@ public let confirmKindOrder = ["payment", "transfer", "delete"]
 
 /// Which kind a control's label answers to under the given words, if any: a
 /// fragment of it folded as the window folds one (`guarded::folded`) - small
-/// letters, a line's end or a hyphen one space, a space at both ends - and the
-/// first kind in the order that matches.
+/// letters, a line's end or a hyphen one space, two spaces at both ends - and
+/// the first kind in the order that matches.
 public func confirmKind(of label: String?, words: [String: [String]]) -> String? {
     guard let label, !label.isEmpty else { return nil }
-    let shown = " " + label.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ") + " "
+    let shown = "  " + label.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ") + "  "
     return confirmKindOrder.first { kind in
         (words[kind] ?? []).contains { !$0.isEmpty && shown.contains($0.lowercased()) }
     }

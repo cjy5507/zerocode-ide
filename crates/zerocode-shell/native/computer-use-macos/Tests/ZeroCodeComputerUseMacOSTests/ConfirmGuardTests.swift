@@ -22,6 +22,13 @@ final class ConfirmGuardTests: XCTestCase {
         XCTAssertNil(confirmKind(of: "Wireless headphones", words: words))
     }
 
+    /// A word with two spaces on each side is all the label says.
+    func testAWordWithTwoSpacesAroundItCountsOnlyAsTheWholeLabel() {
+        let words = ["payment": ["  order  "]]
+        for label in ["Order", " ORDER… "] { XCTAssertEqual(confirmKind(of: label, words: words), "payment", label) }
+        for label in ["Order history", "Your order", "Sort order"] { XCTAssertNil(confirmKind(of: label, words: words), label) }
+    }
+
     /// A chord is read as the helper posts it: its key may stand before its
     /// modifiers.
     func testTheKeyOfAChordIsTheLastPartThatIsNoModifier() {

@@ -99,6 +99,8 @@ pub fn money_signal(words: &str) -> Option<String> {
     ]
     .into_iter()
     .flatten()
+    // What counts only as all a control says is no word of a screen's.
+    .filter(|word| !word.starts_with("  "))
     .map(|word| word.trim())
     .find(|word| carries(&shown, word))
     .map(str::to_string)
