@@ -536,7 +536,7 @@ impl Reader<'_> {
         }
         let (file, sure) = self.redirect_target(command).unwrap_or_default();
         let descriptor = copies && sure && file.bytes().all(|byte| byte.is_ascii_digit());
-        if !descriptor && !(sure && is_no_file(&file)) {
+        if !(descriptor || (sure && is_no_file(&file))) {
             let files = if writes {
                 &mut command.into
             } else {
