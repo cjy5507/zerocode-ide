@@ -6411,7 +6411,7 @@ registerI18nCatalog("ja", {
     "computerUse.backgroundActive": "バックグラウンド入力のみ許可",
     "computerUse.sharedActive": "共有デスクトップ入力を許可",
     "computerUse.inputPolicyUnknown": "現在の入力方針を確認できませんでした。",
-    "computerUse.confirmAbout": "エージェントが支払い・振込・削除のボタンに触れると、ウィンドウが一行で確認し、許可した後にだけ押します。オフにすると確認しません。",
+    "computerUse.confirmAbout": "エージェントがアプリや内蔵ブラウザで支払い・振込・削除のボタンを押そうとすると、ウィンドウが一行で確認し、許可した後にだけ押します。ボタンの文字で見分けるため、文字のないボタン、知らない言葉で書かれたボタン、スクリプトがすることは確認できません。ウェブで別のページを開くだけ・選ぶだけのもの、このコンピューターのページ（localhost）、保存したレシピのウェブボタンは確認しません。オフにすると確認しません。",
     "computerUse.confirmPayment": "支払い・購入・注文",
     "computerUse.confirmTransfer": "振込・送金",
     "computerUse.confirmDelete": "削除・除去",

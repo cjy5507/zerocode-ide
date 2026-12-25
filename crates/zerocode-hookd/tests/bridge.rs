@@ -1194,6 +1194,49 @@ async fn a_computer_command_carries_the_pane_that_asked() {
     );
 }
 
+/// A press the person is asked about waits for them; every other command is
+/// given up after the bridge's own ten seconds, so a window that hangs is
+/// heard of as soon as before. Fake time, no real wait.
+#[tokio::test(start_paused = true)]
+async fn a_browser_press_waits_for_the_person_only_when_they_are_asked() {
+    for (asks, status) in [(true, StatusCode::OK), (false, StatusCode::CONFLICT)] {
+        let (state, _events, _teams, mut browser) = BridgeState::new(TOKEN, BROWSER);
+        tokio::spawn(async move {
+            let request = browser.recv().await.expect("request");
+            if asks {
+                request.answer.person_asked().say();
+            }
+            tokio::time::sleep(Duration::from_millis(
+                zerocode_core::agent_browser::BROWSER_ASK_MS,
+            ))
+            .await;
+            let _ = request.answer.send(zerocode_hookd::TeamAnswer {
+                stdout: "pressed\n".into(),
+                stderr: String::new(),
+                exit_code: 0,
+            });
+        });
+        let asked = tokio::time::Instant::now();
+        let response = router(state)
+            .oneshot(
+                Request::post("/browser")
+                    .header("x-zerocode-hook-token", TOKEN)
+                    .header("x-zerocode-browser-token", BROWSER)
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from("click\u{1f}browser-1\u{1f}#pay\u{1f}"))
+                    .expect("request"),
+            )
+            .await
+            .expect("service");
+        assert_eq!(response.status(), status, "asked: {asks}");
+        assert!(
+            asks || asked.elapsed() < zerocode_hookd::TEAM_DEADLINE + Duration::from_secs(1),
+            "a command nobody was asked about waited {:?}",
+            asked.elapsed()
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_browser_command_without_the_token_is_turned_away() {
     let (state, _events, _teams, mut browser) = BridgeState::new(TOKEN, BROWSER);

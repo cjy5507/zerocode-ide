@@ -442,9 +442,30 @@ pub struct BrowserRequest {
 /// legacy CLI reply. Only the authenticated bridge negotiates its wire form.
 pub struct BrowserAnswerSender {
     inner: tokio::sync::oneshot::Sender<zerocode_core::surface_execution::ExecutionEnvelope>,
+    asked: PersonAsked,
+}
+
+/// Said by the window when it puts a browser press to the person: the bridge
+/// then waits for them, past the deadline a command of its own has.
+#[derive(Clone, Default)]
+pub struct PersonAsked(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl PersonAsked {
+    pub fn say(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn said(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl BrowserAnswerSender {
+    #[must_use]
+    pub fn person_asked(&self) -> PersonAsked {
+        self.asked.clone()
+    }
+
     pub fn is_closed(&self) -> bool {
         self.inner.is_closed()
     }
@@ -540,6 +561,12 @@ fn cwd_of(request: &Request) -> Option<String> {
 /// is bounded and a timeout is a refusal the agent can read rather than a
 /// command that never returns.
 pub const TEAM_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How much longer a browser press waits once the person is being asked about
+/// it: as long as their card may stand, and the press after their yes.
+pub const PERSON_DEADLINE: std::time::Duration = std::time::Duration::from_millis(
+    zerocode_core::agent_browser::BROWSER_ASK_MS + TEAM_DEADLINE.as_millis() as u64,
+);
 
 /// What the bridge adds on top of a caller's own wait budget before it gives
 /// up — the gap that keeps the sleeper answering first. The shim adds a
@@ -1435,18 +1462,26 @@ async fn receive_browser_command(State(state): State<BridgeState>, request: Requ
         Ok(command) => command,
         Err(error) => return refused(format!("zerocode-browser: {error}\n")),
     };
-    let (answer, wait) = tokio::sync::oneshot::channel();
+    let (answer, mut wait) = tokio::sync::oneshot::channel();
+    let asked = PersonAsked::default();
     let sent = state.browser.send(BrowserRequest {
         argv: command.argv,
         workspace_revision: command.workspace_revision,
         pane,
         evidence,
-        answer: BrowserAnswerSender { inner: answer },
+        answer: BrowserAnswerSender {
+            inner: answer,
+            asked: asked.clone(),
+        },
     });
     if sent.is_err() {
         return refused("zerocode-browser: this window is no longer listening\n");
     }
-    match tokio::time::timeout(TEAM_DEADLINE, wait).await {
+    let mut answered = tokio::time::timeout(TEAM_DEADLINE, &mut wait).await;
+    if answered.is_err() && asked.said() {
+        answered = tokio::time::timeout(PERSON_DEADLINE, wait).await;
+    }
+    match answered {
         Ok(Ok(answer)) => {
             if answer.exit_code == 0 {
                 if execution_envelope {

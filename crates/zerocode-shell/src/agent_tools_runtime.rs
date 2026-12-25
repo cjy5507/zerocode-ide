@@ -3398,8 +3398,9 @@ pub(super) async fn browser_loop(
             )
             .or_else(|| computer_use::evidence::session_dir(now_epoch_ms()));
             let mut reply = request.answer;
+            let asked = reply.person_asked();
             tokio::select! {
-                (answer, surface) = browser_step_at(&steering, request.pane.as_deref(), evidence.as_deref(), &request.argv, &request.argv, request.workspace_revision) => { let _ = reply.send_with_surface(answer, surface); }
+                (answer, surface) = browser_step_at(&steering, request.pane.as_deref(), evidence.as_deref(), &request.argv, &request.argv, request.workspace_revision, Some(&asked)) => { let _ = reply.send_with_surface(answer, surface); }
                 _ = reply.closed() => {}
             }
         });
@@ -4513,9 +4514,13 @@ pub(super) async fn browser_step(
 ) -> zerocode_hookd::TeamAnswer {
     // Nested callers carry the selected observation in the same common
     // option as the CLI. Missing input stays missing until admission.
-    browser_step_at(app, pane, dir, argv, logged, None).await.0
+    browser_step_at(app, pane, dir, argv, logged, None, None)
+        .await
+        .0
 }
 
+/// `asked` is the bridge of an agent's own command, which waits while the
+/// person is asked about its press; a walk's step has none, and nobody is.
 async fn browser_step_at(
     app: &AppHandle,
     pane: Option<&str>,
@@ -4523,6 +4528,7 @@ async fn browser_step_at(
     argv: &[String],
     logged: &[String],
     expected_revision: Option<u64>,
+    asked: Option<&zerocode_hookd::PersonAsked>,
 ) -> (
     zerocode_hookd::TeamAnswer,
     Option<zerocode_core::surface_execution::SurfaceExecution>,
@@ -4553,7 +4559,12 @@ async fn browser_step_at(
     let began = std::time::Instant::now();
     let mut control = None;
     let (answer, browser_observation) = computer_use::surface_execution::observing_browser(async {
-        answer_browser_command(app, argv, pane, expected_revision, &mut control).await
+        match asked {
+            Some(asked) => {
+                answer_asking_first(app, argv, pane, expected_revision, &mut control, asked).await
+            }
+            None => answer_browser_command(app, argv, pane, expected_revision, &mut control).await,
+        }
     })
     .await;
     let surface = surface_context.and_then(|(context, check)| {
@@ -11159,6 +11170,39 @@ pub(super) fn stopped_and_read(
     refused
 }
 
+/// An agent's own command, the person asked first about a press that pays,
+/// moves money or deletes (§1.5), as they are about one in an app
+/// ([`call_with_confirmation_asker`]). The page leaves such a control
+/// unpressed; the tab is let go, for the person to take or to stop while their
+/// card stands; and on their yes the command comes a second time, judged from
+/// its start, for the page to press the control they were asked about.
+async fn answer_asking_first(
+    app: &AppHandle,
+    argv: &[String],
+    pane: Option<&str>,
+    expected_revision: Option<u64>,
+    control: &mut Option<crate::browser_workspace::StepControl>,
+    asked: &zerocode_hookd::PersonAsked,
+) -> zerocode_hookd::TeamAnswer {
+    use computer_use::confirm::{self, Decision, may_ask};
+    let command = answer_browser_command(app, argv, pane, expected_revision, control);
+    let (answer, held) = may_ask(None, Box::pin(command)).await;
+    let (Some(held), Some(label)) = (held, argv.get(1)) else {
+        return answer;
+    };
+    asked.say();
+    let card = cmd::browser::held_on_card(&held);
+    let (kind, verb) = (held.kind, argv[0].clone());
+    let decision = confirm::ask_apart(move || confirm::ask(kind, &card, &verb)).await;
+    if decision != Decision::Allowed {
+        cmd::browser::line_unread(label);
+        let why = cmd::browser::not_allowed(decision, &held);
+        return browser_refused(format!("zerocode-browser: {why}\n"));
+    }
+    let command = answer_browser_command(app, argv, pane, expected_revision, control);
+    may_ask(Some(&held), Box::pin(command)).await.0
+}
+
 pub(super) async fn answer_browser_command(
     app: &AppHandle,
     argv: &[String],
@@ -11417,6 +11461,11 @@ pub(super) async fn answer_browser_command(
     }
     if let Some(operation) = actor_operation {
         operation.settle(dispatched);
+    }
+    // Not refused yet: the person is asked, and this command comes again. What
+    // its page has to tell is told then.
+    if computer_use::confirm::waits_for_person() {
+        return answer;
     }
     let told = computer_use::confirm::agents_own() && OWN_LOOK.try_with(|()| ()).is_err();
     if let Some(label) = label.filter(|_| told) {

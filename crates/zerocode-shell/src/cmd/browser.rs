@@ -814,13 +814,51 @@ fn looks_like_credential(value: &str) -> bool {
 const PERSONS_ENTRY: &str =
     zerocode_core::computer_use_protocol::validate::SecretEntryVerdict::PersonsEntry.as_str();
 
-/// The code a press script answers when a walk nobody is watching, or a press
-/// behind an act its agent has not read the page since, reached a control that
-/// says it pays, moves money or deletes (`zcHeldPress`): nothing was sent to
-/// the page.
+/// The code a press script answers when it reached a control that says it
+/// pays, moves money or deletes (`zcHeldPress`), and such a press is held: on
+/// a walk, behind an act its agent has not read the page since, or until the
+/// person has allowed it. Nothing was sent to the page.
 pub(crate) const HELD_PRESS: &str = "held_press";
-/// How much of what such a control said its refusal repeats.
+/// The code it answers when the person allowed another control than the one
+/// that stands there now, or other words on it.
+const HELD_CHANGED: &str = "held_changed";
+/// How much of what such a control said its refusal repeats, and the card.
 const HELD_PRESS_SAID_CHARS: usize = 80;
+/// The longest a site's name is: the card cuts none, whose end says whose it is.
+const SITE_NAME_CHARS: usize = 253;
+
+const fn kind_said(kind: zerocode_core::computer_use::ConfirmKind) -> &'static str {
+    use zerocode_core::computer_use::ConfirmKind;
+    match kind {
+        ConfirmKind::Payment => "결제",
+        ConfirmKind::Transfer => "이체",
+        ConfirmKind::Delete => "삭제",
+    }
+}
+
+/// A control as the person's card names it: its page's site first, where no
+/// word of the page's own can stand.
+pub(crate) fn held_on_card(held: &crate::computer_use::confirm::HeldPress) -> String {
+    use zerocode_core::card_words::shown;
+    let said = shown(&held.said, HELD_PRESS_SAID_CHARS);
+    format!("{} · {said}", shown(&held.site, SITE_NAME_CHARS))
+}
+
+/// What an agent hears of a press the person was asked about and did not allow.
+pub(crate) fn not_allowed(
+    decision: crate::computer_use::confirm::Decision,
+    held: &crate::computer_use::confirm::HeldPress,
+) -> String {
+    let said = zerocode_core::card_words::shown(&held.said, HELD_PRESS_SAID_CHARS);
+    let kind = kind_said(held.kind);
+    let why = match decision {
+        crate::computer_use::confirm::Decision::Refused => "사람이 거부해",
+        _ => "제때 답이 없어",
+    };
+    format!(
+        "「{said}」 단추는 {kind} 누름이라 사람에게 물었고, {why} 누르지 않았습니다 — 다시 누르지 말고, 여기까지 한 일과 남은 이 누름을 사람에게 알리세요"
+    )
+}
 
 /// The code a press by words answers when they name no one element: nothing
 /// was sent to the page ([`not_one_named`] says what it showed for them).
@@ -852,9 +890,7 @@ pub(crate) fn page_failure(reply: &serde_json::Value) -> String {
             let unread = crate::computer_use::confirm::unread().is_some();
             let kind = match word("kind").and_then(zerocode_core::computer_use::ConfirmKind::parse)
             {
-                Some(zerocode_core::computer_use::ConfirmKind::Payment) => "결제",
-                Some(zerocode_core::computer_use::ConfirmKind::Transfer) => "이체",
-                Some(zerocode_core::computer_use::ConfirmKind::Delete) => "삭제",
+                Some(kind) => kind_said(kind),
                 None if unread => "전송 · 제출",
                 None => "결제 · 이체 · 삭제",
             };
@@ -871,6 +907,9 @@ pub(crate) fn page_failure(reply: &serde_json::Value) -> String {
                 "「{said}」 단추는 {kind} 누름이라 누르지 않았습니다 — {}. 사람이 직접 누른 뒤 다음 걸음부터 다시 돌리세요",
                 zerocode_core::computer_use::WALK_HELD_PRESS_SAID
             );
+        }
+        HELD_CHANGED => {
+            "사람이 답하는 사이 그 단추나 단추의 글이 바뀌어 누르지 않았습니다 — 화면을 다시 보고 맞으면 다시 누르세요(사람에게 다시 묻습니다)"
         }
         NOT_ONE_NAMED => "그 글 그대로인 것이 하나가 아니라 누르지 않았습니다",
         "invalid_selector" => "셀렉터가 올바르지 않습니다",
@@ -927,8 +966,9 @@ pub(crate) fn page_value(reply: serde_json::Value) -> Result<serde_json::Value, 
 /// `KEY_PRESS_BODY` and `POINT_PRESS_BODY` to that; any other failure (the
 /// script's own throw, an option missing after the focus, an input the page
 /// cancelled) may come after an event the page already heard.
-pub(crate) const UNSENT_PAGE_CODES: [&str; 15] = [
+pub(crate) const UNSENT_PAGE_CODES: [&str; 16] = [
     HELD_PRESS,
+    HELD_CHANGED,
     NOT_ONE_NAMED,
     "invalid_selector",
     "selector_not_found",
@@ -1221,30 +1261,140 @@ const zcSaid = (el) => {
 };
 // A control's words as those of the table are looked for in them (`guarded::folded`).
 const zcFolded = (words) => ` ${words.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()} `;
-// A walk nobody is watching makes no press that pays, moves money or deletes.
-// `held` is sent only with such a walk's presses: the confirmation gate's
-// rows of words, each with its kind. What the control says of itself — its
-// text, a button's value, its label, its title, the alt of a picture it is or holds —
-// is read before anything moves, off the control the pressed element stands
-// in; one that says such a word is answered unpressed, with the kind and the
-// words it said. A control that says nothing is not held: this is a net of
-// words, not a proof.
-const zcHeldPress = (element, held) => {
-  if (!held || !element) return null;
+// The control a press on an element presses: the one it stands in, or is.
+const zcControls = "button, a, input, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=radio]";
+const zcControl = (element) => {
   let control = element;
-  while (control && !control.matches("button, a, input, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=radio]")) control = zcAround(control);
-  control = control || element;
-  const named = (node, name) => (node.getAttribute ? node.getAttribute(name) : null);
-  const pictures = control.querySelectorAll ? [...control.querySelectorAll("img[alt], [aria-label]")] : [];
-  const said = [
-    zcSaid(control),
-    /^(button|submit|reset|image)$/i.test(control.type || "") ? control.value : null,
-    named(control, "aria-label"), named(control, "title"), named(control, "alt"),
-    ...pictures.map((part) => named(part, "alt") || named(part, "aria-label")),
-  ].filter((words) => typeof words === "string").join(" ").replace(/\s+/g, " ").trim();
-  const folded = zcFolded(said);
-  const row = held.find((one) => one.words.some((word) => folded.includes(word)));
-  return row ? zcEncode({ ok: false, code: "held_press", kind: row.kind, said: said.slice(0, 80) }) : null;
+  while (control && !control.matches(zcControls)) control = zcAround(control);
+  return control;
+};
+// An agent's own press is asked about only where it does what its words say. On
+// the web most of what says "buy" or "charge" does not: of 1,110 such controls
+// on 37 pages of shops and services (2026-12-26) 938 were links to another page,
+// goods and all, 15 only chose, and 37 were cards of goods.
+//
+// What only chooses: a tab, a tick, one of a list. A switch, called so by its
+// role or, for a tick box, by a class of its own, its label's or its frame's,
+// does what it says as it is pressed (MUI calls its plain ticks "SwitchBase").
+const zcChoices = "[role=tab], [role=checkbox], [role=radio], [role=option], [role=menuitemcheckbox], [role=menuitemradio], input[type=checkbox]:not([role=switch]), input[type=radio]";
+const zcSwitch = (el) => el.type === "checkbox"
+  && [el, el.parentElement, ...(el.labels || [])].some((one) => one && /switch(?!base)|toggle/i.test(one.getAttribute("class") || ""));
+// What is only written in, or opens its own list: a field.
+const zcFields = "textarea, select, [role=textbox], [role=searchbox], [role=combobox], [role=spinbutton], input:not([type=button], [type=submit], [type=reset], [type=image], [type=checkbox], [type=radio])";
+const zcWritten = (el) => el.matches(zcFields) || (el.isContentEditable && !el.matches(zcControls));
+// What a press on it presses: a label's control, else itself.
+const zcBehind = (el) => (el.matches("label") && el.control) || el;
+// Where a link leads, when that is all it does: to another page, or to a place
+// on this one. One that a script answers, that asks whether you are sure, that
+// sends a method, or that calls itself a button is a button; so is one to `#`
+// or to nothing, whatever `<base>` makes of that address.
+const zcLeads = (el) => {
+  if (!el.matches("a[href]:not([role=button], [role=menuitem], [data-method], [data-turbo-method], [data-ajax-method], [data-confirm], [data-turbo-confirm], [hx-delete], [hx-post])")) return null;
+  if (/return\s+false|preventDefault|confirm\s*\(/.test(el.getAttribute("onclick") || "")) return null;
+  try {
+    const href = el.getAttribute("href").trim(), to = new URL(href, el.baseURI);
+    if (!/^https?:$/.test(to.protocol)) return null;
+    const page = (address) => address.replace(/#.*/, "");
+    if (/^[^#]/.test(href) && page(to.href) !== page(el.ownerDocument.URL)) return to;
+    return el.getRootNode().getElementById(decodeURIComponent(to.hash.slice(1))) ? to : null;
+  } catch (_) { return null; }
+};
+// The acts of a row of words said as one: "결제하기", "削除する", a bare "delete".
+const zcActs = ({ kind, words }) => words.flatMap((word) => [`${word}하기`, `${word}する`, ...(kind === "delete" ? [word] : [])]).map(zcFolded);
+// More than a button says, sixty letters with a Korean, Chinese or Japanese one
+// counted twice, on what is no button and no plain link: a card of goods. But a
+// script's link with a line that ends in the act is a pay bar, or a "delete"
+// that names its goods.
+const zcCard = (el, rows) => !el.matches("button, input, summary, [role=button], [role=menuitem]") && !zcLeads(el)
+  && [...String(zcSaid(el) || "").replace(/\s+/g, " ").trim()].reduce((wide, letter) => wide + (letter > "\u024f" ? 2 : 1), 0) > 60
+  && !(el.matches("a") && zcSaid(el).split("\n").some((line) => rows.flatMap(zcActs).some((act) => zcFolded(line).endsWith(act))));
+// What a press on an element presses, as far as the page tells: the control it
+// stands in, or the widest box around it drawn as pressable, for a listener no
+// attribute tells. Inside a card, the words pressed.
+const zcPressed = (element, rows) => {
+  let at = element;
+  const takes = (el) => el.matches(`${zcControls}, ${zcChoices}, [onclick], [ng-click], [data-ng-click]`) || zcBehind(el) !== el;
+  while (at && !takes(at)) at = zcAround(at);
+  if (at) return zcCard(at, rows) ? element : at;
+  at = element;
+  for (let up; (up = zcAround(at)) && getComputedStyle(up).cursor === "pointer" && !zcCard(up, rows);) at = up;
+  return at;
+};
+// Whether a press on it does what the row's words say.
+const zcDoes = (el, parts, row) => {
+  if (zcWritten(zcBehind(el))) return false;
+  if (zcBehind(el).matches(zcChoices) && !zcSwitch(zcBehind(el))) return row.kind === "delete";
+  const to = zcLeads(el);
+  if (!to) return !zcCard(el, [row]);
+  // A link with an address does where its script may stop it (`return fn()`)
+  // and it says the act alone, or the script is named for it (`fnPay()`).
+  const calls = el.getAttribute("onclick") || "", called = (calls.match(/[\w$]+(?=\s*\()/g) || []).join(" ");
+  const alone = parts.some((part) => zcActs(row).includes(zcFolded(part)));
+  if ((alone && /\breturn\b/.test(calls)) || row.words.some((word) => called.toLowerCase().includes(word))) return true;
+  // One that deletes at once, as old boards and shops have them, says that word
+  // alone, or its script or its address names the act (`chkDel()`, `delete.php`,
+  // `?remove_item=3`, `mode=del`, `action=trashcomment`).
+  const names = (text) => text.split(/[^A-Za-z-]+|(?<=[a-z])(?=[A-Z])/).some((one) => /^(del|delete|remove|erase)$/i.test(one));
+  return row.kind === "delete" && (alone || names(called) || names(to.pathname) || [...to.searchParams].some(([key, value]) =>
+    names(key) || (!/\s/.test(value) && (names(value) || /^(delete|remove|erase|trash)/i.test(value)))));
+};
+// A press that pays, moves money or deletes is not the script's to make.
+// `held` is sent with the presses that are held so (`confirm::hold_press`): the
+// confirmation gate's rows of words, each with its kind. What a control says of
+// itself — its text, a button's value, its label, its title, the alt of a picture it
+// is or holds — is read before anything moves, off the control each of the
+// `pressed` stands in; one that says such a word is answered unpressed, with the
+// kind and the words it said. A control that says nothing is not held: this is
+// a net of words, not a proof.
+//
+// `asks` comes with an agent's own press, which the person may allow: what was
+// held is kept here while they are asked, and once their yes comes back with the
+// words they were shown (`allowed`) it is pressed, if it is still that control
+// and says the same. This machine's own pages, where an agent tries what it
+// builds, are not asked about. A press nobody can be asked about, a walk's or one
+// behind an act not yet read, is held for any such word on its control, and for
+// whatever a person would have been asked about.
+const zcHeldPress = (pressed, held, asks) => {
+  if (!held) return null;
+  const holds = (acts) => (element) => {
+    const control = acts ? zcPressed(element, held) : zcControl(element) || element;
+    const named = (node, name) => (node.getAttribute ? node.getAttribute(name) : null);
+    const all = (selector) => control.querySelectorAll ? [...control.querySelectorAll(selector)] : [];
+    // What names it from outside: its label, and the words it is labelled by.
+    const beside = acts ? [...(control.labels || []), ...String(named(control, "aria-labelledby") || "").split(/\s+/).map((id) => id && control.getRootNode().getElementById(id))] : [];
+    // `inner` are the controls inside it whose words are left to them.
+    const read = (inner) => [
+      inner.reduce((words, one) => words.replace(zcSaid(one), " "), zcSaid(control)),
+      /^(button|submit|reset|image)$/i.test(control.type || "") ? control.value : null,
+      named(control, "aria-label"), named(control, "title"), named(control, "alt"),
+      ...all("img[alt], [aria-label]").filter((part) => !inner.some((one) => one.contains(part))).map((part) => named(part, "alt") || named(part, "aria-label")),
+      ...beside.filter(Boolean).map(zcSaid),
+    ].filter((words) => typeof words === "string" && words.trim());
+    // A row with a small "delete" in it is opened by a press on it, not deleted — unless it says nothing else.
+    const own = acts ? read(all(zcControls)) : [], parts = own.length ? own : read([]);
+    const said = (acts ? [...new Set(parts)] : parts).join(" ").replace(/\s+/g, " ").trim();
+    const folded = zcFolded(said);
+    const row = held.find((one) => one.words.some((word) => folded.includes(word)) && (!acts || zcDoes(control, parts, one)));
+    return row && { element: pressed[0], control, said, kind: row.kind };
+  };
+  const each = pressed.filter(Boolean);
+  const found = (!asks && each.map(holds(false)).find(Boolean)) || each.map(holds(true)).find(Boolean);
+  const shown = ({ said }) => [...said].slice(0, 80).join("");
+  if (asks) {
+    const key = Symbol.for("zerocode.asked");
+    const asked = document[key];
+    document[key] = asks.allowed === null ? found : null;
+    if (asks.allowed !== null) {
+      // The clock of an offer goes on while the person reads; an amount does not.
+      const still = (words) => words.replace(/\d{1,2}(:\d{2}){1,2}/g, "0:00");
+      const same = asked && found && asked.element === found.element && asked.control === found.control
+        && still(asked.said) === still(found.said) && still(shown(found)) === still(asks.allowed);
+      return same ? null : zcFail("held_changed");
+    }
+    const host = location.hostname.replace(/^\[|\]$/g, "");
+    if (asks.own.includes(host) || host.endsWith(".localhost")) return null;
+  }
+  return found ? zcEncode({ ok: false, code: "held_press", kind: found.kind, said: shown(found), site: location.hostname || location.protocol }) : null;
 };
 // A password field is the platform's own fact — the input's type, or the
 // `current-password` a form declares — never a label's word: the one rule
@@ -4316,27 +4466,25 @@ async fn press(
         }
         None => "",
     };
-    let reply = send_press(pane, request, helpers).await?;
+    let reply = send_press(pane, request, &format!("{helpers}\n{CLICK_BODY}")).await?;
     press_report(pane, input_value(reply)?)
 }
 
-/// The press's page script sent, and what the page answered it. On a walk the
-/// page is told which words hold a press back (`confirm::held_on_this_walk`);
-/// any other press carries none.
+/// A press's page script sent, and what the page answered it: every press goes
+/// through here — by a selector, by words, by a key, at a point — with the
+/// words that hold it back, and what the page left to the person is kept.
 async fn send_press(
     pane: &BrowserPane,
     mut request: serde_json::Value,
-    helpers: &str,
+    body: &str,
 ) -> Result<serde_json::Value, String> {
-    if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
-        request["held"] = held;
+    crate::computer_use::confirm::hold_press(&mut request);
+    let script = automation_script(&request, body);
+    let reply = page_json(pane, script, BROWSER_CALLBACK_DEADLINE).await?;
+    if reply["code"] == HELD_PRESS {
+        crate::computer_use::confirm::left_to_person(&reply);
     }
-    page_json(
-        pane,
-        automation_script(&request, &format!("{helpers}\n{CLICK_BODY}")),
-        BROWSER_CALLBACK_DEADLINE,
-    )
-    .await
+    Ok(reply)
 }
 
 /// A press the page made, as the door's report.
@@ -4380,12 +4528,15 @@ if (expect && zcEpoch() !== expect.epoch) return zcFail("document_replaced");
 if (expect && expect.value !== null && zcValueDigest(element) !== expect.value) {
   return zcFail("value_changed");
 }
-// A payment, a transfer or a deletion is left unpressed on a walk nobody is
-// watching (`zcHeldPress`) — judged before the control is so much as scrolled to,
-// and by the words that named it too.
-const heldPress = zcHeldPress(element, request.held)
-  || (selected.meant || []).map((one) => zcHeldPress(one, request.held)).find(Boolean);
-if (heldPress) return heldPress;
+// A payment, a transfer or a deletion may not be the script's to press
+// (`zcHeldPress`) — judged before the control is so much as scrolled to, and by
+// the words that named it too.
+const heldPress = zcHeldPress([element, ...(selected.meant || [])], request.held, request.asks);
+if (heldPress && !request.asks) return heldPress;
+// A person is asked only about a press that can be made: once what follows has passed it, and with the page put
+// back as it stood, for a number is pressed where its look saw it.
+const stood = [];
+for (let up = heldPress && element; up; up = zcAround(up)) stood.push([up, up.scrollLeft, up.scrollTop]);
 element.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
 if (!zcVisible(element)) return zcFail("element_not_visible");
 // A press on a label, or on a piece of a button, is its control's to take, unless it listens for itself.
@@ -4408,6 +4559,8 @@ if (middle && !free(middle)) {
   spot = [...lines, ...places].find((place) => { const hit = zcHit(...place); return hit && free(hit); });
   if (!spot) return zcFail("element_obscured");
 }
+for (const [up, left, top] of stood) up.scrollTo({ left, top, behavior: "instant" });
+if (heldPress) return heldPress;
 // The settle's watch stands before the first event, so the press's own
 // changes are the first it sees.
 const { watch } = expect || request.named || {};
@@ -4463,26 +4616,15 @@ pub(crate) async fn automate_press(
         checked,
         || browser_pane_of(app, state, label),
         |keys, pane| async move {
-            let mut request = serde_json::json!({
+            let request = serde_json::json!({
                 "selector": press.selector,
                 "writes": keys.writes.as_str(),
                 "press": keys,
                 "keysOnly": !crate::computer_use::confirm::enter_sends(),
                 "search": search_words(),
             });
-            // As a press by selector (`press`): held on a walk.
-            if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
-                request["held"] = held;
-            }
-            let reply = page_json(
-                &pane,
-                automation_script(
-                    &request,
-                    &format!("{BROWSER_MARK_HELPERS}\n{KEY_PRESS_BODY}"),
-                ),
-                BROWSER_CALLBACK_DEADLINE,
-            )
-            .await?;
+            let body = format!("{BROWSER_MARK_HELPERS}\n{KEY_PRESS_BODY}");
+            let reply = send_press(&pane, request, &body).await?;
             pressed_report(input_value(reply)?, keys.writes)
         },
     )
@@ -4501,20 +4643,11 @@ pub(crate) async fn automate_click_at(
         Ok(()),
         || browser_pane_of(app, state, label),
         |(), pane| async move {
-            let mut request = serde_json::json!({
+            let request = serde_json::json!({
                 "x": point.x,
                 "y": point.y,
             });
-            // As a press by selector (`press`): held on a walk.
-            if let Some(held) = crate::computer_use::confirm::held_on_this_walk() {
-                request["held"] = held;
-            }
-            let reply = page_json(
-                &pane,
-                automation_script(&request, POINT_PRESS_BODY),
-                BROWSER_CALLBACK_DEADLINE,
-            )
-            .await?;
+            let reply = send_press(&pane, request, POINT_PRESS_BODY).await?;
             let report =
                 input_report(input_value(reply)?, &["dom-point"]).map_err(BrowserRefusal::Sent)?;
             mark_pressed(&pane, &report);
@@ -4569,21 +4702,26 @@ if (request.writes !== "nothing" && secureField) {
 // A key a script sends does nothing by itself, so what a person's Enter does in
 // a one-line field when the page leaves the key alone is done below: the form's
 // first submit button is pressed, or, with none and no other such field, the
-// form is sent. That button is read before the first key: on a walk, one that
-// says it pays is held as a press on it is (`zcHeldPress`). A search field's own
+// form is sent. That button is read before the first key: one that says it pays
+// is held as a press on it is (`zcHeldPress`) — and so is the control that has
+// the focus, which its page may press at an Enter or a Space. A search field's own
 // button may say it submits ("Submit search"): asking a site to look sends
 // nothing of the person's away. A recording's Enter is its keys alone
 // (`enter_sends`).
 const press = request.press;
 const oneLine = (el) => String(el.tagName).toLowerCase() === "input"
   && /^(text|search|tel|url|email|password|date|month|week|time|datetime-local|number)$/.test(el.type);
+const writesIn = oneLine(target) || /^(textarea|select)$/i.test(target.tagName) || target.isContentEditable;
+const presses = /^(Enter| )$/.test(press.key.key) && !writesIn && (zcControl(target) || (target.tabIndex >= 0 && !zcCard(target, []) && target));
 const form = !request.keysOnly && press.key.key === "Enter" && !press.held.length && oneLine(target)
   ? target.form : null;
 const button = form && [...form.getRootNode().querySelectorAll("button, input")]
   .find((el) => el.form === form && /^(submit|image)$/.test(el.type));
 const looks = button && zcSearches(target, request.search)
   && request.search.words.some((word) => `${zcNameOf(button)} ${zcSaid(button)}`.toLowerCase().includes(word));
-const heldPress = button && zcHeldPress(button, request.held && request.held.filter((row) => !looks || row.kind !== "commit"));
+// A button that is disabled sends nothing, so nobody is asked about it.
+const sends = button && !(request.asks && button.matches(":disabled")) ? button : presses;
+const heldPress = zcHeldPress([sends], request.held && request.held.filter((row) => !looks || row.kind !== "commit"), request.asks);
 if (heldPress) return heldPress;
 if (request.selector !== null) {
   target.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
@@ -4658,9 +4796,9 @@ for (;;) {
   }
 }
 if (!hit) return zcFail("point_outside");
-// As a press by selector: nothing is sent to a control that says it pays,
-// moves money or deletes, on a walk nobody is watching (`zcHeldPress`).
-const heldPress = zcHeldPress(hit, request.held);
+// As a press by selector: a control that says it pays, moves money or deletes
+// may not be the script's to press (`zcHeldPress`).
+const heldPress = zcHeldPress([hit], request.held, request.asks);
 if (heldPress) return heldPress;
 const view = doc.defaultView || window;
 const common = { bubbles: true, cancelable: true, composed: true, view, clientX: x, clientY: y,
@@ -6055,10 +6193,10 @@ pub(crate) async fn automate_click_named(
                 "nearCap": NAMED_NEAR_CAP,
                 "watch": settle_watch(),
             }});
-            let helpers = format!(
-                "{BROWSER_OBSERVE_HELPERS}\n{BROWSER_MARK_HELPERS}\n{BROWSER_NAMED_HELPERS}"
+            let body = format!(
+                "{BROWSER_OBSERVE_HELPERS}\n{BROWSER_MARK_HELPERS}\n{BROWSER_NAMED_HELPERS}\n{CLICK_BODY}"
             );
-            let reply = send_press(&pane, request, &helpers).await?;
+            let reply = send_press(&pane, request, &body).await?;
             if reply["code"] == NOT_ONE_NAMED {
                 return Err(BrowserRefusal::Unsent(not_one_named(
                     label, words, near, nth, &reply,

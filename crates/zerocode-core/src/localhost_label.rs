@@ -61,7 +61,7 @@ pub const LABEL_HOST_SUFFIX: &str = ".zerocode.localhost";
 /// [`normalize_loopback_hostname`]. `127.0.0.2`, `localhost.localdomain` and
 /// `::ffff:127.0.0.1` are deliberately outside: the set exists to bound what
 /// the proxy will forward to, and a wider set is a wider open door.
-const LOOPBACK_HOSTS: [&str; 5] = ["localhost", "127.0.0.1", "0.0.0.0", "::1", "::"];
+pub const LOOPBACK_HOSTS: [&str; 5] = ["localhost", "127.0.0.1", "0.0.0.0", "::1", "::"];
 
 /// The wildcard bind addresses and the address of the same family that can
 /// actually be connected to (`:31-40`). Connecting to a wildcard fails on
