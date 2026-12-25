@@ -6642,6 +6642,122 @@ pub(crate) fn take_new_tabs(opener: &str, stands: impl Fn(&str) -> bool) -> Vec<
     tabs
 }
 
+/// A box a page raises over the window: three of its scripts' own, and the
+/// question whether it may be left.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PageBox {
+    Alert,
+    Confirm,
+    Prompt,
+    Leaving,
+}
+
+/// The most boxes an answer tells in the page's words, and the most of each.
+#[cfg(any(target_os = "macos", test))]
+const BOXES_TOLD: usize = 3;
+#[cfg(any(target_os = "macos", test))]
+const BOX_WORDS_CAP: usize = 300;
+
+/// The boxes a tab's page has raised since an answer there last told them.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Default)]
+pub(crate) struct PageBoxes {
+    /// The first few, in the page's words.
+    told: Vec<String>,
+    /// How many came after those.
+    more: usize,
+    /// One of them asked something, and heard Cancel.
+    asked: bool,
+    /// The page asked before it was left, and was not.
+    stayed: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn page_boxes() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, PageBoxes>> {
+    static BOXES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, PageBoxes>>,
+    > = std::sync::OnceLock::new();
+    BOXES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The page of `label` raised a box that was put away undrawn. Whether it is
+/// the first since an answer told them: a page may raise them without end.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn note_box(label: &str, kind: PageBox, url: &str, words: &str) -> bool {
+    let mut tabs = page_boxes();
+    let boxes = tabs.entry(label.to_string()).or_default();
+    let first = boxes.told.is_empty() && !boxes.stayed;
+    let named = match kind {
+        PageBox::Leaving => {
+            boxes.stayed = true;
+            return first;
+        }
+        PageBox::Alert => "알림",
+        PageBox::Confirm => "물음",
+        PageBox::Prompt => "글을 묻는 창",
+    };
+    boxes.asked |= kind != PageBox::Alert;
+    if boxes.told.len() == BOXES_TOLD {
+        boxes.more += 1;
+        return first;
+    }
+    // A frame of another site may raise one: its site is told, not the tab's.
+    let site = tauri::Url::parse(url).ok();
+    let site = site.as_ref().and_then(tauri::Url::host_str).unwrap_or("-");
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words = terminal_safe(&words, BOX_WORDS_CAP);
+    boxes.told.push(format!("{named} ({site}): {words}"));
+    first
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn take_boxes(label: &str) -> Option<PageBoxes> {
+    page_boxes().remove(label)
+}
+
+/// Whether a box nobody has been told of was a question: its page heard No.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn boxes_heard_no(label: &str) -> bool {
+    page_boxes()
+        .get(label)
+        .is_some_and(|boxes| boxes.asked || boxes.stayed)
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl PageBoxes {
+    /// What an answer of the tab says of them: what became of each kind in our
+    /// words, then the page's own behind the fence.
+    pub(crate) fn said(&self, label: &str) -> String {
+        let mut said = String::from("페이지가 띄운 창을 화면에 뜨지 않게 닫았습니다.");
+        if self.asked {
+            said.push_str(
+                " 물음에는 「취소」로 답했고, 다시 눌러도 같습니다 — 「확인」이 필요하면 사람이 이 탭에서 「내가 조작」을 누른 뒤 그 단추를 다시 눌러 직접 답해야 합니다.",
+            );
+        }
+        if self.stayed {
+            said.push_str(
+                " 페이지가 떠나도 되는지 물어서 떠나지 않았습니다 — 떠나면 여기 쓴 글이 사라질 수 있습니다. 다른 주소는 새 탭에서 열고, 이 페이지에서 넘어가야 하면 사람이 「내가 조작」을 누른 뒤 직접 해야 합니다.",
+            );
+        }
+        if self.more > 0 {
+            said.push_str(&format!(" 이 밖에 {}개가 더 있었습니다.", self.more));
+        }
+        said.push('\n');
+        if !self.told.is_empty() {
+            said.push_str(&zerocode_core::untrusted::fence(
+                label,
+                &self.told.join("\n"),
+                usize::MAX,
+            ));
+        }
+        said
+    }
+}
+
 /// The most a press waits for the tab its page is opening.
 pub(crate) const BROWSER_NEW_TAB_WAIT: Duration = Duration::from_secs(1);
 

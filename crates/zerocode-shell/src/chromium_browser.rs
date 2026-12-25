@@ -29,6 +29,7 @@ use crate::{
     browser_cookie_import::{self, CookieReply, Dropped, SetOutcome, StagedCookie, StagingSlot},
     browser_cookies::SameSite,
     browser_runtime::{BrowserDownload, BrowserNav, BrowserTitle, browsable_target},
+    cmd::browser::PageBox,
 };
 
 const FRAMEWORK: &str = "Chromium Embedded Framework.framework/Chromium Embedded Framework";
@@ -2310,6 +2311,30 @@ impl HandlerState {
                 .is_none_or(|frame| blank_document(&cef_owned_string(frame.url())))
     }
 
+    /// Whether a box this page raises is the person's to answer.
+    fn persons_box(&self) -> bool {
+        self.app
+            .state::<AppState>()
+            .shell_runtime()
+            .browser_workspaces
+            .persons_box(&self.label)
+    }
+
+    /// A box of the page was put away: the tab's next answer tells it, and the
+    /// window's log its kind alone, once for all a page raises until then.
+    fn put_away(&self, kind: PageBox, url: Option<&CefString>, words: Option<&CefString>) {
+        let said = |text: Option<&CefString>| text.map(CefString::to_string).unwrap_or_default();
+        if crate::cmd::browser::note_box(&self.label, kind, &said(url), &said(words)) {
+            crate::note_window_event(
+                self.app.state::<AppState>().local_data_root(),
+                &format!(
+                    "Chromium pane {}: a page's box put away: {kind:?}",
+                    self.label
+                ),
+            );
+        }
+    }
+
     /// A popup that turned out to be a file never loads a page and never hears a
     /// load end, so its tab would spin until it closes.
     fn nothing_more_will_load(&self, url: String) {
@@ -2449,12 +2474,72 @@ wrap_context_menu_handler! {
     }
 }
 
+// CEF draws a page's box (`alert`, `confirm`, `prompt`) over the whole window, and
+// the page runs nothing until someone presses it: an agent's press hung on one, and
+// every tab of that agent with it (2026-12-25). Where no person holds the tab it is
+// put away undrawn, and the tab's next answer tells it.
+wrap_jsdialog_handler! {
+    struct BrowserDialogHandler {
+        inner: HandlerState,
+    }
+    impl JsdialogHandler {
+        fn on_jsdialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            origin_url: Option<&CefString>,
+            dialog_type: JsdialogType,
+            message_text: Option<&CefString>,
+            _default_prompt_text: Option<&CefString>,
+            _callback: Option<&mut JsdialogCallback>,
+            suppress_message: Option<&mut i32>,
+        ) -> i32 {
+            // Always 0: a box both suppressed and answered for ends the process (a CHECK
+            // in CEF). Suppressed alone, its page hears Cancel.
+            let Some(suppress) = suppress_message.filter(|_| !self.inner.persons_box()) else {
+                return 0;
+            };
+            *suppress = 1;
+            let kind = match dialog_type {
+                JsdialogType::ALERT => PageBox::Alert,
+                JsdialogType::CONFIRM => PageBox::Confirm,
+                _ => PageBox::Prompt,
+            };
+            self.inner.put_away(kind, origin_url, message_text);
+            0
+        }
+
+        /// Chromium asks this only of a page a person has touched, an agent's presses
+        /// being no gesture of theirs: what they wrote there is kept. The answer cannot
+        /// stop a tab that is closing, so that one is not asked about at all.
+        fn on_before_unload_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _message_text: Option<&CefString>,
+            _is_reload: i32,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> i32 {
+            let closing = !BrowserPane::new(&self.inner.app, self.inner.label.clone()).exists();
+            let Some(callback) = callback.filter(|_| closing || !self.inner.persons_box()) else {
+                return 0;
+            };
+            if !closing {
+                self.inner.put_away(PageBox::Leaving, None, None);
+            }
+            callback.cont(i32::from(closing), None);
+            1
+        }
+    }
+}
+
 wrap_client! {
     struct BrowserClient {
         inner: HandlerState,
     }
 
     impl Client {
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(BrowserDialogHandler::new(self.inner.clone()))
+        }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             Some(BrowserContextMenuHandler::new(self.inner.clone()))
         }

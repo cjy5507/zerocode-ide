@@ -34590,11 +34590,12 @@ mod browser_look_settle_pin {
     use cmd::browser::{
         BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_NEW_TAB_WAIT, BROWSER_OBSERVE_HELPERS,
         BROWSER_REMEASURE_BODY, BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID,
-        CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, SettleReport, Unread,
-        arrive_with, held_refusal, hold_settle, input_report, input_said, last_act, line_unread,
+        CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, PageBox, SettleReport, Unread,
+        arrive_with, boxes_heard_no, held_refusal, hold_settle, input_report, input_said, last_act, line_unread,
         look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, note_act,
-        note_new_tab, of_line, page_failure, pressed_rect, read_parsed, settle_held, settle_later_json,
-        settle_with, shown, stand_while, take_held_settle, take_new_tabs, unread_since,
+        note_box, note_new_tab, of_line, page_failure, pressed_rect, read_parsed, settle_held,
+        settle_later_json, settle_with, shown, stand_while, take_boxes, take_held_settle,
+        take_new_tabs, unread_since,
         unseen_since, waited_for,
     };
     use serde_json::json;
@@ -35059,6 +35060,82 @@ mod browser_look_settle_pin {
         let steps = [".register_agents(", "note_new_tab(", "\"browser:agent-open\""]
             .map(|step| settled.find(step).unwrap_or_else(|| panic!("no {step}")));
         assert!(steps.is_sorted(), "{steps:?}");
+    }
+
+    /// A page's `alert` stood over the window until the person pressed it, and
+    /// every tab of the agent that had caused it hung with its page
+    /// (2026-12-25). It is put away undrawn now, so the tab's next answer is
+    /// the only place that tells it: what became of it in our words, what the
+    /// page said behind the fence.
+    #[test]
+    fn an_answer_tells_the_boxes_its_page_raised() {
+        let tab = "browser-boxes";
+        let raise = |kind, words: &str| note_box(tab, kind, "https://shop.example/a?b=c", words);
+        let told = |verb: &str, answer: &str| {
+            let mut answer = browser_said(answer);
+            tell_boxes(&mut answer, &take_boxes(tab).expect("a box").said(tab), verb);
+            answer.stdout
+        };
+        assert!(take_boxes(tab).is_none());
+
+        assert!(raise(PageBox::Alert, "검색어를\n  입력하세요."), "the first");
+        assert!(!boxes_heard_no(tab), "it asked nothing");
+        let said = told("click", "눌렀습니다\nworkspaceRevision: 7\n");
+        let said = said.strip_prefix("눌렀습니다\n").expect("the press first");
+        let said = said.strip_suffix("workspaceRevision: 7\n").expect("the revision last");
+        let fence = zerocode_core::untrusted::fence(tab, "알림 (shop.example): 검색어를 입력하세요.", usize::MAX);
+        let ours = said.strip_suffix(fence.as_str()).expect("the page's words behind the fence");
+        assert_eq!(ours.lines().count(), 1, "{ours}");
+        assert!(!ours.contains("「취소」") && !ours.contains("새 탭"), "it asked nothing: {ours}");
+        assert!(take_boxes(tab).is_none(), "told once");
+
+        // A question heard Cancel and will again: only the person can say yes. A
+        // look says so first: its reader may cut what comes after.
+        assert!(raise(PageBox::Confirm, "주문할까요?"));
+        assert!(boxes_heard_no(tab));
+        assert!(!raise(PageBox::Prompt, &"힣".repeat(1_000)), "the log hears of the first alone");
+        assert!(!raise(PageBox::Leaving, ""));
+        for _ in 0..3 {
+            assert!(!raise(PageBox::Alert, "또"));
+        }
+        let said = told("read", "the page\nworkspaceRevision: 8\n");
+        assert!(said.ends_with("the page\nworkspaceRevision: 8\n"), "{said}");
+        for part in [
+            "「취소」로 답했고, 다시 눌러도 같습니다",
+            "「내가 조작」",
+            "새 탭에서 열고",
+            "2개가 더",
+            "물음 (shop.example): 주문할까요?\n",
+        ] {
+            assert!(said.contains(part), "no {part}: {said}");
+        }
+        assert_eq!(said.matches('힣').count(), 300, "{said}");
+        assert_eq!(said.matches("알림 (shop.example): 또").count(), 1, "{said}");
+        assert!(raise(PageBox::Leaving, ""), "nobody has been told of this one");
+        assert!(boxes_heard_no(tab), "it was not left");
+        assert!(!told("goto", "").contains("UNTRUSTED"), "no words of the page, no fence");
+
+        // A failed answer tells them too; one that is a JSON object, or that no
+        // agent is shown, leaves them for the next; and a step of a walk or a
+        // recording whose page heard No ends there.
+        let door = block_after(shipped_backend(), "async fn answer_browser_command(");
+        let steps = [
+            "operation.settle(dispatched)",
+            "!answers_json(argv) && !one_object(&answer.stdout)",
+            "cmd::browser::take_boxes(label)",
+            "cmd::browser::boxes_heard_no(label)",
+            "answer = undone(answer);",
+        ];
+        let steps = steps.map(|step| door.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
+        let code = "impl computer_use::enter::Typer for LiveTyper<'_> {";
+        assert!(block_after(shipped_backend(), code).contains("OWN_LOOK.scope("));
+        // Suppressed and answered for at once, a box ends the process.
+        let client = include_str!("chromium_browser.rs");
+        let raised = block_after(client, "fn on_jsdialog(");
+        assert!(raised.contains("*suppress = 1;") && !raised.contains("\n            1\n"));
+        let client = block_after(client, "wrap_client! {\n    struct BrowserClient {");
+        assert!(client.contains("fn jsdialog_handler("));
     }
 
     /// Chromium runs a page nobody sees at the machine's lowest priority, with
