@@ -1556,6 +1556,8 @@ fn unknown_tool_message(name: &str, candidates: &[String]) -> String {
 /// the edit distance is at most a third of the longer name (clamped to 2..=4),
 /// so a genuine typo (`reed`→`Read`, `tool_serch`→`ToolSearch`) is offered while
 /// an unrelated name (`frobnicate`) yields nothing — the "no wild guesses" bar.
+/// A tool's name with a word behind it is that tool: `skill_load`, which a
+/// conversation opened before 1.1.244 is still told to call, is `Skill` now.
 fn closest_tool_names(name: &str, candidates: &[String]) -> Vec<String> {
     let query = name.to_ascii_lowercase();
     let mut ranked: Vec<(usize, &str)> = candidates
@@ -1566,6 +1568,9 @@ fn closest_tool_names(name: &str, candidates: &[String]) -> Vec<String> {
                 // Identical modulo case — the caller already failed to resolve
                 // it, so echoing it back as a suggestion would be noise.
                 return None;
+            }
+            if query.strip_prefix(&lowered).is_some_and(|word| word.starts_with('_')) {
+                return Some((0, candidate.as_str()));
             }
             let distance = core_types::text::levenshtein_distance(&query, &lowered);
             let longer = query.chars().count().max(lowered.chars().count());
@@ -2211,7 +2216,12 @@ mod tests {
             "grep_search".to_string(),
             "glob_search".to_string(),
             "ToolSearch".to_string(),
+            "Skill".to_string(),
+            "skill_search".to_string(),
         ];
+
+        let longer = super::unknown_tool_message("skill_load", &candidates);
+        assert!(longer.contains("did you mean `Skill`?"), "got: {longer}");
 
         // A near-miss typo yields a concrete "did you mean" plus the hint.
         // Offered under the name a model is shown.
