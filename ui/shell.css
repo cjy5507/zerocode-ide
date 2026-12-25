@@ -34673,6 +34673,18 @@ body:has(> #wt-new-scrim:not([hidden])) > .toasts > .toast {
   box-shadow: var(--shadow-border-small);
 }
 
+/* Two ways out on one toast (a wait's 「취소」 and 「지금」): where they do not
+ * fit beside the words they step under them, never past the edge. The words
+ * keep 6rem before that — less would set them a word to a line. */
+.toast--acting:has(.toast-action ~ .toast-action) {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.toast--acting:has(.toast-action ~ .toast-action) > .toast-text {
+  flex-basis: 6rem;
+}
+
 /* Controls wear the smallest measured shadow — the layer that separates a
  * clickable thing from the panel it sits on. Ghost-style rows and icon
  * buttons deliberately carry none, as Orca's ghost variant does. */

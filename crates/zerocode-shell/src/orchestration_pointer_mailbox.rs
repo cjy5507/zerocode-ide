@@ -137,6 +137,10 @@ impl PointerMailbox for Shelf {
         launch_token: &str,
         _moment: PointerMoment,
     ) -> Option<PointerNotice> {
+        // A window waiting to leave opens no turn: the pointer stays shelved.
+        if crate::exit_runtime::watching() {
+            return None;
+        }
         let term = crate::hooks::term_of_pane_key(pane_key)?;
         let mut state = self.lock();
         let queue = state.waiting.get_mut(&term)?;
@@ -608,6 +612,34 @@ mod tests {
             shelf
                 .take("term-44", "launch-1", PointerMoment::SessionStarting)
                 .is_some()
+        );
+    }
+
+    /// A window waiting to leave hands no pointer to a knock — the turn it
+    /// opened would be one more to wait out — and keeps it shelved for after.
+    #[test]
+    fn a_window_waiting_to_leave_hands_out_no_pointer_and_keeps_it() {
+        const TERM: u32 = 9_465;
+        let shelf = Shelf::default();
+        assert!(shelf.park(TERM, "run-1", "run:run-1", "m-1", None, notice("m-1", 1)));
+        let key = crate::hooks::pane_key_of(TERM);
+        let waiting = crate::exit_wait::wait_here();
+        for moment in [
+            PointerMoment::TurnEnding,
+            PointerMoment::ToolBoundary,
+            PointerMoment::SessionStarting,
+        ] {
+            assert!(
+                shelf.take(&key, "", moment).is_none(),
+                "a waiting window handed a knock its pointer"
+            );
+        }
+        assert_eq!(shelf.lock().waiting.len(), 1);
+        assert!(shelf.lock().offered.is_empty());
+        drop(waiting);
+        assert!(
+            shelf.take(&key, "", PointerMoment::TurnEnding).is_some(),
+            "the shelved pointer did not survive the wait"
         );
     }
 

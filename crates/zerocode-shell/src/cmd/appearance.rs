@@ -1516,7 +1516,8 @@ pub(crate) fn leave_when_idle(
 
 /// 「지금」: this road goes at once, and the goodbye says it was chosen — or,
 /// with `unasked`, that a door went without asking because nothing it would
-/// cut was running.
+/// cut was running. With `wait_id` it was pressed on a wait's line, and the
+/// wait says which road that is.
 #[tauri::command]
 pub(crate) fn leave_now(
     app: AppHandle,
@@ -1525,8 +1526,14 @@ pub(crate) fn leave_now(
     by: Option<String>,
     unasked: Option<bool>,
     close_id: Option<u64>,
+    wait_id: Option<u64>,
 ) -> Result<(), String> {
     let _crumb = crate::crumbs::Command::enter("leave_now");
+    if let Some(wait_id) = wait_id {
+        let asking = exit_runtime::leave_waiting(wait_id, by.as_deref())?;
+        leave(&app, asking);
+        return Ok(());
+    }
     let asking = asking_of(&road, door.as_deref())?;
     let choice = if unasked == Some(true) && asking != exit_runtime::Asking::Close {
         exit_runtime::Choice::Unasked

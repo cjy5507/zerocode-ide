@@ -9625,6 +9625,12 @@ fn point_at_waiting_mail(host: &dyn Host, now_ms: i64) {
     let on_their_way = host.prompts_on_their_way();
     // The agent panes `peers` lists, from the facts just copied out.
     peer_room::note_panes(host, &turns, &attention);
+    // A window waiting to leave wakes nobody. No mark is written on the way
+    // out, so the mail stays the ledger's to say: after a cancel, or in the
+    // next window.
+    if crate::exit_runtime::watching() {
+        return;
+    }
     // Asked once a pass: with no room open the wake budget reads nothing.
     let rooms_open = rows
         .runs()

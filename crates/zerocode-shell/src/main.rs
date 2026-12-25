@@ -130,6 +130,7 @@ mod durable_split;
 mod emulator;
 mod evidence_runtime;
 mod exit_runtime;
+mod exit_wait;
 mod explain_door;
 mod explorer_policy;
 mod explorer_runtime;

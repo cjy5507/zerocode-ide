@@ -958,19 +958,25 @@ suite("close-guard", async (context) => {
         for (const handler of window.__LISTENERS__[name] ?? []) handler({ payload });
       };
       const frame = () => new Promise(requestAnimationFrame);
-      const line = (requestId, running) => ({ requestId, road: "close", running, unknown: 0, waitedMin: 0, waitMin: 10 });
+      const line = (requestId, conversations) =>
+        ({ requestId, road: "close", running: 0, unknown: 0, turning: 0, conversations, unheardConversations: 0, waitedMin: 0, waitMin: 10 });
       const ask = (closeId, event = "exit:ask") => fire(event, {
         closeId, road: "close", busy: { busy: true, turning: 1, workers: 1, running: 1 }, waitMin: 10,
       });
       const wait = () => document.querySelector('.toast[data-notice="exit-wait"]:not(.is-closing)');
       const notice = () => document.querySelector('.toast[data-notice="exit-notice"]:not(.is-closing)');
       const shown = () => !document.getElementById("ask-scrim").hidden;
+      const buttons = (note) => [...(note?.querySelectorAll(".toast-action") ?? [])];
+      const offers = (note, now) => JSON.stringify(buttons(note).map((one) => one.textContent))
+        === JSON.stringify([t("app.cancel", "취소"), now]);
       const cancels = [];
+      const goes = [];
       const seen = {};
       const acknowledged = new Set();
       let resume;
       window.__ANSWER__.leave_shown = ({ closeId }) => { acknowledged.add(closeId); return true; };
       window.__ANSWER__.leave_cancel = (args) => { cancels.push(args); };
+      window.__ANSWER__.leave_now = (args) => { goes.push(args); };
       window.__ANSWER__.leave_when_idle = ({ closeId }) => closeId === 51
         ? new Promise((done) => { resume = () => done(line(52, 17)); })
         : line(closeId + 1, 24);
@@ -984,6 +990,8 @@ suite("close-guard", async (context) => {
       await arm(51);
       fire("exit:waiting", line(52, 18));
       const oldButton = wait()?.querySelector(".toast-action");
+      const oldNow = buttons(wait())[1];
+      seen.closeButtons = offers(wait(), t("exit.nowClose", "지금 종료"));
       fire("exit:withdraw-notice", 52);
       fire("exit:waiting", line(52, 19));
       seen.withdrawn = oldButton?.closest(".toast")?.inert && !wait();
@@ -998,25 +1006,32 @@ suite("close-guard", async (context) => {
       fire("exit:withdraw-notice", null);
       fire("exit:notice", { requestId: 52, road: "restart", seconds: 4 });
       oldButton.click();
-      seen.stale = wait()?.textContent === current && !notice() && !cancels.length;
+      oldNow?.click();
+      seen.stale = wait()?.textContent === current && !notice() && !cancels.length && !goes.length;
       fire("exit:waiting", line(54, 27));
       seen.progress = wait()?.textContent.includes("27");
       const expired = wait()?.querySelector(".toast-action");
+      const expiredNow = buttons(wait())[1];
       ask(54, "exit:overdue");
       fire("exit:waiting", line(54, 39));
       expired?.click();
-      seen.expired = shown() && !wait() && !cancels.length;
+      expiredNow?.click();
+      seen.expired = shown() && !wait() && !cancels.length && !goes.length;
       document.getElementById("ask-cancel").click();
       await frame();
       seen.escape = !shown() && cancels.length === 1 && cancels[0]?.closeId === 54;
       const restart = { ...line(56, 4), road: "restart", waitMin: 30 };
       fire("exit:waiting", restart);
       const prior = wait()?.querySelector(".toast-action");
+      const priorNow = buttons(wait())[1];
+      seen.restartButtons = offers(wait(), t("exit.nowRestart", "지금 다시 시작"));
       fire("exit:notice", { requestId: 56, road: "restart", seconds: 10 });
       fire("exit:waiting", restart);
       prior?.click();
+      priorNow?.click();
       const oldNotice = notice()?.querySelector(".toast-action");
-      seen.countdown = !!oldNotice && !wait() && cancels.length === 1;
+      seen.countdown = !!oldNotice && !wait() && cancels.length === 1 && !goes.length;
+      seen.noticeButton = buttons(notice()).length === 1;
       await arm(57);
       oldNotice?.click();
       fire("exit:overdue", { ...restart, busy: { busy: true } });
@@ -1032,10 +1047,52 @@ suite("close-guard", async (context) => {
       finishCancel();
       await frame();
       seen.lateCancel = wait()?.textContent.includes("24") && cancels.length === 2 && cancels[1]?.waitId === 58;
+      // 「지금」 on the line goes by that wait, once, and takes the line with it.
+      const now = buttons(wait())[1];
+      now?.click();
+      now?.click();
+      seen.now = !wait() && goes.length === 1 && goes[0]?.road === "close" && goes[0]?.waitId === 60;
+      fire("exit:waiting", { ...line(61, 1), road: "restart", waitMin: 30 });
+      buttons(wait())[1]?.click();
+      fire("exit:waiting", { ...line(61, 2), road: "restart", waitMin: 30 });
+      seen.restartNow = !wait() && goes.length === 2 && goes[1]?.road === "restart" && goes[1]?.waitId === 61;
       return seen;
     });
-    ok("a delayed wait reply, beat or cancel cannot replace a newer wait, question or restart notice",
+    ok("a delayed wait reply, beat or cancel cannot replace a newer wait, question or restart notice; a wait's line offers 「취소」 then 「지금」 on both roads, a notice 「취소」 alone, and 「지금」 goes once by the wait it was drawn for",
       Object.values(seen).every(Boolean), JSON.stringify(seen));
+    // Spanish has the longest words for the two buttons; 720px is the window's least width and 320px a zoomed one.
+    const stoodAt = async (width, first) => {
+      await page.setViewportSize({ width, height: 700 });
+      return page.evaluate(async (first) => {
+        setLocale("es", { persist: false });
+        const seen = {};
+        for (const [requestId, road] of [[first, "close"], [first + 1, "restart"]]) {
+          for (const handler of window.__LISTENERS__["exit:waiting"] ?? []) {
+            handler({ payload: {
+              requestId, road, running: 2, unknown: 0, turning: road === "close" ? 1 : 0, conversations: 1,
+              unheardConversations: 1, waitedMin: 3, waitMin: 10,
+            } });
+          }
+          const note = document.querySelector('.toast[data-notice="exit-wait"]:not(.is-closing)');
+          await Promise.all(note.getAnimations().map((motion) => motion.finished.catch(() => {})));
+          const box = note.getBoundingClientRect();
+          const words = note.querySelector(".toast-text").getBoundingClientRect();
+          const within = (rect, left, right) => rect.left >= left && rect.right <= right;
+          const buttons = [...note.querySelectorAll(".toast-action")].map((one) => one.getBoundingClientRect());
+          seen[road] = {
+            fits: buttons.length === 2 && within(box, 0, innerWidth)
+              && buttons.every((one) => within(one, box.left, box.right) && within(one, 0, innerWidth)),
+            beside: buttons.every((one) => one.left >= words.right && one.top < words.bottom),
+          };
+        }
+        return seen;
+      }, first);
+    };
+    const least = await stoodAt(720, 71);
+    const zoomed = await stoodAt(320, 73);
+    ok("a wait's two buttons stand beside the words at the window's least width, and inside the toast and the screen at 320px, in Spanish on both roads",
+      least.close.fits && least.close.beside && least.restart.fits && least.restart.beside
+        && zoomed.close.fits && zoomed.restart.fits, JSON.stringify({ least, zoomed }));
   } finally {
     await page.close();
   }
@@ -57159,11 +57216,18 @@ const restartAsked = await page.evaluate(async () => {
     calls.push(["census", args]);
     return { road: args.road, door: args.door ?? null, busy: state, waitMin: 30, answerSec: null };
   };
-  const line = (over = {}) => ({ road: "restart", requestId: 1, running: 3, unknown: 0, waitedMin: 0, waitMin: 30, ...over });
+  const line = (over = {}) => ({
+    road: "restart", requestId: 1, running: 3, unknown: 0, turning: 0, conversations: 1, unheardConversations: 0,
+    waitedMin: 0, waitMin: 30, ...over,
+  });
   const waitWords = (said) => t("exit.waitingRestart", "끝나면 다시 시작합니다 · {{state}}", {
     state: [
-      t("exit.running", "도는 명령 {{n}}개", { n: said.running }),
+      ...(said.running > 0 ? [t("exit.running", "도는 명령 {{n}}개", { n: said.running })] : []),
       ...(said.unknown > 0 ? [t("exit.busyUnknown", "상태를 모르는 워커 {{n}}명", { n: said.unknown })] : []),
+      ...(said.conversations > 0 ? [t("exit.busyConversations", "턴 중인 대화 {{n}}개", { n: said.conversations })] : []),
+      ...(said.unheardConversations > 0
+        ? [t("exit.busyUnheardConversations", "상태를 모르는 대화 {{n}}개", { n: said.unheardConversations })]
+        : []),
       t("exit.waited", "{{minutes}}분째", { minutes: said.waitedMin }),
     ].join(" · "),
   });
@@ -57218,10 +57282,11 @@ const restartAsked = await page.evaluate(async () => {
     seen.lines = standing().length;
     seen.lineSaid = lineText() === waitWords(line());
     // The beat says the line moved: the same line says it; no second stands.
-    fire("exit:waiting", line({ running: 1, unknown: 1, waitedMin: 4 }));
+    const moved = line({ running: 0, unknown: 1, conversations: 2, unheardConversations: 1, waitedMin: 4 });
+    fire("exit:waiting", moved);
     await tick();
     seen.movedLines = standing().length;
-    seen.movedSaid = lineText() === waitWords(line({ running: 1, unknown: 1, waitedMin: 4 }));
+    seen.movedSaid = lineText() === waitWords(moved);
     // 「취소」: the line goes, and the backend hears it.
     standing()[0]?.querySelector(".toast-action")?.click();
     await tick();
@@ -57240,7 +57305,7 @@ const restartAsked = await page.evaluate(async () => {
     await tick();
     seen.overdueAsked = shown();
     seen.overdueLead = document.getElementById("ask-body").textContent.startsWith(
-      t("exit.overdue", "{{minutes}}분을 기다렸지만 아직 도는 명령이 있습니다.", { minutes: 30 }),
+      t("exit.overdue", "{{minutes}}분을 기다렸지만 아직 끝나지 않은 일이 있습니다.", { minutes: 30 }),
     );
     document.getElementById("ask-cancel").click();
     await tick();
@@ -57355,7 +57420,10 @@ const closeAsked = await page.evaluate(async () => {
     };
     window.__ANSWER__.leave_when_idle = (args) => {
       calls.push(["arm", args]);
-      return { road: args.road, requestId: args.closeId + 1, running: 1, unknown: 0, waitedMin: 0, waitMin: 10 };
+      return {
+        road: args.road, requestId: args.closeId + 1, running: 0, unknown: 0, turning: 1, conversations: 1,
+        unheardConversations: 0, waitedMin: 0, waitMin: 10,
+      };
     };
     window.__ANSWER__.leave_now = (args) => { calls.push(["now", args]); return null; };
     window.__ANSWER__.leave_cancel = (args) => { calls.push(["cancel", { road: "close", ...args }]); return null; };
@@ -57395,7 +57463,8 @@ const closeAsked = await page.evaluate(async () => {
     seen.line = standing()[0]?.querySelector(".toast-text")?.textContent
       === t("exit.waitingClose", "끝나면 종료합니다 · {{state}}", {
         state: [
-          t("exit.running", "도는 명령 {{n}}개", { n: 1 }),
+          t("exit.busyTurning", "워커 {{n}}명 턴 중", { n: 1 }),
+          t("exit.busyConversations", "턴 중인 대화 {{n}}개", { n: 1 }),
           t("exit.waited", "{{minutes}}분째", { minutes: 0 }),
         ].join(" · "),
       });

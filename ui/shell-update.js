@@ -146,9 +146,10 @@ function restartToInstall() {
  * could read — asks: 「끝나면 다시 시작」 hands the wait to the backend's
  * beat, which goes at the first gap (nothing running under any worker's
  * pane, nothing unread), and 「지금 다시 시작」 goes now. The wait stands as
- * one line with its own 「취소」, said again whenever the beat says it moved;
- * a wait the table ran out of asks again. Every number — the counts, the
- * minutes, the patience — is the backend's; this file keeps no clock.
+ * one line with its own 「취소」 and its road's 「지금」, said again whenever
+ * the beat says it moved; a wait the table ran out of asks again. Every
+ * number — the counts, the minutes, the patience — is the backend's; this
+ * file keeps no clock.
  *
  * And no door restarts the window by itself (t-67936): every one goes by the
  * way out's `leave_now`. Each says whose hand pressed it (`handSaid`), read
@@ -307,15 +308,15 @@ async function askLeaving(census, lead, started = "none") {
   }
 }
 
-/* The wait's words: what still runs, whoever nobody could read, and the
- * whole minutes waited — the beat's own numbers. */
+/* The wait's words: the commands still running, the turns it waits out and
+ * whoever nobody could read, and the whole minutes waited — the beat's own
+ * numbers. */
 function exitWaitWords(line) {
-  const parts = [t("exit.running", "도는 명령 {{n}}개", { n: line.running })];
-  if (line.unknown > 0) {
-    parts.push(t("exit.busyUnknown", "상태를 모르는 워커 {{n}}명", { n: line.unknown }));
-  }
-  parts.push(t("exit.waited", "{{minutes}}분째", { minutes: line.waitedMin }));
-  const state = parts.join(" · ");
+  const state = [
+    line.running > 0 ? t("exit.running", "도는 명령 {{n}}개", { n: line.running }) : "",
+    busyWords({ ...line, busy: true }),
+    t("exit.waited", "{{minutes}}분째", { minutes: line.waitedMin }),
+  ].filter(Boolean).join(" · ");
   return line.road === "close"
     ? t("exit.waitingClose", "끝나면 종료합니다 · {{state}}", { state })
     : t("exit.waitingRestart", "끝나면 다시 시작합니다 · {{state}}", { state });
@@ -332,9 +333,12 @@ function standExitLine(line, phase, words, update) {
   }
   if (!advanceExit(id, phase, phase === "notice" ? ["wait"] : [])) return false;
   const view = exitView;
+  const cancel = { label: t("app.cancel", "취소"), run: () => cancelExitLine(view) };
   view.toast = toast(words(line), "", {
     sticky: true,
-    action: { label: t("app.cancel", "취소"), run: () => cancelExitLine(view) },
+    action: phase === "wait"
+      ? [cancel, { label: leavingWords(line).deny, run: () => leaveNowExitLine(view, line.road) }]
+      : cancel,
   });
   if (!view.toast) return false;
   view.toast.dataset.notice = phase === "wait" ? EXIT_WAIT_MARK : EXIT_NOTICE_MARK;
@@ -360,6 +364,14 @@ function cancelExitLine(view) {
   dropExitLine();
   const target = view.phase === "wait" ? { waitId: view.id } : { noticeId: view.id };
   invoke("leave_cancel", target).catch(() => {});
+}
+
+/* 「지금」 on a wait's line: the backend goes by the road the wait is on. */
+function leaveNowExitLine(view, road) {
+  if (exitView !== view || !view.toast) return;
+  const by = handSaid();
+  dropExitLine();
+  invoke("leave_now", { road, by, waitId: view.id }, { hand: flowHand("none") }).catch(showError);
 }
 
 listen("exit:waiting", (event) => standExitWait(event?.payload, true));
@@ -473,7 +485,7 @@ listen("exit:overdue", (event) => {
   if (census.road !== "close" && !advanceExit(census.requestId, "overdue", ["wait"])) return;
   void askLeaving(
     census,
-    t("exit.overdue", "{{minutes}}분을 기다렸지만 아직 도는 명령이 있습니다.", { minutes: census.waitMin }),
+    t("exit.overdue", "{{minutes}}분을 기다렸지만 아직 끝나지 않은 일이 있습니다.", { minutes: census.waitMin }),
   );
 });
 

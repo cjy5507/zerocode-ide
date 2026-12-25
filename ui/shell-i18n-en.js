@@ -3216,7 +3216,7 @@ registerI18nCatalog("en", {
     "exit.waitingRestart": "Restarting when done · {{state}}",
     "exit.running": "{{n}} command(s) running",
     "exit.waited": "{{minutes}} min so far",
-    "exit.overdue": "Waited {{minutes}} min and commands are still running.",
+    "exit.overdue": "Waited {{minutes}} min and some work is still in progress.",
     "exit.closeTitle": "Closing now cuts work in progress",
     "exit.closeNote": "“Quit when done” waits until all workers and conversations are idle and no commands are running. If work remains after {{minutes}} minutes, we’ll ask again.",
     "exit.whenIdleClose": "Quit when done",
