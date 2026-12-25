@@ -6812,6 +6812,11 @@ impl PowerShellBridgeShim<'_> {
         } else {
             std::array::from_fn(|_| String::new())
         };
+        let hand = if *route == "/browser" {
+            crate::browser_hand::HAND_POSIX
+        } else {
+            ""
+        };
         let cwd_args = self.cwd_flag.map_or(String::new(), |flag| {
             format!("set -- \"$@\" '{flag}' \"$PWD\"\n")
         });
@@ -6864,7 +6869,7 @@ if [ -z "$capability" ]; then
   echo "{command}: {capability_missing}" >&2
   exit 1
 fi
-if ! command -v curl >/dev/null 2>&1; then
+{hand}if ! command -v curl >/dev/null 2>&1; then
   echo "{command}: curl is not installed" >&2
   exit 1
 fi
@@ -6943,6 +6948,11 @@ fi
         } else {
             std::array::from_fn(|_| String::new())
         };
+        let hand = if *route == "/browser" {
+            crate::browser_hand::HAND_POWERSHELL
+        } else {
+            ""
+        };
         let [revision_init, revision_arg, revision_end, revision_header] = if *route == "/browser" {
             crate::agent_browser::revision_shim_powershell()
         } else {
@@ -7010,7 +7020,7 @@ if (-not $capability) {{
   [Console]::Error.WriteLine('{command}: {capability_missing}')
   exit 1
 }}
-$sep = [string][char]0x1f
+{hand}$sep = [string][char]0x1f
 $body = '{prefix}'
 $stdinName = ''
 {cwd_args}{pane_args}{revision_init}foreach ($arg in $args) {{

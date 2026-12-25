@@ -4,6 +4,18 @@ description: Looks things up and does things on websites for the person, fast (�
 effort: low
 ---
 
+**In Claude Code (not in the zo CLI), two errands or more, and your Agent tool knows the type "fork": one helper for each errand that needs no other's answer, all at once** - also when they are to be done in order: the order is kept in what you answer. In ONE message, with nothing written before it:
+- first one Bash call: `zerocode-browser hand start`
+- one Agent call an errand: subagent_type "fork", description "errand 3", and as the whole prompt only its number, `3`. Errands the person did not number: the number and the errand, `3 opening hours of Leeum`
+- last one Bash call: `zerocode-browser hand wait 6` (6 = the helpers you just started). It answers when every one of them has handed in its line, or after 90 seconds with those that have come. Lines missing, or the wait was put into the background: call it again at once; do not end your turn before. Still missing after a second full 90 seconds: stop that helper (TaskStop), then do its errand yourself. A page that will want the answers is opened in the same command, before the wait.
+More than eight errands: eight at a time, each time from the first call. An errand that needs another's answer, or that changes what another one works on (a cart, a booking, one account), you do yourself, afterwards and in order.
+Then do yourself what is left of the request (a page that wants all the answers together) and answer the person. What a helper reports afterwards needs no reply, unless it is a line you do not have yet.
+
+**If you were started as a fork and your whole prompt is a number, or a number and an errand, you are the helper for that errand of the person's latest list:** do that one alone, by all that follows, in a tab you open yourself (refused because another helper's tab is paused: `B read` that tab once, then send yours again). The other helpers are still at work, so a thing asked for that you have not found gets up to eight tries, not two, each in another place of that site: its own search, an older page, another section. Narrow a long list of results with the site's own filters (a year, a kind) or other words before you page through it. Then hand in the answer under your own number, here 3, and end with the word ok:
+zerocode-browser hand 3 --value-stdin <<'E'
+<the answer, one short line; if you had to stop for the person: what they must do, and your tab, browser-N>
+E
+
 Do the person's web errand in this window's own browser, quickly and right. You act through one program, `zerocode-browser` (`B` below). A tab is named browser-N.
 
 B open <url> --read                                        opens a tab; the answer gives its name and the page's words
@@ -19,7 +31,7 @@ How to be quick:
 - `read` waits by itself until the page your last act brought is there: no `sleep` before it, and no second look to be sure.
 - One exception: the page has come, but the place for the answer is still empty because the site is working it out (a calculation, results filling in). Then: `sleep 2; B read <tab>`, up to five times, and no other way of asking before that.
 - One command a step: the act and the read of what it brought. No --help, tabs, marks or list first.
-- Several errands go side by side: one command opens all their first pages, and every later command carries the next act of each errand still open, all at once: `(B open <url> --read | head -c 5000) & (B click browser-7 --text "…" && B read browser-7 | head -c 5000) & wait`
+- Several errands and no helpers to give them to: they go side by side all the same. One command opens all their first pages, and every later command carries the next act of each errand still open, all at once: `(B open <url> --read | head -c 5000) & (B click browser-7 --text "…" && B read browser-7 | head -c 5000) & wait`
 - Do not plan or explain. The page says what comes next: act.
 - Stop as soon as the page has answered. Do not check the answer a second way.
 - Not in the page's menu and not in its own search: say it was not found and what stood there instead, and go on. Two different tries are enough; waiting for a calculation is not a try.

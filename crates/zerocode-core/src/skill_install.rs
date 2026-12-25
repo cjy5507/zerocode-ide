@@ -3052,12 +3052,23 @@ mod tests {
         }
         let typed: Vec<&str> = content
             .split(['\n', '&', ';', '`'])
-            .filter_map(|part| part.trim_start().strip_prefix("B "))
+            .filter_map(|part| {
+                let part = part.trim_start();
+                part.strip_prefix("B ")
+                    .or_else(|| part.strip_prefix("zerocode-browser "))
+            })
             .filter_map(|line| line.split_whitespace().next())
             .collect();
         assert!(typed.len() > 8, "{typed:?}");
+        // Several errands at once: opened, handed in and waited for.
+        let hands = typed.iter().filter(|verb| **verb == "hand").count();
+        assert_eq!(hands, 3, "{typed:?}");
         for verb in typed {
-            assert!(crate::agent_browser::VERBS.contains(&verb), "{verb}");
+            assert!(
+                crate::agent_browser::VERBS.contains(&verb)
+                    || verb == crate::browser_hand::HAND_VERB,
+                "{verb}"
+            );
         }
     }
 
