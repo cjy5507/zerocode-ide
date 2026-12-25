@@ -630,7 +630,7 @@ pub(crate) fn stage_image(
     intake: ImageIntake,
 ) -> Result<String, ToolError> {
     use base64::Engine as _;
-    use runtime::image_guard::{guard_image_bytes, ImageGuardOutcome};
+    use runtime::image_guard::{guard_image_bytes, read_dimensions, ImageGuardOutcome};
 
     // read_image is read-only multimodal staging and, unlike `read_file`, is
     // deliberately *not* confined to the workspace boundary: OCR/screenshot
@@ -650,6 +650,7 @@ pub(crate) fn stage_image(
     // the session (Anthropic rejects any dimension > 8000px). The wire-lowering
     // guard in `convert_messages` is the backstop for images already stored and
     // for the paste / MCP staging paths that bypass this tool.
+    let own_size = read_dimensions(&bytes);
     let (guarded_media_type, guarded, downscaled) = match guard_image_bytes(&bytes) {
         ImageGuardOutcome::Keep => (media_type.to_owned(), bytes, false),
         ImageGuardOutcome::Rescaled {
@@ -689,12 +690,20 @@ pub(crate) fn stage_image(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((staged_media_type.clone(), encoded));
-    to_pretty_json(json!({
+    let mut summary = json!({
         "staged": true,
         "media_type": staged_media_type,
         "bytes": staged_bytes,
         "downscaled": downscaled,
-    }))
+    });
+    // The model reads positions and small print off the picture it is shown. A
+    // frame of the screen brings a scale of its own.
+    if downscaled && intake == ImageIntake::AsIs {
+        let told = |size: Option<(u32, u32)>| size.map(|(width, height)| format!("{width}x{height}"));
+        summary["original_size"] = json!(told(own_size));
+        summary["shown_size"] = json!(told(read_dimensions(&staged)));
+    }
+    to_pretty_json(summary)
 }
 
 fn enforce_read_boundary(
@@ -1741,6 +1750,8 @@ mod read_image_tests {
         assert_eq!(summary["staged"], true, "summary: {out}");
         assert_eq!(summary["media_type"], "image/png", "summary: {out}");
         assert_eq!(summary["downscaled"], true, "summary: {out}");
+        assert_eq!(summary["original_size"], "2001x1", "summary: {out}");
+        assert_eq!(summary["shown_size"], "2000x1", "summary: {out}");
 
         let staged: Vec<(String, String)> = std::mem::take(
             &mut *ctx
@@ -1907,6 +1918,7 @@ mod read_image_tests {
 
         let (summary, staged) = staged_summary(&path, ImageIntake::Screenshot);
         assert_eq!(summary["downscaled"], true, "the guard shrank it: {summary}");
+        assert!(summary.get("shown_size").is_none(), "a frame brings its own scale: {summary}");
         assert_eq!(summary["media_type"], "image/jpeg", "and the PNG it kept was lightened: {summary}");
         let (width, height) = runtime::image_guard::peek_dimensions(&staged[0].1)
             .expect("the staged JPEG's header is readable");

@@ -685,7 +685,7 @@ const UNSENT_IMAGE_MARKER: &str = "<image not shown: an error holds words only>"
 
 /// Take the pictures out of an MCP tool result, each as the `(media_type,
 /// base64)` pair [`runtime::ToolExecutionResult::images`] holds. Each image block
-/// is kept in the result with its base64 replaced by [`STAGED_IMAGE_MARKER`], so
+/// is kept in the result with its base64 replaced by [`staged_image_marker`], so
 /// the text view notes that an image was returned without re-sending the payload
 /// the model already gets as an attachment. Non-image blocks are untouched.
 fn take_tool_call_images(result: &mut runtime::McpToolCallResult) -> Vec<(String, String)> {
@@ -710,11 +710,35 @@ fn take_tool_call_images(result: &mut runtime::McpToolCallResult) -> Vec<(String
             .and_then(serde_json::Value::as_str)
             .unwrap_or("image/png")
             .to_string();
-        let marker = if is_error { UNSENT_IMAGE_MARKER } else { STAGED_IMAGE_MARKER };
-        block.data.insert("data".to_string(), serde_json::Value::String(marker.to_string()));
+        let marker = if is_error { UNSENT_IMAGE_MARKER.to_string() } else { staged_image_marker(&data) };
+        block.data.insert("data".to_string(), serde_json::Value::String(marker));
         images.push((media_type, data));
     }
     images
+}
+
+/// [`STAGED_IMAGE_MARKER`], with both sizes for a picture that goes out smaller
+/// than the server made it: the model reads positions and small print off the
+/// one it is shown.
+fn staged_image_marker(data: &str) -> String {
+    use base64::Engine as _;
+    use runtime::image_guard::{guard_wire_image_base64, peek_dimensions, read_dimensions, WireImageOutcome};
+    let sizes = match guard_wire_image_base64(data) {
+        // The server's own size may stand behind a camera's notes or a colour
+        // profile: read from the whole picture, which was just made smaller.
+        WireImageOutcome::Rescaled { data_b64, .. } => base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()
+            .and_then(|bytes| read_dimensions(&bytes))
+            .zip(peek_dimensions(&data_b64)),
+        WireImageOutcome::Keep | WireImageOutcome::Drop { .. } => None,
+    };
+    let Some(((width, height), (shown_width, shown_height))) = sizes else {
+        return STAGED_IMAGE_MARKER.to_string();
+    };
+    format!(
+        "<image staged as an attached image, made smaller from {width}x{height} to {shown_width}x{shown_height}>"
+    )
 }
 
 /// Concatenate the `text` content blocks of an MCP tool result, so a tool-level
@@ -2241,6 +2265,37 @@ mod tests {
             "the base64 is replaced with a marker so it is not sent twice"
         );
         assert!(!staged.contains("BASE64DATA"));
+    }
+
+    /// The model reads positions off the picture it is shown, so it has to
+    /// know that a full-page capture went out at a third of its size.
+    #[test]
+    fn a_picture_made_smaller_says_both_sizes() {
+        use base64::Engine as _;
+        let page = |format| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(120, 6000).write_to(&mut bytes, format).expect("a page");
+            bytes.into_inner()
+        };
+        // A JPEG with 60,000 bytes of notes (a comment segment: its length
+        // counts its own two bytes) before the segment that holds its size.
+        let mut notes = vec![0xff, 0xfe, 0xea, 0x62];
+        notes.resize(60_004, b' ');
+        let mut jpeg = page(image::ImageFormat::Jpeg);
+        jpeg.splice(2..2, notes);
+        for (bytes, kind) in [(page(image::ImageFormat::Png), "image/png"), (jpeg, "image/jpeg")] {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let mut result = tool_result(vec![image_content(Some(&data), Some(kind))], Some(false));
+
+            let images = take_tool_call_images(&mut result);
+
+            assert_eq!(images, [(kind.to_string(), data)], "the picture is kept as the server made it");
+            assert_eq!(
+                result.content[0].data["data"],
+                "<image staged as an attached image, made smaller from 120x6000 to 40x2000>",
+                "{kind}",
+            );
+        }
     }
 
     /// The model is not told to look at a picture that an error cannot carry.

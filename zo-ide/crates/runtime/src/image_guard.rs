@@ -70,9 +70,12 @@ pub const MANY_IMAGE_MAX_DIMENSION: u32 = 2000;
 /// count-independent cap keeps the lowered bytes stable for the life of the
 /// session.
 ///
-/// Nothing is lost by the tighter box: the provider downsamples to roughly
-/// 1568px on the long edge for token accounting regardless, so pixels above
-/// that are paid for in upload bytes and redeemed for nothing.
+/// The tighter box costs detail on Claude 4.7 and later, which read up to
+/// 2,576px on the long edge (all others 1,568px), and it saves the tokens of
+/// that detail on every later request. A picture that is made smaller says so
+/// where it comes in, so the model can ask for a part of it. The documents
+/// allow 3,000px in a many-image request as of December 2026; an endpoint that
+/// still holds 2,000 would refuse the whole conversation.
 pub const IMAGE_CLAMP_DIMENSION: u32 = MANY_IMAGE_MAX_DIMENSION;
 
 /// Maximum **base64** payload size Anthropic accepts for a single image.
@@ -453,7 +456,8 @@ pub(crate) fn unknown_kind_placeholder(media_type: &str) -> String {
 
 /// Read an image's dimensions from its header only (no full pixel decode).
 /// Returns `None` when the format is unrecognized or the header is malformed.
-fn read_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+#[must_use]
+pub fn read_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
