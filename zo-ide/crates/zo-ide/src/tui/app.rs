@@ -6136,6 +6136,15 @@ impl Ui {
         if let slash::Line::Command(command) =
             slash::classify(&trimmed, |path| std::path::Path::new(path).exists())
         {
+            // A prompt command is a prompt: it waits in the queue as the line
+            // typed, and is shown and opened once, when its turn comes
+            // ([`App::slash`]).
+            if word.is_some_and(|word| {
+                Slash::from_word(word).is_none() && crate::slash::names_prompt_command(&self.session_cwd, word)
+            }) {
+                self.pending_input.push_queued(Submission { text: trimmed, image_paths: submission.image_paths });
+                return;
+            }
             self.show_slash_input(&trimmed, command);
             self.turn_slash(command);
             return;
@@ -6289,17 +6298,7 @@ impl Ui {
                 self.deferred.push(Deferred::Slash { command: Slash::Loop, arg: arg.to_string() });
                 self.note(SystemLevel::Info, "↳ /loop runs when this turn ends");
             }
-            // A prompt command is a prompt: expanded, it waits in the queue
-            // like a line typed now.
-            None => match crate::slash::prompt_command(&self.session_cwd, name, arg, self.permission_mode, self.mode_origin()) {
-                Some(expansion) => {
-                    for line in &expansion.shown {
-                        self.note(SystemLevel::Info, line);
-                    }
-                    self.pending_input.push_queued(Submission { text: expansion.text, image_paths: Vec::new() });
-                }
-                None => self.note(SystemLevel::Info, &super::strings::unrecognized_command(name)),
-            },
+            None => self.note(SystemLevel::Info, &super::strings::unrecognized_command(name)),
             // `/exit` 는 여기 오지 않는다 — 제출 자리에서 먼저 걸러 턴을 끝까지
             // 돌리고 나간다.
             Some(Slash::Exit) => {}
@@ -25175,33 +25174,6 @@ mod footer_key_tests {
         assert!(!viewer_open(&ui));
         assert_eq!(ui.composer.text(), "keep me", "the draft waited under it");
         assert_eq!(ui.footer_hints().warnings, 2);
-    }
-
-    /// A prompt command typed mid-turn shows what its `!` lines did the
-    /// moment it expands, before its turn waits in the queue.
-    #[test]
-    fn a_prompt_command_typed_mid_turn_shows_its_bang_lines_before_it_queues() {
-        let _lock = crate::test_env_lock();
-        let home = crate::support::IsolatedHome::new();
-        let root = tempfile::tempdir().expect("a test root");
-        let project = root.path().join("project");
-        std::fs::create_dir_all(home.zo_home.join("commands")).expect("zo home");
-        std::fs::create_dir_all(&project).expect("project");
-        std::fs::write(
-            home.zo_home.join("commands").join("probe.md"),
-            "---\nallowed-tools: Bash\n---\n!echo hi\nDone.\n",
-        )
-        .expect("the person's command");
-        let mut ui = test_ui();
-        ui.session_cwd = project;
-
-        ui.turn_slash("probe");
-        let history: Vec<String> = ui.pending_history.iter().map(super::Line::plain).collect();
-        let shown = history.join("\n");
-        // The cell wraps at the test screen's width, so the path may run on
-        // to the next row; the name and the `!` line each fit on one.
-        assert!(shown.contains("• /probe —"), "{shown}");
-        assert!(shown.contains("! echo hi → exit 0"), "{shown}");
     }
 
     #[test]

@@ -1,11 +1,32 @@
 //! Slash commands typed while a turn runs (adversarial review A, Z12): the
 //! turn holds the session, so `/context` waits for the turn's end, and a
-//! prompt command — a prompt in a file — waits in the queue, expanded, like a
-//! line typed now. A prompt command is looked for in zo's home too, so each test
-//! that types one brings a home of its own (`IsolatedHome`).
+//! prompt command — a prompt in a file — waits in the queue as the line typed,
+//! and is opened when its turn comes. A prompt command is looked for in zo's
+//! home too, so each test that types one brings a home of its own
+//! (`IsolatedHome`).
 
-use super::{test_ui, Deferred, FooterView, ViewportOverlay};
+use super::{test_ui, Deferred, FooterView, TurnControl, Ui, ViewportOverlay};
 use crate::slash::Slash;
+
+/// `line` typed and entered while a turn runs.
+fn type_mid_turn(ui: &mut Ui, line: &str) {
+    struct Turn;
+    impl TurnControl for Turn {
+        fn on_interrupt_to_send(&self) {}
+        fn on_cancel_turn(&self) {}
+        fn on_steer(&self, _text: String) -> bool {
+            false
+        }
+        fn on_steer_notice(&mut self, _text: String) {}
+    }
+    ui.composer.insert_str(line);
+    ui.submit_composer_during_turn(&Turn, &mut false);
+}
+
+/// What the screen has said so far.
+fn said(ui: &Ui) -> String {
+    ui.pending_history.iter().map(super::Line::plain).collect::<Vec<_>>().join("\n")
+}
 
 /// Writes `.zo/skills/<name>/SKILL.md` under `folder`.
 fn write_skill(folder: &std::path::Path, name: &str, description: &str) {
@@ -62,19 +83,21 @@ fn a_name_typed_in_full_heads_the_popup() {
     assert_eq!(names, ["/design", "/design-system"]);
 }
 
-/// A skill typed while a turn runs waits in the queue as the turn it is.
+/// A skill typed while a turn runs waits as the line typed. It waited opened,
+/// and its text begins with that line: the queue's end read it as the command
+/// again, and sent the skill twice.
 #[test]
-fn a_skill_mid_turn_waits_in_the_queue_expanded() {
+fn a_skill_mid_turn_waits_in_the_queue_as_typed() {
     let _lock = crate::test_env_lock();
     let _home = crate::support::IsolatedHome::new();
     let folder = tempfile::tempdir().expect("a working folder");
     write_skill(folder.path(), "dual-brain", "two reviewers");
     let mut ui = test_ui();
     ui.session_cwd = folder.path().to_path_buf();
-    ui.turn_slash("dual-brain the parser");
+    type_mid_turn(&mut ui, "/dual-brain the parser");
+    assert_eq!(said(&ui), "", "the line is shown when its turn comes, not before");
     let queued = ui.pending_input.pop_next_turn().expect("the skill waits in the queue");
-    assert!(queued.text.starts_with("/dual-brain the parser\n\nBase directory for this skill: "), "{:?}", queued.text);
-    assert!(queued.text.ends_with("Review it twice.\n\nARGUMENTS: the parser\n"), "{:?}", queued.text);
+    assert_eq!(queued.text, "/dual-brain the parser");
 }
 
 #[test]
@@ -90,32 +113,35 @@ fn slash_context_mid_turn_runs_when_the_turn_ends() {
     );
 }
 
+/// The same for a command file: none of its `!` lines runs before its turn
+/// comes. A word no file names is answered at once.
 #[test]
-fn a_prompt_command_mid_turn_waits_in_the_queue_expanded() {
+fn a_prompt_command_mid_turn_waits_in_the_queue_as_typed() {
     let _lock = crate::test_env_lock();
     let _home = crate::support::IsolatedHome::new();
     let folder = tempfile::tempdir().expect("a working folder");
-    let commands = folder.path().join(".zo").join("commands");
-    std::fs::create_dir_all(&commands).expect("the command folder");
-    std::fs::write(commands.join("fruit.md"), "Name the fruit $ARGUMENTS in one word.\n")
-        .expect("the prompt command");
     let mut ui = test_ui();
     ui.session_cwd = folder.path().to_path_buf();
-    ui.turn_slash("fruit pineapple");
-    let queued = ui
-        .pending_input
-        .pop_next_turn()
-        .expect("the expanded command waits in the queue");
-    assert_eq!(queued.text.trim(), "Name the fruit pineapple in one word.");
+    type_mid_turn(&mut ui, "/fruit pineapple");
+    assert!(said(&ui).contains(crate::tui::strings::UNRECOGNIZED_COMMAND), "{}", said(&ui));
+    assert!(ui.pending_input.pop_next_turn().is_none(), "a word nothing names waited in the queue");
+
+    let commands = folder.path().join(".zo").join("commands");
+    std::fs::create_dir_all(&commands).expect("the command folder");
+    std::fs::write(commands.join("fruit.md"), "---\nallowed-tools: Bash\n---\n!echo hi\nName the fruit $ARGUMENTS.\n")
+        .expect("the prompt command");
+    type_mid_turn(&mut ui, "/fruit pineapple");
+    assert!(!said(&ui).contains("echo hi"), "{}", said(&ui));
+    let queued = ui.pending_input.pop_next_turn().expect("the command waits in the queue");
+    assert_eq!(queued.text, "/fruit pineapple");
 }
 
 /// The two prompt-command tests here read nothing from the person's home
-/// (t-81313 P3-1). `turn_slash` reaches it two calls away — `slash::prompt_command`
-/// asks the commands crate for `commands/` in zo's home, the trust store and the
-/// settings — where the scan of `conversation_support` that wants every home
-/// reader to hold the env lock does not look. A person who has a `/fruit` of
-/// their own would see the first test fail on it, and, if that file grants Bash
-/// to a `!` line, the test would run it.
+/// (t-81313 P3-1). A slash line reaches it two calls away —
+/// `slash::names_prompt_command` asks the commands crate for `commands/` in zo's
+/// home — where the scan of `conversation_support` that wants every home reader
+/// to hold the env lock does not look. A person who has a `/fruit` of their own
+/// would see the first test fail on it.
 ///
 /// So each test is run again in a process of its own, whose `HOME` is a folder
 /// holding such a `/fruit`: a stand-in, never the real home. Both must pass,
@@ -141,7 +167,7 @@ fn the_prompt_command_tests_never_read_the_persons_home() {
         .split_once("::")
         .map_or(module_path!(), |(_crate, path)| path);
     for name in [
-        "a_prompt_command_mid_turn_waits_in_the_queue_expanded",
+        "a_prompt_command_mid_turn_waits_in_the_queue_as_typed",
         "a_prompt_command_named_like_one_of_zos_never_runs_in_its_place",
     ] {
         let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
@@ -176,7 +202,7 @@ fn a_prompt_command_named_like_one_of_zos_never_runs_in_its_place() {
         .expect("the prompt command");
     let mut ui = test_ui();
     ui.session_cwd = folder.path().to_path_buf();
-    ui.turn_slash("warnings");
+    type_mid_turn(&mut ui, "/warnings");
     assert!(
         matches!(ui.overlay, Some(ViewportOverlay::Footer(FooterView::Page(_)))),
         "zo's /warnings did not open"

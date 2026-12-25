@@ -557,6 +557,17 @@ pub fn prompt_command(
     Some(PromptExpansion { text: rendered.text, shown })
 }
 
+/// Whether [`prompt_command`] has something to open for `name`. Nothing of it
+/// is opened here: no `!` line and no plugin script runs.
+#[must_use]
+pub fn names_prompt_command(cwd: &Path, name: &str) -> bool {
+    commands::find_prompt_command(&commands::discover_prompt_commands(cwd), name).is_some()
+        || runtime::discover_all_skills(cwd).iter().any(|skill| skill.name.eq_ignore_ascii_case(name))
+        || crate::management_cli::manager(cwd)
+            .and_then(|manager| manager.plugin_registry().map_err(|error| error.to_string()))
+            .is_ok_and(|registry| registry.find_slash_command(name).is_some())
+}
+
 fn plugin_command(cwd: &Path, name: &str, arg: &str, mode: core_types::PermissionMode, origin: ModeOrigin) -> Option<PromptExpansion> {
     let registry = crate::management_cli::manager(cwd).ok()?.plugin_registry().ok()?;
     let (plugin, command) = registry.find_slash_command(name)?;
@@ -612,9 +623,9 @@ const ARGUMENTS_PLACEHOLDER: &str = "$ARGUMENTS";
 /// the skill's body, after the folder it lives in (so the files it points to
 /// resolve), with the words after the name where its body says
 /// `$ARGUMENTS`, or under `ARGUMENTS:` at its end. The line the person typed
-/// heads it, so what reads the turn's first words — the saved chat's title,
-/// the queue's preview — reads that line, not the skill's folder. The skill
-/// is the one listed under that name ([`runtime::discover_all_skills`],
+/// heads it, so what reads the turn's first words — the saved chat's title —
+/// reads that line, not the skill's folder. The skill is the one listed under
+/// that name ([`runtime::discover_all_skills`],
 /// proposed drafts left out): its folder's name, the name the `Skill` tool
 /// loads by; nothing in it runs here.
 fn skill_command(cwd: &Path, name: &str, arg: &str) -> Option<PromptExpansion> {
