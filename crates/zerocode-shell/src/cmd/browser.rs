@@ -7161,7 +7161,16 @@ if (request.road === "setter") {
     : new win.Event("input", { bubbles: true }));
   return zcEncode({ ok: true, value: { method: "value-setter", secureField } });
 }
+// A person's first key reaches the page before their words do, and a field may act on it: a search box that drops
+// the advertisement it shows at the first key dropped the words typed without one, at the Enter behind them
+// (2026-12-25). Told as an input method's key is, it is no letter and no shortcut of the page.
 if (input || area) {
+  const key = new win.KeyboardEvent("keydown", { key: "Process", bubbles: true, cancelable: true, composed: true, view: win,
+    keyCode: 229, which: 229 });
+  for (const name of ["keyCode", "which"]) {
+    if (key[name] !== 229) Object.defineProperty(key, name, { get: () => 229 });
+  }
+  element.dispatchEvent(key);
   try { element.select(); } catch (_) {}
 } else {
   const range = doc.createRange();
