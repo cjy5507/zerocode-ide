@@ -118,7 +118,10 @@ pub(crate) fn permission_policy(
         .into_iter()
         .fold(
             rules_policy(mode, feature_config, tool_registry.context().workspace_root.as_deref())
-                .with_schedule_workspace(tool_registry.schedule_workspace()),
+                .with_schedule_workspace(tool_registry.schedule_workspace())
+                // Nothing runs under this name: the call goes on to the registry,
+                // whose answer names the tool to use.
+                .with_tool_requirement(tools::FORMER_SKILL_TOOL, PermissionMode::ReadOnly),
             |policy, (name, required_permission)| {
                 policy.with_tool_requirement(name, required_permission)
             },
@@ -346,6 +349,28 @@ mod system_prompt_tests {
         assert!(refused(&root.join("notes/a.md")), "the whole path of a file in it");
         assert!(refused(std::path::Path::new("notes/a.md")));
         assert!(!refused(&root.join("a.md")));
+        fs::remove_dir_all(root).ok();
+    }
+
+    /// A conversation opened before 1.1.244 is still told to call `skill_load`. No
+    /// mode refuses that call or asks about it, and its answer names `Skill`.
+    #[test]
+    fn a_call_of_the_former_skill_tool_is_answered_with_skill_in_every_mode() {
+        let _lock = crate::test_env_lock();
+        let root = crate::support::temp_dir("former-skill-tool");
+        let config = runtime::ConfigLoader::default_for(&root).load().expect("settings load");
+        let registry = tools::GlobalToolRegistry::builtin();
+        for mode in [runtime::PermissionMode::ReadOnly, runtime::PermissionMode::WorkspaceWrite] {
+            let policy = super::permission_policy(mode, config.feature_config(), &registry).expect("the session's policy");
+            for (tool, input) in [
+                (tools::FORMER_SKILL_TOOL, r#"{"names":["deploy"]}"#),
+                ("CapabilityInvoke", r#"{"name":"skill_load","input":{"names":["deploy"]}}"#),
+            ] {
+                assert_eq!(policy.authorize(tool, input, None), runtime::PermissionOutcome::Allow, "{tool} in {mode:?}");
+            }
+        }
+        let answer = registry.execute(tools::FORMER_SKILL_TOOL, &serde_json::json!({})).expect_err("no such tool").to_string();
+        assert!(answer.contains("did you mean `Skill`?"), "{answer}");
         fs::remove_dir_all(root).ok();
     }
 

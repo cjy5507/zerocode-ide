@@ -1516,6 +1516,11 @@ impl GlobalToolRegistry {
     }
 }
 
+/// A tool of 1.1.243 whose work `Skill` does now. The prompt of a conversation
+/// opened then still tells the model to call it, so nobody is asked for leave
+/// first, and the answer names `Skill`.
+pub const FORMER_SKILL_TOOL: &str = "skill_load";
+
 /// Compose the human/model-readable body of an "unsupported tool" error:
 /// the offending name, up to two nearest registered names (only when close
 /// enough to be a real typo — never a noise guess), and, always, where a name
@@ -1556,8 +1561,7 @@ fn unknown_tool_message(name: &str, candidates: &[String]) -> String {
 /// the edit distance is at most a third of the longer name (clamped to 2..=4),
 /// so a genuine typo (`reed`→`Read`, `tool_serch`→`ToolSearch`) is offered while
 /// an unrelated name (`frobnicate`) yields nothing — the "no wild guesses" bar.
-/// A tool's name with a word behind it is that tool: `skill_load`, which a
-/// conversation opened before 1.1.244 is still told to call, is `Skill` now.
+/// [`FORMER_SKILL_TOOL`] gets `Skill`, however far apart the two names are.
 fn closest_tool_names(name: &str, candidates: &[String]) -> Vec<String> {
     let query = name.to_ascii_lowercase();
     let mut ranked: Vec<(usize, &str)> = candidates
@@ -1569,7 +1573,7 @@ fn closest_tool_names(name: &str, candidates: &[String]) -> Vec<String> {
                 // it, so echoing it back as a suggestion would be noise.
                 return None;
             }
-            if query.strip_prefix(&lowered).is_some_and(|word| word.starts_with('_')) {
+            if query == FORMER_SKILL_TOOL && lowered == "skill" {
                 return Some((0, candidate.as_str()));
             }
             let distance = core_types::text::levenshtein_distance(&query, &lowered);
@@ -2205,6 +2209,25 @@ mod tests {
             BTreeSet::from(["bash".to_string(), "read_file".to_string()]),
             "Bash(git status:*) must reduce to the bare bash tool offer",
         );
+    }
+
+    /// A name that only begins like a tool's is no call of that tool: it gets the
+    /// tool it is a slip of, or none.
+    #[test]
+    fn a_name_that_begins_like_a_tool_is_not_taken_for_it() {
+        let registry = crate::tests::builtin_registry_outside_cwd_windows();
+        let answer = |name: &str| registry.execute(name, &json!({})).expect_err("no such tool").to_string();
+        for (asked, offered) in [
+            (super::FORMER_SKILL_TOOL, "Skill"),
+            ("bash_output", "TaskOutput"),
+            ("workflow_runs", "WorkflowRuns"),
+            ("skill_review", "SkillReview"),
+        ] {
+            assert!(answer(asked).contains(&format!("did you mean `{offered}`?")), "{}", answer(asked));
+        }
+        for stranger in ["write_todos", "read_mcp_resource", "agent_stop"] {
+            assert!(!answer(stranger).contains("did you mean"), "{}", answer(stranger));
+        }
     }
 
     #[test]
