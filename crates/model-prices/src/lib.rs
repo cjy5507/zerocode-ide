@@ -428,15 +428,11 @@ pub fn sum_cost(left: Option<f64>, right: Option<f64>) -> Option<f64> {
 }
 
 impl RateRow {
-    fn cost(&self, tokens: RequestTokens, single_request: bool) -> Option<Cost> {
+    fn cost(&self, tokens: RequestTokens) -> Option<Cost> {
         let mut rates = self.rates;
         if let Some(long) = &self.long_context
             && tokens.prompt_tokens() > long.threshold_tokens
         {
-            // A sum of requests cannot establish which crossed the threshold.
-            if !single_request {
-                return None;
-            }
             rates = long.rates;
         }
         let hour = tokens.cache_write_1h.min(tokens.cache_write);
@@ -466,13 +462,7 @@ fn token_cost(tokens: u64, per_million: f64) -> f64 {
 /// Price one request on the day it ran.
 #[must_use]
 pub fn request_cost(model: &str, day: i64, tokens: RequestTokens) -> Option<Cost> {
-    in_force(model, Some(day), |row| row.cost(tokens, true))
-}
-
-/// Price aggregated counters when the data is precise enough to select a rate.
-#[must_use]
-pub fn aggregate_cost(model: &str, day: i64, tokens: RequestTokens) -> Option<Cost> {
-    in_force(model, Some(day), |row| row.cost(tokens, false))
+    in_force(model, Some(day), |row| row.cost(tokens))
 }
 
 /// Standard USD per million tokens for a prospective request.
@@ -651,7 +641,7 @@ mod pricing_contract {
         let free = catalog
             .row("synthetic-cli-model", Some(day))
             .unwrap()
-            .cost(tokens, true);
+            .cost(tokens);
         assert_eq!(free.map(Cost::total_cost_usd), Some(0.0));
         assert!(
             catalog
@@ -847,7 +837,6 @@ mod pricing_contract {
             ..RequestTokens::default()
         };
         assert!((cost("gpt-5.4", "2026-11-23", long) - 1.0585005).abs() < 1e-10);
-        assert!(aggregate_cost("gpt-5.4", pricing_day("2026-11-23").unwrap(), long).is_none());
 
         let writes = RequestTokens {
             cache_write: 2_000,
