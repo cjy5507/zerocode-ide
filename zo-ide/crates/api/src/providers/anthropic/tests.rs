@@ -2882,21 +2882,17 @@ async fn sonnet_5_5_escalates_effort_via_per_message_system_mark_even_with_disco
 /// A home of its own for the records a test's sessions leave. Its fields go in
 /// this order, so the lock is held to the end.
 struct RecordsHome {
-    _vars: [EnvVarGuard; 2],
-    _folder: tempfile::TempDir,
+    _ceilings: EnvVarGuard,
+    _home: crate::test_env::CredentialEnvIsolation,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 impl RecordsHome {
     fn new() -> Self {
         let lock = env_lock();
-        let folder = tempfile::tempdir().expect("a home");
         Self {
-            _vars: [
-                EnvVarGuard::set("ZO_CONFIG_HOME", folder.path().to_str()),
-                EnvVarGuard::set(super::super::MODEL_EFFORT_CEILINGS_ENV, None),
-            ],
-            _folder: folder,
+            _ceilings: EnvVarGuard::set(super::super::MODEL_EFFORT_CEILINGS_ENV, None),
+            _home: crate::test_env::CredentialEnvIsolation::empty(),
             _lock: lock,
         }
     }

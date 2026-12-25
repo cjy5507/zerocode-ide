@@ -624,7 +624,7 @@ enum RefreshSchedule {
 /// documented to take it.
 const PER_MESSAGE_EFFORT_BETA: &str = "mid-conversation-output-config-2026-07-01";
 /// The catalog capability of a model that takes [`PER_MESSAGE_EFFORT_BETA`].
-const PER_MESSAGE_EFFORT_CAPABILITY: &str = "per_message_effort";
+pub(crate) const PER_MESSAGE_EFFORT_CAPABILITY: &str = "per_message_effort";
 /// Conversations one session (or one session-less client) keeps marks for:
 /// its own, and the side requests that may share its client.
 const EFFORT_MARK_CONVERSATIONS: usize = 8;

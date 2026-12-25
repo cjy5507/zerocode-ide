@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::providers::{anthropic::PER_MESSAGE_EFFORT_CAPABILITY, model_has_capability};
 use crate::types::{
     CacheControl, InputContentBlock, InputMessage, MessageRequest, SystemBlock, Usage,
 };
@@ -763,18 +764,23 @@ impl PromptCache {
     }
 
     /// The efforts this session's last turn went out with, for the process
-    /// that sends its next one. A state without them was written by a zo
-    /// before 1.1.244, which kept a conversation's top-level effort in its
-    /// ledger rows alone.
+    /// that sends its next one. A state has none when a zo before 1.1.244
+    /// wrote it, or when that turn went where no change can ride along. The
+    /// turn's own ledger row then names the effort it sent at the top. That of
+    /// a model which takes no changes says nothing about another model's
+    /// cache, so it is left alone.
     pub(crate) fn last_efforts(&self) -> Option<ConversationEfforts> {
         let inner = self.lock();
         let previous = inner.previous.as_ref()?;
         previous.efforts.clone().or_else(|| {
             let ledger = fs::read_to_string(&inner.paths.requests_path).ok()?;
-            let row: RequestLedgerRow = serde_json::from_str(ledger.lines().next_back()?).ok()?;
-            (!row.sent_effort.is_empty()).then_some(ConversationEfforts {
+            let mut rows = ledger.lines().rev().map_while(|line| serde_json::from_str::<RequestLedgerRow>(line).ok());
+            let turn = rows.find(|row| !row.refresh && !row.beside_turn)?;
+            let named = !turn.sent_effort.is_empty()
+                && model_has_capability(&turn.model, PER_MESSAGE_EFFORT_CAPABILITY);
+            named.then_some(ConversationEfforts {
                 first_message: *previous.message_hashes.first()?,
-                anchor: row.sent_effort,
+                anchor: turn.sent_effort,
                 marks: Vec::new(),
             })
         })
@@ -2228,8 +2234,8 @@ fn remove_session_dir(root: &Path, path: &Path) -> bool {
 /// Known race, accepted: a session idle past the retention window that
 /// resumes at the exact moment of a sweep can lose its cache-diagnostic
 /// state (stats counters, break ledger, divergence baseline — rebuilt from
-/// scratch by the next request; conversation state lives elsewhere and is
-/// unaffected).
+/// scratch by the next request) and the efforts it was sent with, so it goes
+/// on at the one asked for. Its messages live elsewhere and are unaffected.
 fn sweep_stale_session_dirs(
     root: &Path,
     current_session_dir: &Path,
@@ -3994,6 +4000,42 @@ mod tests {
         assert_eq!((rows[1].input_uncached, rows[1].cache_read), (900, 50_000), "the row keeps what it cost");
         assert!(record.cache_break.is_none(), "{:?}", record.cache_break);
         assert_eq!(record.stats.last_first_divergence_index, None, "the turn only appended");
+    }
+
+    /// The state of a zo before 1.1.244 is read with the ledger row of the turn
+    /// that wrote it, and with no other.
+    #[test]
+    fn an_older_state_takes_its_effort_from_the_row_of_its_own_turn() {
+        let _env = test_env_lock();
+        let home = CacheHome::new("older-state");
+        let cache = PromptCache::new(home.session.clone());
+        let _ = cache.record_usage(&sample_request_with_messages(&["a"]), &plain_usage(0, 50_000, 2));
+        let recorded = home.requests().remove(0);
+        let line = |change: fn(&mut super::RequestLedgerRow)| {
+            let mut row = recorded.clone();
+            row.model = "claude-opus-5-5".to_string();
+            row.sent_effort = "max".to_string();
+            change(&mut row);
+            serde_json::to_string(&row).expect("a row")
+        };
+        let turn = line(|_| ());
+
+        for (what, last, expected) in [
+            ("the turn", turn.clone(), Some("max")),
+            ("a later turn", line(|row| row.sent_effort = "low".to_string()), Some("low")),
+            ("a request beside the turn", line(|row| (row.beside_turn, row.sent_effort) = (true, "low".to_string())), Some("max")),
+            ("a refresh", line(|row| (row.refresh, row.sent_effort) = (true, "low".to_string())), Some("max")),
+            ("a turn that sent no effort", line(|row| row.sent_effort.clear()), None),
+            ("a turn of a model that takes no changes", line(|row| row.model = "claude-sonnet-5".to_string()), None),
+            ("a row cut short", turn[..turn.len() / 2].to_string(), None),
+        ] {
+            let path = PromptCachePaths::for_session(&home.session).requests_path;
+            std::fs::write(path, format!("{turn}\n{last}\n")).expect("the ledger");
+
+            let anchor = cache.last_efforts().map(|efforts| efforts.anchor);
+
+            assert_eq!(anchor.as_deref(), expected, "the last row is {what}");
+        }
     }
 
     /// A refresh still on the wire when the person sends the next request:
