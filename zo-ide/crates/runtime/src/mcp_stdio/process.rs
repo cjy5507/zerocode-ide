@@ -14,7 +14,7 @@
 //! blocks forever on an LSP-framed request, which pinned every stdio server
 //! to "discovering" while remote (HTTP/SSE) servers worked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::process::Stdio;
 
@@ -38,6 +38,10 @@ use super::types::{
 pub struct McpStdioProcess {
     child: Child,
     stdin: ChildStdin,
+    /// What is still to be written of the messages sent. It outlives the write,
+    /// so a call given up in the middle of its message leaves no half line: the
+    /// next message goes behind the rest of it.
+    unsent: VecDeque<u8>,
     stdout: BufReader<ChildStdout>,
     /// The head of a line that has not ended yet. It outlives the read, so a
     /// call given up in the middle of a line leaves the next read whole.
@@ -98,6 +102,7 @@ impl McpStdioProcess {
         Ok(Self {
             child,
             stdin,
+            unsent: VecDeque::new(),
             stdout: BufReader::new(stdout),
             line: Vec::new(),
             inbound_events: Vec::new(),
@@ -119,14 +124,6 @@ impl McpStdioProcess {
     /// to do with each; an empty `Vec` means nothing changed.
     pub fn poll_inbound(&mut self) -> Vec<InboundEvent> {
         std::mem::take(&mut self.inbound_events)
-    }
-
-    pub async fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.stdin.write_all(bytes).await
-    }
-
-    pub async fn flush(&mut self) -> io::Result<()> {
-        self.stdin.flush().await
     }
 
     /// Read one newline-terminated line, rejecting a server that streams past
@@ -160,10 +157,15 @@ impl McpStdioProcess {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
+    /// Write one JSON-RPC message in the framing of the MCP stdio transport: the
+    /// compact JSON and a `\n`. `serde_json::to_vec` never emits a raw newline
+    /// (it is escaped inside a string), which is the spec's "MUST NOT contain
+    /// embedded newlines".
     pub async fn write_frame(&mut self, payload: &[u8]) -> io::Result<()> {
-        let encoded = encode_frame(payload);
-        self.write_all(&encoded).await?;
-        self.flush().await
+        self.unsent.extend(payload);
+        self.unsent.push_back(b'\n');
+        self.stdin.write_all_buf(&mut self.unsent).await?;
+        self.stdin.flush().await
     }
 
     /// Read one newline-delimited JSON-RPC message (MCP stdio framing).
@@ -470,17 +472,6 @@ fn merge_path_dirs(inherited: &str, extra: &[String], separator: char) -> Option
     Some(merged)
 }
 
-/// Frame one JSON-RPC payload for the MCP stdio transport: the compact JSON
-/// bytes plus a terminating `\n`. `serde_json::to_vec` never emits raw
-/// newlines (they are escaped inside strings), which is exactly the spec's
-/// "MUST NOT contain embedded newlines" requirement.
-fn encode_frame(payload: &[u8]) -> Vec<u8> {
-    let mut framed = Vec::with_capacity(payload.len() + 1);
-    framed.extend_from_slice(payload);
-    framed.push(b'\n');
-    framed
-}
-
 #[cfg(test)]
 mod tests {
     use super::{inbound_event_for_notification, merge_path_dirs, InboundEvent, PATH_SEPARATOR};
@@ -524,9 +515,34 @@ mod tests {
         tokio::time::timeout(given_up, process.read_bounded_line())
             .await
             .expect_err("the second half waits for a word");
-        process.write_all(b"go\n").await.expect("the word");
+        process.write_frame(b"go").await.expect("the word");
         let line = process.read_bounded_line().await.expect("the whole line");
         assert_eq!(line, "first-half-second-half\n");
+    }
+
+    /// A message given up while it is written goes out whole, ahead of the next
+    /// one. The child reads nothing until it is told to, and then says how long
+    /// each line is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_given_up_inside_a_message_is_written_on() {
+        let place = tempfile::tempdir().expect("a temporary folder");
+        let go = place.path().join("go");
+        let mut process = spawn_sh(&format!(
+            "until [ -e '{}' ]; do sleep 0.02; done; while read -r line; do echo \"${{#line}}\"; done",
+            go.display()
+        ));
+        // More than a pipe holds.
+        let long = vec![b'a'; 300_000];
+        let given_up = std::time::Duration::from_millis(300);
+        tokio::time::timeout(given_up, process.write_frame(&long))
+            .await
+            .expect_err("nobody reads it yet");
+        std::fs::write(&go, "").expect("the word");
+        process.write_frame(b"short").await.expect("the next message");
+        for length in ["300000\n", "5\n"] {
+            assert_eq!(process.read_bounded_line().await.expect("a line"), length);
+        }
     }
 
     #[cfg(unix)]
