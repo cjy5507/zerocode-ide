@@ -813,6 +813,32 @@ fn schedule_wakeup_stop_alone_writes_a_stop_record_and_names_the_scheduler() {
     assert!(records[1].stop, "the stop record comes second");
 }
 
+/// `EnterWorktree` takes the process to another folder. The session goes on
+/// looking for its wakeups in its own, so a stop has to be written there.
+#[test]
+fn schedule_wakeup_is_written_where_its_session_looks_for_it() {
+    let env = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _state = Var::unset(&env, "ZO_STATE_DIR");
+    let (home, away) = (temp_path("schedule-wakeup-home"), temp_path("schedule-wakeup-away"));
+    for folder in [&home, &away] {
+        std::fs::create_dir_all(folder).expect("a folder");
+    }
+    let original_dir = std::env::current_dir().expect("cwd");
+    std::env::set_current_dir(&away).expect("set cwd");
+
+    let ctx = ToolContext::new().with_workspace_root(&home);
+    ctx.set_session_id("session-away");
+    let stopped = execute_tool(&ctx, "ScheduleWakeup", &json!({"stop": true}));
+    let records = crate::wakeup_store::take_for_session(&home, "session-away");
+
+    std::env::set_current_dir(&original_dir).expect("restore cwd");
+    for folder in [&home, &away] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    stopped.expect("the stop is recorded");
+    assert_eq!(records.iter().map(|record| record.stop).collect::<Vec<_>>(), [true]);
+}
+
 #[test]
 fn schedule_wakeup_without_a_session_says_nothing_will_fire() {
     let _guard = env_lock()

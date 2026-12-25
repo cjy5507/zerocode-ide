@@ -436,7 +436,7 @@ pub(crate) fn dispatch(
         "ScheduleWakeup" => Some(
             from_value::<ScheduleWakeupInput>(input).and_then(|input| {
                 let session_id = ctx.session_id();
-                run_schedule_wakeup(&input, session_id.as_deref())
+                run_schedule_wakeup(&input, session_id.as_deref(), ctx.workspace_root.as_deref())
             }),
         ),
         _ => None,

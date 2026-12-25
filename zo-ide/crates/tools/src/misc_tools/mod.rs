@@ -3432,11 +3432,14 @@ fn wakeup_scheduler_status(session_id: Option<&str>) -> (&'static str, &'static 
     }
 }
 
+/// The record is written under `home`, the folder of the session, which is where
+/// the session looks for it: `EnterWorktree` takes the process to another one.
 pub(crate) fn run_schedule_wakeup(
     input: &ScheduleWakeupInput,
     session_id: Option<&str>,
+    home: Option<&std::path::Path>,
 ) -> Result<String, ToolError> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let home = home.map_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()), Into::into);
     let (scheduler, scheduler_note) = wakeup_scheduler_status(session_id);
     let reason = input
         .reason
@@ -3454,7 +3457,7 @@ pub(crate) fn run_schedule_wakeup(
             noop: input.noop,
             stop: true,
         };
-        let written = crate::wakeup_store::write(&cwd, &record)
+        let written = crate::wakeup_store::write(&home, &record)
             .map_err(|error| ToolError::Execution(error.to_string()))?;
         return to_pretty_json(json!({
             "wakeupId": written.id,
@@ -3492,7 +3495,7 @@ pub(crate) fn run_schedule_wakeup(
         noop: input.noop,
         stop: false,
     };
-    let written = crate::wakeup_store::write(&cwd, &record)
+    let written = crate::wakeup_store::write(&home, &record)
         .map_err(|error| ToolError::Execution(error.to_string()))?;
 
     to_pretty_json(json!({
