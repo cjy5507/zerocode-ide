@@ -651,6 +651,8 @@ fn a_tool_opens_the_file_its_rules_are_asked_about() {
                 _ => (ToolContext::new(), None),
             };
             let asked_about = |named: &Path| {
+                // A person writes no `\\?\`, and a rule reads it as an escape.
+                let named = core_types::paths::without_verbatim_prefix(named);
                 let rule = vec![format!("{asked_as}({}/notes/**)", named.display())];
                 PermissionPolicy::in_folder(PermissionMode::DangerFullAccess, folder)
                     .with_permission_rules(&RuntimePermissionRuleConfig::new(Vec::new(), rule, Vec::new()))

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use core_types::paths::user_home;
+use core_types::paths::{user_home, without_verbatim_prefix};
 use serde_json::{json, Value};
 
 use super::super::{PermissionMode, PermissionPolicy, RuleSignals};
@@ -119,6 +119,7 @@ fn the_forms_of_a_rule_about_files() {
 }
 
 /// The names of the folders above the project say nothing about the files in it.
+#[cfg(unix)]
 #[test]
 fn the_way_to_the_folder_meets_no_rule() {
     let folder = Path::new("/work/.trees/secret");
@@ -281,7 +282,8 @@ fn the_rules_of_a_session_take_a_worktree_for_the_project() {
         PermissionPolicy::in_folder(PermissionMode::DangerFullAccess, Some(own)).with_rules_above(&[(folder.to_path_buf(), rules)])
     };
     let in_copy = |rule: &str, action: &str| agent_in(&copy, &folder, rules(rule, action));
-    let absolute = whole(&folder, "secrets/**");
+    // A person writes no `\\?\`, and a rule reads it as an escape.
+    let absolute = whole(&without_verbatim_prefix(&folder), "secrets/**");
     for (rule, path, held) in [
         (".env", "app/src/.env", true),
         ("./secrets/**", "app/secrets/a", true),

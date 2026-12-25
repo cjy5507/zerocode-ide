@@ -151,7 +151,12 @@ impl<'f> Files<'f> {
         for word in words.filter(|word| !no_file(word)) {
             for path in self.at.iter().flat_map(|folder| stands_for(word, folder, deep)) {
                 let about = About { named: place(&path, self.folders).collect(), ..About::default() };
-                let shown = if contains_glob_meta(word) { whole(path.strip_prefix(self.folders.calls).unwrap_or(&path)) } else { word.to_string() };
+                let shown = if contains_glob_meta(word) {
+                    let folder = without_verbatim_prefix(self.folders.calls);
+                    whole(without_verbatim_prefix(&path).strip_prefix(folder).unwrap_or(&path))
+                } else {
+                    word.to_string()
+                };
                 each.push((shown, names_of(tool.handler(), about.clone(), &about).into_iter().map(known_as).collect()));
             }
         }
