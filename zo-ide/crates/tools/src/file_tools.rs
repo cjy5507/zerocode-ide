@@ -11,7 +11,7 @@ use core_types::tool_names::CoreTool;
 use runtime::{
     edit_file,
     file_ops::{multi_edit_file, validate_workspace_boundary},
-    glob_search, grep_search,
+    glob_search, grep_search, image_guard::sniff_image_mime,
     permission_enforcer::PermissionEnforcer, read_file, write_file, FileFreshness,
     FileReadRegistry, GrepSearchInput, PermissionMode,
 };
@@ -556,7 +556,7 @@ pub(crate) fn run_read_file(
 /// learned from read both with the one tool — and until now that read failed
 /// on the bytes not being text, and the picture took a lookup of `read_image`
 /// and a second call to reach. What the file is comes from its first bytes
-/// ([`sniff_image_mime`]), not from its name, so a `.png` holding text is
+/// (`runtime::image_guard::sniff_image_mime`), not from its name, so a `.png` holding text is
 /// still read as text and a picture with no extension is still seen.
 ///
 /// The read boundary is `Read`'s own: a path it would refuse is handed on to
@@ -695,20 +695,6 @@ pub(crate) fn stage_image(
         "bytes": staged_bytes,
         "downscaled": downscaled,
     }))
-}
-
-/// Detect a supported image media type from magic bytes. Returns `None` for
-/// anything the Anthropic image API does not accept, so the tool fails loudly
-/// rather than staging an unusable blob.
-#[must_use]
-pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    match bytes {
-        [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some("image/png"),
-        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
-        [0x47, 0x49, 0x46, 0x38, ..] => Some("image/gif"),
-        [0x52, 0x49, 0x46, 0x46, _, _, _, _, 0x57, 0x45, 0x42, 0x50, ..] => Some("image/webp"),
-        _ => None,
-    }
 }
 
 fn enforce_read_boundary(
@@ -1544,7 +1530,7 @@ pub(crate) fn run_grep_search(
 
 #[cfg(test)]
 mod read_image_tests {
-    use super::{run_read_image, sniff_image_mime, stage_image, ImageIntake, ReadImageInput};
+    use super::{run_read_image, stage_image, ImageIntake, ReadImageInput};
     use crate::context::ToolContext;
     use runtime::session::{ContentBlock, ConversationMessage};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1950,21 +1936,6 @@ mod read_image_tests {
             "nothing staged on rejection"
         );
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn sniff_image_mime_detects_supported_formats() {
-        assert_eq!(sniff_image_mime(PNG_1X1), Some("image/png"));
-        assert_eq!(
-            sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]),
-            Some("image/jpeg")
-        );
-        assert_eq!(sniff_image_mime(b"GIF89a..."), Some("image/gif"));
-        assert_eq!(
-            sniff_image_mime(&[0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0]),
-            Some("image/webp")
-        );
-        assert_eq!(sniff_image_mime(b"plain text"), None);
     }
 }
 

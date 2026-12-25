@@ -12,7 +12,7 @@ use api::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use runtime::{
     PermissionMode,
-    image_guard::{ImageGuardOutcome, guard_image_bytes},
+    image_guard::{ImageGuardOutcome, guard_image_bytes, sniff_image_mime},
     permission_enforcer::PermissionEnforcer,
 };
 use serde::Deserialize;
@@ -21,7 +21,6 @@ use serde_json::{Value, json};
 use super::{
     ToolContext, ToolError, ToolSpec, from_value, maybe_enforce_permission_check, to_pretty_json,
 };
-use crate::file_tools::sniff_image_mime;
 
 // Bound the original saved payload. The separate image guard enforces its
 // smaller provider-wire limit before attaching pixels to conversation history.

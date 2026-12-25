@@ -9,7 +9,10 @@
 
 use api::{ImageSource, InputContentBlock, InputMessage, ToolResultContentBlock};
 
-use crate::image_guard::{guard_wire_image_base64, oversized_placeholder, WireImageOutcome};
+use crate::image_guard::{
+    guard_wire_image_base64, oversized_placeholder, sniff_base64_image_mime, unknown_kind_placeholder,
+    WireImageOutcome,
+};
 use crate::picture_budget::{
     plan, PictureBudget, PictureCursor, PictureLimits, PictureOrigin, PictureShedPlan,
 };
@@ -623,27 +626,25 @@ fn lower_picture(
 
 /// Dimension-guard one stored `(media_type, base64)` image on the way to the
 /// provider wire. Returns an `ImageSource` for a kept or downscaled image, or a
-/// text placeholder (`Err`) when a confirmed-oversized image could not be
-/// downscaled — in which case the caller substitutes a text block so the model
-/// still sees that an image was present. Shared by the `ToolResult` image list
-/// and standalone `Image` arms, which lower into different wire enums.
+/// text placeholder (`Err`) for one no request can carry: confirmed oversized
+/// and not downscalable, or of none of the four kinds zo sends. The caller then
+/// substitutes a text block so the model still sees that an image was present.
+/// Shared by the `ToolResult` image list and standalone `Image` arms, which
+/// lower into different wire enums.
+///
+/// A kept image goes out under the kind its bytes say, whatever name an MCP
+/// server gave it. Claude refuses a picture under another kind's name, and the
+/// history would bring it the same picture with every request.
 fn guard_image_source(media_type: &str, data: &str) -> Result<ImageSource, String> {
-    match guard_wire_image_base64(data) {
-        WireImageOutcome::Keep => Ok(ImageSource {
-            kind: "base64".to_string(),
-            media_type: media_type.to_string(),
-            data: data.to_string(),
-        }),
-        WireImageOutcome::Rescaled {
-            media_type,
-            data_b64,
-        } => Ok(ImageSource {
-            kind: "base64".to_string(),
-            media_type,
-            data: data_b64,
-        }),
-        WireImageOutcome::Drop { width, height } => Err(oversized_placeholder(width, height)),
-    }
+    let (media_type, data) = match guard_wire_image_base64(data) {
+        WireImageOutcome::Keep => match sniff_base64_image_mime(data) {
+            Some(kind) => (kind.to_string(), data.to_string()),
+            None => return Err(unknown_kind_placeholder(media_type)),
+        },
+        WireImageOutcome::Rescaled { media_type, data_b64 } => (media_type, data_b64),
+        WireImageOutcome::Drop { width, height } => return Err(oversized_placeholder(width, height)),
+    };
+    Ok(ImageSource { kind: "base64".to_string(), media_type, data })
 }
 
 /// Append harness reminders (recalled memory, todo progress, …) to the newest
@@ -1811,7 +1812,7 @@ mod tests {
             "read_image",
             "staged",
             false,
-            vec![("image/png".to_string(), "QUJD".to_string())],
+            vec![("image/png".to_string(), "iVBORw0KGgo=".to_string())],
         );
         let converted = convert_messages(&[message]);
         assert_eq!(converted.len(), 1);
@@ -1824,9 +1825,40 @@ mod tests {
             ToolResultContentBlock::Image { source } => {
                 assert_eq!(source.kind, "base64");
                 assert_eq!(source.media_type, "image/png");
-                assert_eq!(source.data, "QUJD");
+                assert_eq!(source.data, "iVBORw0KGgo=");
             }
             other => panic!("expected an Image block, got {other:?}"),
+        }
+    }
+
+    /// Claude refuses a picture under another kind's name, and one of a kind
+    /// it does not take, with every request the stored history rides in.
+    #[test]
+    fn a_picture_goes_out_under_the_kind_its_bytes_say() {
+        use base64::Engine as _;
+        let encoded = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let jpeg = encoded(b"\xFF\xD8\xFF\xE0 a jpeg's body");
+        for (named, data, sent) in [
+            ("image/jpeg", jpeg.as_str(), Some("image/jpeg")),
+            ("image/jpg", &jpeg, Some("image/jpeg")),
+            ("image/png", &jpeg, Some("image/jpeg")),
+            ("image/png", &encoded(b"GIF89a\x01\0\x01\0 a gif's body"), Some("image/gif")),
+            ("image/png", &encoded(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp")),
+            ("image/svg+xml", &encoded(b"<svg viewBox='0 0 1 1'/>"), None),
+            ("image/png", "not base64 at all", None),
+            ("image/png", "", None),
+        ] {
+            let converted = convert_messages(&[ConversationMessage::user_with_images(
+                "what is this?",
+                vec![(named.to_string(), data.to_string())],
+            )]);
+            match (&converted[0].content[0], sent) {
+                (InputContentBlock::Image { source, .. }, Some(kind)) => {
+                    assert_eq!((source.media_type.as_str(), source.data.as_str()), (kind, data), "{named}");
+                }
+                (InputContentBlock::Text { text, .. }, None) => assert!(text.contains(named), "{text}"),
+                (block, _) => panic!("{named}: {block:?}"),
+            }
         }
     }
 
@@ -2829,7 +2861,7 @@ mod tests {
                 "read_file",
                 "staged",
                 false,
-                vec![("image/png".to_string(), "QUJD".to_string())],
+                vec![("image/png".to_string(), "iVBORw0KGgo=".to_string())],
             ),
         ];
 

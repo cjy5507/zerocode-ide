@@ -1181,11 +1181,11 @@ fn load_submission_images(paths: &[PathBuf]) -> Result<Vec<(String, String)>, St
 }
 
 /// The media type a pasted image is sent under: what its first bytes say
-/// (`tools::sniff_image_mime`, the one the `read_image` tool uses), else what
+/// (`sniff_image_mime`, the one the `read_image` tool uses), else what
 /// its name says among the formats this build decodes, else PNG — the
 /// clipboard's own form, and what every attachment was labelled before.
 fn submission_image_media_type(path: &Path, bytes: &[u8]) -> &'static str {
-    tools::sniff_image_mime(bytes)
+    runtime::image_guard::sniff_image_mime(bytes)
         .or_else(|| {
             image::ImageFormat::from_path(path)
                 .ok()
