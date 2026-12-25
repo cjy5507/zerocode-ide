@@ -72,7 +72,7 @@ impl RemoteMcp {
         &self,
         tool_name: &str,
         input: serde_json::Value,
-    ) -> Result<String, runtime::ToolError> {
+    ) -> Result<runtime::ToolExecutionResult, runtime::ToolError> {
         let coordinates = ChannelCoordinates::read(&self.channel).map_err(|why| {
             runtime::ToolError::new(format!(
                 "the parent's channel file is gone, so MCP tool `{tool_name}` has nobody to answer it: {why}"
@@ -80,7 +80,7 @@ impl RemoteMcp {
         })?;
         let mut params = serde_json::json!({ "name": tool_name });
         params["input"] = input;
-        let answer = coordinates
+        let mut answer = coordinates
             .call(&self.method, params, self.timeout)
             .map_err(|error| {
                 runtime::ToolError::new(format!("MCP tool `{tool_name}` via the parent: {error}"))
@@ -97,7 +97,12 @@ impl RemoteMcp {
         {
             return Err(runtime::ToolError::new(content));
         }
-        Ok(content)
+        // An older parent names none.
+        let images = answer
+            .get_mut("images")
+            .and_then(|images| serde_json::from_value(images.take()).ok())
+            .unwrap_or_default();
+        Ok(runtime::ToolExecutionResult { text: content, surface: None, images })
     }
 }
 
@@ -153,7 +158,11 @@ mod tests {
         let remote = RemoteMcp::from_route(&a_route(Some(channel)), &limits).expect("remote");
         let answer = remote.dispatch("mcp__ctx7__query", serde_json::json!({}));
         served.join().unwrap();
-        assert_eq!(answer.expect("the parent answered"), "a slow page");
+        // An answer that names no pictures, as an older parent's, holds none.
+        assert_eq!(
+            answer.expect("the parent answered"),
+            runtime::ToolExecutionResult::from("a slow page".to_string())
+        );
     }
 
     /// The call is one `mcp.call` line on the parent's channel; the parent's
@@ -187,7 +196,8 @@ mod tests {
                     writer,
                     "{}",
                     serde_json::json!({"jsonrpc": "2.0", "id": request["id"],
-                        "result": {"name": request["params"]["name"], "content": content, "is_error": is_error}})
+                        "result": {"name": request["params"]["name"], "content": content,
+                            "images": [["image/png", "QUJD"]], "is_error": is_error}})
                 );
             }
             seen
@@ -196,7 +206,8 @@ mod tests {
         let answer = remote
             .dispatch("mcp__ctx7__query", serde_json::json!({"q": "tokio"}))
             .expect("the parent answered");
-        assert_eq!(answer, "docs for tokio");
+        assert_eq!(answer.text, "docs for tokio");
+        assert_eq!(answer.images, [("image/png".to_string(), "QUJD".to_string())]);
         let failed = remote
             .dispatch("mcp__nope", serde_json::json!({}))
             .expect_err("the parent's tool error is this side's error");

@@ -227,7 +227,7 @@ struct ComputerSight {
     marked_look: Mutex<Option<String>>,
     /// Whether this session was told once where web pages go, the first
     /// time it named the person's own browser as an app (t-106321).
-    work_browser_said: std::sync::atomic::AtomicBool,
+    work_browser_said: Arc<std::sync::atomic::AtomicBool>,
     viewer: String,
 }
 
@@ -241,7 +241,7 @@ impl ComputerSight {
             observation: Mutex::new(None),
             picture: Mutex::new(None),
             marked_look: Mutex::new(None),
-            work_browser_said: std::sync::atomic::AtomicBool::new(false),
+            work_browser_said: Arc::default(),
             viewer: format!("zo-{}-{n}", std::process::id()),
         }
     }
@@ -474,13 +474,10 @@ pub struct ToolContext {
     /// the concurrent-dispatch closure. `None` = unknown. Overwritten each
     /// turn (never accumulates).
     turn_agent_policy: Arc<Mutex<Option<TurnAgentPolicy>>>,
-    /// Out-of-band image staging for multimodal tool results. `read_image`
-    /// pushes `(media_type, base64)` here; the conversation loop drains it right
-    /// after the tool runs (via `ToolExecutor::take_pending_images`) and attaches
-    /// the images to that tool's result. Shared (`Arc`) so a cloned context drains
-    /// the same sink; single-threaded in practice — image tools stay off the
-    /// concurrency-safe path.
-    pub image_sink: Arc<Mutex<Vec<(String, String)>>>,
+    /// The pictures the running call stages for the model, each `(media_type,
+    /// base64)`. The dispatch gives every call a store of its own and hands
+    /// what it holds back with the call's result.
+    pub(crate) image_sink: Arc<Mutex<Vec<(String, String)>>>,
     /// Parent-session MCP passthrough for spawned sub-agents (see
     /// `crate::registry::McpPassthrough`). Shared `Arc<Mutex<…>>` like the
     /// model fields so the session host's one-time install (after MCP
@@ -705,6 +702,37 @@ impl ToolContext {
     /// picture it was just shown carried no numbers.
     pub fn set_computer_marked_look(&self, look: Option<&str>) {
         *self.computer.marked_look.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = look.map(str::to_string);
+    }
+
+    /// The last picture staged for this model.
+    pub(crate) fn computer_observation(&self) -> Option<ComputerObservation> {
+        self.computer.observation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// This context with a copy of the model's looks. What a call sees goes
+    /// there, and is the model's once [`Self::take_computer_looks`] has it.
+    pub(crate) fn with_own_computer_looks(&self) -> Self {
+        let mut own = self.clone();
+        own.computer = Arc::new(ComputerSight {
+            frame: Mutex::new(self.computer_frame()),
+            observation: Mutex::new(self.computer_observation()),
+            picture: Mutex::new(self.computer_picture()),
+            marked_look: Mutex::new(self.computer_marked_look()),
+            work_browser_said: Arc::clone(&self.computer.work_browser_said),
+            viewer: self.computer.viewer.clone(),
+        });
+        own
+    }
+
+    fn computer_picture(&self) -> Option<Arc<[u8]>> {
+        self.computer.picture.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The pictures of `call` go out with its result: its looks are the model's.
+    pub(crate) fn take_computer_looks(&self, call: &Self) {
+        *self.computer.frame.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = call.computer_frame();
+        self.set_computer_marked_look(call.computer_marked_look().as_deref());
+        self.set_computer_look(call.computer_observation(), call.computer_picture());
     }
 
     /// Create a new context with default (empty) registries.

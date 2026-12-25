@@ -125,7 +125,7 @@ pub struct RuntimeToolDefinition {
 /// Dispatch closure routing one named MCP tool call through the parent
 /// session's MCP runtime (error rendered as a display string).
 pub type McpPassthroughDispatchFn =
-    Arc<dyn Fn(&str, &Value) -> Result<String, String> + Send + Sync>;
+    Arc<dyn Fn(&str, &Value) -> Result<runtime::ToolExecutionResult, String> + Send + Sync>;
 
 /// Parent-session MCP access shared with spawned sub-agents.
 ///
@@ -188,7 +188,7 @@ impl McpPassthrough {
     }
 
     /// Dispatch one MCP tool call through the parent session's runtime.
-    pub(crate) fn dispatch(&self, tool_name: &str, input: &Value) -> Result<String, String> {
+    pub(crate) fn dispatch(&self, tool_name: &str, input: &Value) -> Result<runtime::ToolExecutionResult, String> {
         (self.dispatch)(tool_name, input)
     }
 

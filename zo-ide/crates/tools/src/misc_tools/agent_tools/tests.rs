@@ -1631,7 +1631,7 @@ fn a_custom_agent_whose_tool_list_names_nothing_gets_no_tool() {
             input_schema: serde_json::json!({"type": "object"}),
             required_permission: runtime::PermissionMode::Prompt,
         }],
-        std::sync::Arc::new(|_, _| Ok(String::new())),
+        std::sync::Arc::new(|_, _| Ok(String::new().into())),
     );
     let given = |definition: &str| {
         let agent = super::custom::parse_custom_agent("triage", definition).expect("parses");

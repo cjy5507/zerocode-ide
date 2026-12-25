@@ -194,7 +194,7 @@ pub fn inspection_shell_for_subagent(subagent_type: &str) -> bool {
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use aliases::permission_mode_from_plugin;
 pub(crate) use dispatch::{
-    epoch_seconds_now, execute_tool_with_context, from_value, maybe_enforce_permission_check,
+    epoch_seconds_now, from_value, maybe_enforce_permission_check,
     to_pretty_json,
 };
 pub(crate) use file_write_lease::{

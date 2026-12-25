@@ -104,7 +104,7 @@ fn dispatch_concurrent_tool_result(
         // A pane child's parent answers first (t-2513 §2.1): its MCP tools
         // are the parent's, and the parent's runtime is where they live.
         if let Some(remote) = remote_mcp {
-            return remote.dispatch(tool_name, value).map(runtime::ToolExecutionResult::from);
+            return remote.dispatch(tool_name, value);
         }
         let Some(mcp_state) = mcp_state else {
             return Err(runtime::ToolError::new(format!(
@@ -119,7 +119,7 @@ fn dispatch_concurrent_tool_result(
         // Same meta-tool handling as the serial CliToolExecutor path, so
         // `ListMcpResourcesTool` & friends don't hit `call_tool` and fail as
         // "unknown MCP tool" when dispatched concurrently.
-        state.dispatch_runtime_tool(tool_name, value, cancel).map(runtime::ToolExecutionResult::from)
+        state.dispatch_runtime_tool(tool_name, value, cancel)
     } else {
         tool_registry
             .execute_result(tool_name, &value)

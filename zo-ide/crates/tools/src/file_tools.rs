@@ -1577,12 +1577,13 @@ mod read_image_tests {
         let ctx = ToolContext::new();
         let picture = temp_file("read-image-file-path", PNG_1X1);
         for key in ["file_path", "path"] {
-            let out = crate::execute_tool(&ctx, "read_image", &serde_json::json!({ key: picture.to_string_lossy() }))
+            let input = serde_json::json!({ key: picture.to_string_lossy() });
+            let out = crate::dispatch::execute_tool_result_with_context(&ctx, None, "read_image", &input)
                 .unwrap_or_else(|error| panic!("{key}: {error}"));
-            let staged: serde_json::Value = serde_json::from_str(&out).expect("the staged envelope");
-            assert_eq!(staged["staged"], true, "{key}: {out}");
+            let staged: serde_json::Value = serde_json::from_str(&out.text).expect("the staged envelope");
+            assert_eq!(staged["staged"], true, "{key}: {}", out.text);
+            assert_eq!(out.images.len(), 1, "{key}: the picture is in the call's own result");
         }
-        assert_eq!(ctx.image_sink.lock().expect("image sink").len(), 2, "both pictures reached the model");
     }
 
     /// `Read` reads a file whatever it is. Pointed at a picture it stages the

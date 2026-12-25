@@ -318,6 +318,47 @@ async fn a_skill_that_names_an_effort_is_worked_at_it_until_its_turn_ends() {
     assert_eq!(efforts(&folded).await[..2], [of("low", &[]), of("low", &["max"])]);
 }
 
+/// Files asked for in one message are read side by side. A picture stands in
+/// the result of the call that opened it: beside a text file, beside another
+/// picture, and never in the result of a call that failed, where Claude
+/// refuses it.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_picture_stands_in_the_result_of_the_call_that_opened_it() {
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    let f = Fixture::new();
+    fs::write(f.cwd.join("notes.txt"), "a line of text\n").unwrap();
+    fs::write(f.cwd.join("first.gif"), GIF).unwrap();
+    fs::write(f.cwd.join("second.png"), PNG).unwrap();
+    let read = |name: &str| ("Read", json!({"file_path": f.cwd.join(name)}));
+    let calls = [read("missing.txt"), read("notes.txt"), read("first.gif"), read("second.png")];
+    let service = ScriptedAnthropicService::calls_at_once(&calls, "fixture answer").await.unwrap();
+    success(&f.run(&[OPTIONS, &["look at them"]].concat(), "", Some(&service)).await);
+
+    let request: Value = serde_json::from_str(&service.request_bodies().await[1]).unwrap();
+    let shown: Vec<(bool, Vec<Value>)> = request["messages"].as_array().unwrap().iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| {
+            let pictures = block["content"].as_array().into_iter().flatten().filter(|part| part["type"] == "image");
+            (block["is_error"] == true, pictures.map(|part| part["source"]["media_type"].clone()).collect())
+        })
+        .collect();
+    assert_eq!(shown, [
+        (true, vec![]),
+        (false, vec![]),
+        (false, vec![json!("image/gif")]),
+        (false, vec![json!("image/png")]),
+    ]);
+}
+
 /// `cat log | zo -p`: a pipe with no prompt beside it is one prompt, however
 /// many lines it has and whatever its first line opens with. One line that is
 /// a slash command is run; a script that opens with one, or that refuses a

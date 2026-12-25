@@ -44,11 +44,14 @@ pub type ConcurrentResultDispatchFn =
 pub struct ToolExecutionResult {
     pub text: String,
     pub surface: Option<SurfaceExecution>,
+    /// The pictures this call made, each `(media_type, base64)`. They stand in
+    /// its own result, whatever ran beside it.
+    pub images: Vec<(String, String)>,
 }
 
 impl From<String> for ToolExecutionResult {
     fn from(text: String) -> Self {
-        Self { text, surface: None }
+        Self { text, surface: None, images: Vec::new() }
     }
 }
 
@@ -217,15 +220,6 @@ pub trait ToolExecutor {
     fn declared_mode(&self, _tool_name: &str) -> Option<crate::PermissionMode> {
         None
     }
-
-    /// Out-of-band images (`media_type`, base64) staged by the most recent
-    /// [`Self::execute`] (e.g. by a `read_image` tool). The conversation loop
-    /// drains this right after a serial tool runs and attaches the images to
-    /// that tool's result. The default returns none, so text-only executors
-    /// (tests, `StaticToolExecutor`) need no change.
-    fn take_pending_images(&mut self) -> Vec<(String, String)> {
-        Vec::new()
-    }
 }
 
 type ToolHandler = Box<dyn FnMut(&str) -> Result<String, ToolError>>;
@@ -313,9 +307,6 @@ pub(super) fn is_concurrency_safe(tool_name: &str) -> bool {
             | "TaskOutput"
             | "ToolSearch"
             | "ListMcpResourcesTool"
-            // `ReadMcpResourceTool` can stage out-of-band images through the
-            // shared pending-image sink, so it must stay on the ordered path
-            // where image drains are attributed to the just-finished tool.
     )
 }
 

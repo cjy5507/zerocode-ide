@@ -12,7 +12,7 @@ use runtime::{ResolvedToolCall, ToolExecutionResult};
 use tools::GlobalToolRegistry;
 
 use crate::cli_args::{AllowedToolSet, DisallowedToolSet};
-use crate::session::{PendingMcpImages, RuntimeMcpState};
+use crate::session::RuntimeMcpState;
 
 const TOOL_INPUT_PREVIEW_CHARS: usize = 240;
 
@@ -33,7 +33,6 @@ pub(crate) struct CliToolExecutor {
     turn_allowed_tools: SharedTurnAllowedTools,
     tool_registry: GlobalToolRegistry,
     mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
-    mcp_pending_images: Option<PendingMcpImages>,
     /// A pane child's road to its PARENT's MCP runtime (t-2513 §2.1): the
     /// runtime tools it advertises are the parent's, and a call to one goes
     /// over the parent's channel instead of a local MCP state this process
@@ -48,16 +47,12 @@ impl CliToolExecutor {
         tool_registry: GlobalToolRegistry,
         mcp_state: Option<Arc<Mutex<RuntimeMcpState>>>,
     ) -> Self {
-        let mcp_pending_images = mcp_state
-            .as_ref()
-            .and_then(Self::pending_image_sink_from_state);
         Self {
             allowed_tools,
             disallowed_tools,
             turn_allowed_tools: Arc::new(Mutex::new(None)),
             tool_registry,
             mcp_state,
-            mcp_pending_images,
             remote_mcp: None,
         }
     }
@@ -87,32 +82,11 @@ impl CliToolExecutor {
         Arc::clone(&self.turn_allowed_tools)
     }
 
-    fn pending_image_sink_from_state(
-        state: &Arc<Mutex<RuntimeMcpState>>,
-    ) -> Option<PendingMcpImages> {
-        match state.try_lock() {
-            Ok(guard) => Some(guard.pending_image_sink()),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                Some(poisoned.into_inner().pending_image_sink())
-            }
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
-    }
-
-    fn mcp_pending_image_sink(&mut self) -> Option<PendingMcpImages> {
-        if self.mcp_pending_images.is_none() {
-            if let Some(mcp_state) = &self.mcp_state {
-                self.mcp_pending_images = Self::pending_image_sink_from_state(mcp_state);
-            }
-        }
-        self.mcp_pending_images.clone()
-    }
-
     fn execute_runtime_tool(
         &self,
         tool_name: &str,
         value: serde_json::Value,
-    ) -> Result<String, ToolError> {
+    ) -> Result<ToolExecutionResult, ToolError> {
         // A pane child's parent answers first (t-2513 §2.1) — see the field.
         if let Some(remote) = &self.remote_mcp {
             return remote.dispatch(tool_name, value);
@@ -304,38 +278,12 @@ impl ToolExecutor for CliToolExecutor {
         check_turn_allowed_tools(&self.turn_allowed_tools, tool_name)?;
         let value = parse_tool_input_json(tool_name, input)?;
         if self.tool_registry.has_runtime_tool(tool_name) {
-            self.execute_runtime_tool(tool_name, value).map(ToolExecutionResult::from)
+            self.execute_runtime_tool(tool_name, value)
         } else {
             self.tool_registry
                 .execute_result(tool_name, &value)
                 .map_err(ToolError::from)
         }
-    }
-
-    fn take_pending_images(&mut self) -> Vec<(String, String)> {
-        // Drain whatever the just-run tool (e.g. read_image) staged into the
-        // registry's shared ToolContext sink.
-        let mut images = {
-            let mut guard = self
-                .tool_registry
-                .context()
-                .image_sink
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *guard)
-        };
-        // MCP tool results stage their image content on a small sink mutex that
-        // is deliberately separate from the main RuntimeMcpState lock. Startup
-        // discovery can hold that main lock for slow MCP handshakes; draining
-        // images happens on the TUI turn future, so it must never wait for the
-        // discovery/manager mutex and freeze the render tick.
-        if let Some(mcp_pending_images) = self.mcp_pending_image_sink() {
-            let mut staged = mcp_pending_images
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            images.extend(std::mem::take(&mut *staged));
-        }
-        images
     }
 }
 
@@ -488,66 +436,6 @@ mod tests {
             let error = parse_tool_input_json("bash", payload).expect_err(payload).to_string();
             assert!(error.contains("the tool was not executed"), "{error}");
         }
-    }
-    #[test]
-    fn take_pending_images_does_not_wait_for_main_mcp_state_lock() {
-        let registry = GlobalToolRegistry::builtin();
-        {
-            let mut sink = registry
-                .context()
-                .image_sink
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            sink.push(("image/png".to_string(), "REGISTRY_IMAGE".to_string()));
-        }
-
-        let mcp_state = Arc::new(Mutex::new(RuntimeMcpState::empty()));
-        let mcp_sink = {
-            let state = mcp_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.pending_image_sink()
-        };
-        {
-            let mut sink = mcp_sink
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            sink.push(("image/jpeg".to_string(), "MCP_IMAGE".to_string()));
-        }
-
-        let mut executor =
-            CliToolExecutor::new(None, None, registry, Some(Arc::clone(&mcp_state)));
-        assert!(
-            executor.mcp_pending_images.is_some(),
-            "executor should cache the MCP image sink before background discovery can contend"
-        );
-
-        let main_lock = mcp_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            let first = ToolExecutor::take_pending_images(&mut executor);
-            let second = ToolExecutor::take_pending_images(&mut executor);
-            tx.send((first, second)).expect("send image drain result");
-        });
-
-        let outcome = rx.recv_timeout(Duration::from_secs(2));
-        drop(main_lock);
-        handle.join().expect("image drain thread should finish");
-        let (first, second) = outcome.expect(
-            "take_pending_images must not wait for the main RuntimeMcpState lock held by MCP discovery",
-        );
-
-        assert_eq!(
-            first,
-            vec![
-                ("image/png".to_string(), "REGISTRY_IMAGE".to_string()),
-                ("image/jpeg".to_string(), "MCP_IMAGE".to_string()),
-            ],
-            "registry and MCP images drain together without touching the main MCP lock"
-        );
-        assert!(second.is_empty(), "staged images drain exactly once");
     }
 
     #[test]

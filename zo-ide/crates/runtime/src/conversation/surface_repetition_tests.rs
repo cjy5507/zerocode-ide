@@ -184,6 +184,7 @@ fn computer(action: &str, window: u64, revision: u64, effect: SurfaceEffect) -> 
         input: input.to_string(),
         result: Ok(ToolExecutionResult {
             text: "host result".to_string(),
+            images: Vec::new(),
             surface: Some(SurfaceExecution {
                 surface_id: format!("fixture-host/computer/{window}/lease-a"),
                 state_revision: revision,
@@ -420,6 +421,7 @@ fn browser_control_revision_spelling_cannot_buy_unchanged_observations() {
             .unwrap(),
             result: Ok(ToolExecutionResult {
                 text: "same owned browser page".into(),
+                images: Vec::new(),
                 surface: Some(SurfaceExecution {
                     surface_id: "fixture-host/browser-1/interval-7".into(),
                     state_revision: 0,
@@ -757,6 +759,7 @@ fn malformed_surface_evidence_cannot_forgive_armed_observations() {
                 .to_string(),
             result: Ok(ToolExecutionResult {
                 text: "invalid host metadata".to_string(),
+                images: Vec::new(),
                 surface: Some(invalid),
             }),
         };
@@ -999,6 +1002,7 @@ async fn reversed_wave_completions_keep_each_surfaces_evidence() {
                 input: json!({"path":"fixture-a.rs"}).to_string(),
                 result: Ok(ToolExecutionResult {
                     text: "surface a".to_string(),
+                    images: Vec::new(),
                     surface: Some(SurfaceExecution {
                         surface_id: "fixture-host/surface-a/lease-a".to_string(),
                         state_revision: revision,
@@ -1011,6 +1015,7 @@ async fn reversed_wave_completions_keep_each_surfaces_evidence() {
                 input: json!({"path":"fixture-b.rs"}).to_string(),
                 result: Ok(ToolExecutionResult {
                     text: "surface b".to_string(),
+                    images: Vec::new(),
                     surface: Some(SurfaceExecution {
                         surface_id: "fixture-host/surface-b/lease-a".to_string(),
                         state_revision: 1,
@@ -1422,7 +1427,7 @@ fn alternating_unchanged_browser_views_each_stop_at_exactly_three_reads() {
             let mut argv = vec!["read", "browser-1"];
             if let Some(selector) = selector { argv.push(selector); }
             calls.push(PlannedCall { name:"zerocode-browser".into(), input:serde_json::to_string(&argv).unwrap(),
-                result:Ok(ToolExecutionResult { text:"unchanged view".into(), surface:Some(SurfaceExecution {
+                result:Ok(ToolExecutionResult { text:"unchanged view".into(), images:Vec::new(), surface:Some(SurfaceExecution {
                     surface_id:"fixture-browser-surface".into(), state_revision:0, effect:SurfaceEffect::Observation,
                 }) }) });
         }
@@ -1442,7 +1447,7 @@ fn alternating_unchanged_browser_views_each_stop_at_exactly_three_reads() {
 fn a_first_seen_browser_selector_spelling_cannot_run_past_an_attended_limit() {
     let calls = (0..9).map(|index| PlannedCall { name:"zerocode-browser".into(),
         input:serde_json::to_string(&["read".to_string(), "browser-1".into(), format!("{}h1{}", " ".repeat(index), " ".repeat(index))]).unwrap(),
-        result:Ok(ToolExecutionResult { text:"same heading".into(), surface:Some(SurfaceExecution {
+        result:Ok(ToolExecutionResult { text:"same heading".into(), images:Vec::new(), surface:Some(SurfaceExecution {
             surface_id:"fixture-browser-surface".into(), state_revision:0, effect:SurfaceEffect::Observation,
         }) }),
     }).collect();
@@ -1522,6 +1527,7 @@ fn review_browser_call(command: &str, description: &str, effect: Option<SurfaceE
         input: json!({"command":command, "description":description}).to_string(),
         result: Ok(ToolExecutionResult {
             text: "fixture browser result".into(),
+            images: Vec::new(),
             surface: effect.map(|effect| SurfaceExecution {
                 surface_id: "review-browser-surface".into(), state_revision: 0, effect,
             }),

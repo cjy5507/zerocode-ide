@@ -100,7 +100,7 @@ impl BrowserExecution {
         )?;
         let (output, surface) = runtime::replace_bash_transport_output(output);
         let text = serde_json::to_string_pretty(&output)?;
-        Ok(ToolExecutionResult { text, surface })
+        Ok(ToolExecutionResult { text, surface, images: Vec::new() })
     }
 }
 

@@ -159,7 +159,8 @@ pub type ChildFanout = Arc<dyn Fn(&serde_json::Value) + Send + Sync>;
 /// session's MCP runtime (the same dispatch the inline passthrough uses), or
 /// an error rendered as text. Installed by the session host; absent when the
 /// session has no MCP servers, in which case the method fails by name.
-pub type McpBridge = Arc<dyn Fn(&str, &serde_json::Value) -> Result<String, String> + Send + Sync>;
+pub type McpBridge =
+    Arc<dyn Fn(&str, &serde_json::Value) -> Result<runtime::ToolExecutionResult, String> + Send + Sync>;
 
 /// The helpers a `helper.stop` may name: the registry that lists them and the
 /// session id their manifests are stamped with (t-16031). The front-end that

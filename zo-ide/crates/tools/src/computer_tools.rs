@@ -3120,7 +3120,24 @@ pub(crate) fn run_computer(input: &Value, ctx: &ToolContext, road: &ComputerRoad
 }
 
 pub(crate) fn run_computer_execution(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> Result<ToolExecutionResult, ToolError> {
-    super::computer_tally::run(input, ctx, || work_browser_first(input, ctx).unwrap_or_else(|| run_computer_inner(input, ctx, road)))
+    let stop = ctx.turn_stop();
+    let pictures = || ctx.image_sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+    let (before, seen, own) = (pictures(), ctx.computer_observation(), ctx.with_own_computer_looks());
+    let result = super::computer_tally::run(input, &own, || work_browser_first(input, &own).unwrap_or_else(|| run_computer_inner(input, &own, road)));
+    if ctx.computer_observation() != seen {
+        // A stopped turn does not wait for its call: the next one has looked since.
+        return result;
+    }
+    // The pictures this call took go out with its result: an error holds none,
+    // and a stopped turn throws the whole result away.
+    if result.is_ok() && check_turn(stop.as_ref()).is_ok() {
+        ctx.take_computer_looks(&own);
+    } else if pictures() > before || own.computer_observation().is_none() {
+        // The window takes those looks for seen and answers the next one
+        // "unchanged", without a picture: none counts as the last one shown.
+        ctx.set_computer_observation(None);
+    }
+    result
 }
 
 fn run_computer_inner(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> Result<ToolExecutionResult, ToolError> {
@@ -3229,7 +3246,7 @@ fn run_computer_inner(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> 
     });
     Beside { repicked, handoff_named_a_window, stood_by, shot_window }.said_in(&mut said);
     let text = to_pretty_json(said)?;
-    Ok(ToolExecutionResult { text, surface })
+    Ok(ToolExecutionResult { text, surface, images: Vec::new() })
 }
 
 /// What one act's answer says beside the window's own result.
@@ -5980,9 +5997,9 @@ title=''
 target=''
 [ -n "$window" ] && target=',"window":{"id":'"$window""$title"'},"fixture":"unrelated-window-fixture"'
 [ -f '@DIR@/delay-'"$verb"'.'"$asked" ] && sleep "$(cat '@DIR@/delay-'"$verb"'.'"$asked")"
-if [ "$verb" = find ] && [ -f '@DIR@/hold-find' ]; then
-  touch '@DIR@/find-pending'
-  while [ -f '@DIR@/hold-find' ]; do sleep 0.01; done
+if [ -f '@DIR@/hold-'"$verb" ]; then
+  touch '@DIR@/'"$verb"'-pending'
+  while [ -f '@DIR@/hold-'"$verb" ]; do sleep 0.01; done
 fi
 [ -f '@DIR@/reply-'"$verb"'.'"$asked" ] && { cat '@DIR@/reply-'"$verb"'.'"$asked"; echo; exit 0; }
 [ -f '@DIR@/reply-'"$verb" ] && { cat '@DIR@/reply-'"$verb"; echo; exit 0; }
@@ -6035,6 +6052,30 @@ printf '%s
     #[cfg(unix)]
     fn staged(ctx: &ToolContext) -> usize {
         ctx.image_sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+
+    /// `call`, whose turn is stopped while the window holds its `verb`: nobody
+    /// reads what it says. `meanwhile` runs before the window answers.
+    #[cfg(unix)]
+    fn left_running<T>(verb: &str, call: &Value, (ctx, road): (&ToolContext, &ComputerRoad), dir: &Path, meanwhile: impl FnOnce() -> T) -> T {
+        let (gate, pending) = (dir.join(format!("hold-{verb}")), dir.join(format!("{verb}-pending")));
+        std::fs::write(&gate, "").unwrap();
+        let stop = runtime::HookAbortSignal::new();
+        ctx.set_turn_stop(Some(stop.clone()));
+        let its_own = ctx.clone();
+        std::thread::scope(|scope| {
+            let left = scope.spawn(move || run_computer(call, &its_own, road));
+            let start = Instant::now();
+            while !pending.exists() && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop.abort();
+            ctx.set_turn_stop(None);
+            let met = meanwhile();
+            std::fs::remove_file(&gate).unwrap();
+            left.join().unwrap().expect("the window answered");
+            met
+        })
     }
 
     /// The desktop list a shim answers: two windows of Notes, one of Mail.
@@ -6171,6 +6212,76 @@ printf '%s
         }
         assert_eq!(calls(dir.path()), ["observe", "observe"], "neither a click nor a batch was sent");
         assert_eq!(ctx.computer_frame(), None);
+    }
+
+    /// A call looks at the window it names before it looks for words in it. When
+    /// it is then refused, or its turn is stopped, that picture goes nowhere:
+    /// the next point is still read in the picture the model holds, and the
+    /// window it has not seen is shown to it although nothing changed there.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_whose_picture_never_reaches_the_model_leaves_no_look_behind() {
+        for stopped in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path();
+            let (road, changed) = fake_shim(path);
+            let ctx = crate::tests::tool_context_outside_cwd_windows();
+            let held = half((400.0, 200.0));
+            ctx.set_computer_frame(held);
+            ctx.set_computer_marked_look(Some("9.4"));
+            let find = json!({ "action": "find", "app": "Mail", "text": "Save" });
+            if stopped {
+                left_running("find", &find, (&ctx, &road), path, || ());
+            } else {
+                let refused = json!({ "ok": false, "error": { "code": "element_not_found", "message": "nothing reads that" } });
+                std::fs::write(path.join("reply-find"), refused.to_string()).unwrap();
+                run_computer(&find, &ctx, &road).expect_err("nothing reads that");
+            }
+            assert_eq!(calls(path), ["observe", "find"], "it looked first");
+            assert_eq!(ctx.computer_frame(), Some(held), "stopped={stopped}");
+            assert_eq!(ctx.computer_marked_look().as_deref(), Some("9.4"), "stopped={stopped}");
+            std::fs::write(&changed, "[]").unwrap();
+            run_computer(&json!({ "action": "observe", "app": "Mail" }), &ctx, &road).unwrap();
+            assert_eq!(staged(&ctx), 2, "stopped={stopped}: the unseen window is shown");
+        }
+    }
+
+    /// The model saw the window and pressed in it, and the turn was stopped
+    /// before the picture after the press came: the next look shows it.
+    #[cfg(unix)]
+    #[test]
+    fn what_the_press_of_a_stopped_turn_changed_is_shown_by_the_next_look() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        let (road, changed) = fake_shim(path);
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        let observe = json!({ "action": "observe", "app": "Mail" });
+        run_computer(&observe, &ctx, &road).unwrap();
+        left_running("click", &json!({ "action": "left_click", "app": "Mail", "label": "Save" }), (&ctx, &road), path, || ());
+        assert_eq!(calls(path), ["observe", "click", "observe"], "it looked after the press");
+        std::fs::write(&changed, "[]").unwrap();
+        run_computer(&observe, &ctx, &road).unwrap();
+        assert_eq!(staged(&ctx), 3, "the window says nothing changed since a look the model never saw");
+    }
+
+    /// A stopped turn does not wait for its call, which may end when the next
+    /// turn has looked: a point is read in the picture the model holds now.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_left_by_a_stopped_turn_leaves_the_look_of_the_next_turn() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        let (road, _) = fake_shim(path);
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        ctx.set_computer_frame(half((400.0, 200.0)));
+        ctx.set_computer_marked_look(Some("9.4"));
+        let find = json!({ "action": "find", "app": "Mail", "text": "Save" });
+        left_running("find", &find, (&ctx, &road), path, || run_computer(&json!({ "action": "observe", "app": "Notes" }), &ctx, &road))
+            .expect("the look of the next turn");
+        assert_eq!(calls(path), ["observe", "find", "observe"], "it came while the window held the call");
+        assert_eq!(ctx.computer_frame(), Some(half((0.0, 0.0))));
+        assert_eq!(ctx.computer_marked_look(), None, "the picture it holds has no numbers");
+        assert_eq!(ctx.computer_observed_target().map(|target| target.app).as_deref(), Some("Notes"));
     }
 
     #[test]

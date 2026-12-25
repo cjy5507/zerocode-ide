@@ -146,6 +146,9 @@ enum Script {
         strict_sequence: bool,
         first_reply: Option<Arc<Notify>>,
     },
+    /// Every one of `calls` in ONE assistant message, then `final_text`.
+    #[allow(dead_code)] // cli_automation only; the module is shared by every e2e binary.
+    CallsAtOnce { calls: Vec<(String, String)>, final_text: String },
     /// `files` written with `write_file` and, after them, one `bash` running
     /// `command` — all announced in ONE assistant message, the batch shape
     /// whose `bash` announce used to close the running writes as failed —
@@ -259,6 +262,8 @@ impl Script {
                 })
             }
             Self::ToolCalls { final_text, .. } => text_sse("msg_tool_calls_final", final_text),
+            Self::CallsAtOnce { calls, .. } if request_index == 0 => calls_at_once_sse(calls),
+            Self::CallsAtOnce { final_text, .. } => text_sse("msg_calls_at_once_final", final_text),
             Self::WritesThenBash { files, command, .. } if request_index == 0 => {
                 writes_then_bash_sse(files, command.as_deref())
             }
@@ -685,6 +690,14 @@ impl ScriptedAnthropicService {
         final_text: impl Into<String>,
     ) -> io::Result<Self> {
         Self::spawn_tool_calls(calls, final_text, false, None).await
+    }
+
+    /// Every one of `calls` in one message (their ids `toolu_at_once_<index>`),
+    /// then `final_text`.
+    #[allow(dead_code)] // cli_automation only; the module is shared by every e2e binary.
+    pub async fn calls_at_once(calls: &[(&str, Value)], final_text: impl Into<String>) -> io::Result<Self> {
+        let calls = calls.iter().map(|(name, input)| ((*name).to_string(), input.to_string())).collect();
+        Self::spawn(Script::CallsAtOnce { calls, final_text: final_text.into() }).await
     }
 
     /// Like [`Self::tool_calls`], and also refuses any request whose paired
@@ -1364,6 +1377,16 @@ fn writes_then_bash_sse(files: &[(String, String)], command: Option<&str>) -> St
         if let Some(command) = command {
             let input = json!({"command": command, "timeout": 10_000}).to_string();
             append_tool_use(body, files.len(), "toolu_bash_after_writes", "bash", &input);
+        }
+    })
+}
+
+/// One assistant message with every one of `calls`: see
+/// [`Script::CallsAtOnce`].
+fn calls_at_once_sse(calls: &[(String, String)]) -> String {
+    tool_message_sse("msg_calls_at_once", |body| {
+        for (index, (name, input)) in calls.iter().enumerate() {
+            append_tool_use(body, index, &format!("toolu_at_once_{index}"), name, input);
         }
     })
 }

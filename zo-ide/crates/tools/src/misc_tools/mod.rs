@@ -115,7 +115,7 @@ use super::{
 };
 use runtime::subagent_panes::{AgeRule, SteerReceipt};
 
-use super::{execute_tool_with_context, from_value, maybe_enforce_permission_check};
+use super::{from_value, maybe_enforce_permission_check};
 
 // --- Input structs (remaining in misc_tools) ---
 
