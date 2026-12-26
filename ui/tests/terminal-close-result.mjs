@@ -115,9 +115,9 @@ export async function testTerminalCloseResult(browser, origin, ok) {
     ok("a tab's panes leave side by side", closing.asked === 2 && closing.closed, JSON.stringify(closing));
   } finally { await both.page.close(); }
 
-  const pressed = await scene(browser, origin, false);
+  const presses = await scene(browser, origin, false);
   try {
-    const run = await pressed.page.evaluate(async () => {
+    const run = await presses.page.evaluate(async () => {
       const calls = [];
       const answers = [];
       window.__ANSWER__.close_term = ({ term }) => (calls.push(term), new Promise((done) => answers.push(done)));
@@ -135,8 +135,8 @@ export async function testTerminalCloseResult(browser, origin, ok) {
     });
     ok("three presses in a row close three tabs while their programs are still leaving",
       run.waiting === 3 && run.left === 0 && `${[...run.calls].sort()}` === `${[...run.opened].sort()}`, JSON.stringify(run));
-    ok("a run of closes has no unhandled script error", pressed.faults.length === 0, pressed.faults.join("\n"));
-  } finally { await pressed.page.close(); }
+    ok("a run of closes has no unhandled script error", presses.faults.length === 0, presses.faults.join("\n"));
+  } finally { await presses.page.close(); }
 
   const pending = await scene(browser, origin, false);
   try {
