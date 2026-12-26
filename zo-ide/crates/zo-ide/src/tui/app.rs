@@ -5769,14 +5769,19 @@ impl Ui {
     }
 
     /// How this turn ended, now. What it leaves running is what the running
-    /// list under the composer shows (t-165470).
+    /// list under the composer shows (t-165470), its helpers looked at again.
     fn turn_ended(&self, elapsed_seconds: u64, kind: TurnEndKind) -> TurnEnded {
         let rows = self.live_footer_tasks();
         let shells = rows.iter().filter(|row| matches!(row.kind, view::LiveTaskKind::Shell)).count();
+        let agents = crate::session::subagent_progress::still_working(
+            &self.registry,
+            &self.session_id,
+            &self.subagent_progress,
+        );
         let done_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        TurnEnded { kind, elapsed_seconds, done_at, running: (shells, rows.len() - shells) }
+        TurnEnded { kind, elapsed_seconds, done_at, running: (shells, agents) }
     }
 
     /// The line this turn ends on, carrying `actions` when the conversation

@@ -168,6 +168,30 @@ pub(crate) fn background_tasks_for_session(
         .collect()
 }
 
+/// How many of `rows` have a helper that works now. The rows are as old as the
+/// last look, up to a second, and a stop ends helpers at once.
+pub(crate) fn still_working(
+    registry: &AgentRegistry,
+    parent_session_id: &str,
+    rows: &[SubagentProgress],
+) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    let now = scan_rows(
+        Rows::Pane,
+        registry,
+        parent_session_id,
+        epoch_seconds_now(),
+        None,
+        &mut ManifestCache::shared(),
+        SystemTime::now(),
+    );
+    rows.iter()
+        .filter(|row| now.iter().any(|at_work| at_work.agent_id == row.agent_id))
+        .count()
+}
+
 /// Owns the poller task and its latest-value channel for one foreground turn.
 pub(crate) struct SubagentProgressWatcher {
     receiver: watch::Receiver<RosterSnapshot>,
@@ -643,7 +667,8 @@ fn scan_registry(
     )
 }
 
-/// [`scan_registry`], for whoever `rows` names.
+/// [`scan_registry`], for whoever `rows` names. A helper that was told to stop
+/// is no row, though its record still says `running`.
 fn scan_rows(
     rows: Rows,
     registry: &AgentRegistry,
@@ -673,6 +698,7 @@ fn scan_rows(
             || (ledger && rows == Rows::Window)
             || manifest.subagent_type.as_deref() == Some("classifier")
             || manifest.parent_session_id.as_deref() != Some(parent_session_id)
+            || tools::agent_was_told_to_stop(&manifest.agent_id)
         {
             continue;
         }
@@ -968,8 +994,9 @@ mod tests {
     use tools::AgentRegistry;
 
     use super::{
-        background_tasks_for_session, epoch_seconds_now, scan_registry, scan_store, ManifestCache,
-        Pulse, SubagentProgress, SubagentProgressWatcher, NO_NEW_OUTPUT_AFTER,
+        background_tasks_for_session, epoch_seconds_now, scan_registry, scan_rows, scan_store,
+        still_working, ManifestCache, Pulse, Rows, SubagentProgress, SubagentProgressWatcher,
+        NO_NEW_OUTPUT_AFTER,
     };
 
     /// One line of a zo session transcript, as the session writes it.
@@ -992,6 +1019,30 @@ mod tests {
         let rows = scan_store(root.path(), "session-ledger", 200, None);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].agent_id, "agent-native");
+    }
+
+    /// Rows are counted by what their helpers do now: one that ended since the
+    /// last look is left out, and a worker of the window's ledger counts.
+    #[test]
+    fn a_helper_that_ended_since_the_last_look_is_not_still_working() {
+        let store = tempfile::tempdir().expect("store");
+        let write = |id: &str, status: &str, execution: &str| {
+            let manifest = json!({
+                "agentId": id, "name": id, "parentSessionId": "session-a",
+                "status": status, "execution": execution, "startedAt": "100"
+            });
+            fs::write(store.path().join(format!("{id}.json")), manifest.to_string()).expect("manifest");
+        };
+        write("agent-at-work", "running", "inline");
+        write("agent-ledger", "running", "ledger");
+        write("agent-over", "running", "inline");
+        let registry = AgentRegistry::at_root_for_tests("session-a", store.path());
+        let cache = &mut ManifestCache::default();
+        let rows = scan_rows(Rows::Pane, &registry, "session-a", 200, None, cache, SystemTime::now());
+
+        write("agent-over", "stopped", "inline");
+
+        assert_eq!((rows.len(), still_working(&registry, "session-a", &rows)), (3, 2));
     }
 
     /// A helper running in a pane of its own writes no progress into its

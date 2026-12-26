@@ -5041,48 +5041,80 @@ async fn e2e_esc_on_a_blocking_agent_call_keeps_the_helper_working_and_its_resul
     );
 }
 
+/// How many helpers [`errands_at_work`] has.
+const ERRANDS: usize = 6;
+
+/// A session whose turn waits for six helpers a skill brought, each in its one
+/// call of `tool`.
+async fn errands_at_work(layout: &Layout, tool: &str) -> (e2e::measure::MeasureService, StopSession) {
+    let skill = layout.cwd.join(".zo/skills/errands");
+    fs::create_dir_all(&skill).expect("the skill's folder");
+    let errand = format!("---\ndescription: One errand\ntools: {tool}\n---\nRun it.\n");
+    for (file, text) in [
+        ("SKILL.md", "---\nname: errands\ndescription: Errands\n---\nRun them.\n"),
+        ("errand.agent.md", errand.as_str()),
+    ] {
+        fs::write(skill.join(file), text).expect("the skill");
+    }
+    let service = e2e::measure::MeasureService::start(e2e::measure::Plan {
+        children: ERRANDS,
+        child_kind: "errand",
+        child_sleep_secs: 20,
+        ..e2e::measure::Plan::default()
+    })
+    .await
+    .expect("start the errands' provider");
+    let mut session = stop_session(layout, service.base_url()).await;
+    session.run.send(b"R23_SPAWN delegate the errands\r").expect("send the errands");
+    let asked = Instant::now();
+    while helper_requests(&service.recorded().await, "R23_SLEEP") < ERRANDS {
+        assert!(asked.elapsed() < TEST_TIMEOUT, "the six helpers never worked at once");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The list of running helpers is looked at once a second: by now it names them.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    (service, session)
+}
+
+/// Esc, and the turn it ends says it left nothing running: on the row it ends
+/// on, and in the frame by which the window would hold the pane at work.
+async fn esc_leaves_nothing_running(session: &mut StopSession, service: &e2e::measure::MeasureService) {
+    session.run.send(b"\x1b").expect("Esc while they work");
+    session.run.wait_for_history_row(strings::TURN_STOPPED_IN, TEST_TIMEOUT);
+    let left = wait_for_state("the end of the stopped turn", TEST_TIMEOUT, session, service, || {
+        let frames = session.frames.lock().unwrap();
+        let end = frames.iter().find(|frame| frame["type"] == "turn" && frame["outcome"] == "cancelled")?;
+        Some(end["background"].clone())
+    })
+    .await;
+    let row = history_rows_raw(&session.run.snapshot_output())
+        .iter()
+        .map(|row| String::from_utf8_lossy(row).into_owned())
+        .find(|row| row.contains(strings::TURN_STOPPED_IN))
+        .expect("the row the turn ends on");
+    assert!(!row.contains(strings::STILL_RUNNING), "{row}");
+    assert!(left.is_null(), "the window hears of {left} still at work");
+}
+
 /// Esc on the helpers a skill brought. They do what the conversation would have
 /// done itself, so the one key ends all six, and none of their results opens a
 /// turn later. Any other helper goes on: the test above.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_esc_ends_every_helper_a_skill_brought_and_no_result_opens_a_turn() {
-    let plan = e2e::measure::Plan {
-        children: 6,
-        child_kind: "errand",
-        child_sleep_secs: 20,
-        ..e2e::measure::Plan::default()
-    };
     let layout = Layout::new();
-    let skill = layout.cwd.join(".zo/skills/errands");
-    fs::create_dir_all(&skill).expect("the skill's folder");
-    for (file, text) in [
-        ("SKILL.md", "---\nname: errands\ndescription: Errands\n---\nRun them.\n"),
-        ("errand.agent.md", "---\ndescription: One errand\ntools: Bash\n---\nRun it.\n"),
-    ] {
-        fs::write(skill.join(file), text).expect("the skill");
-    }
-    let service = e2e::measure::MeasureService::start(plan)
-        .await
-        .expect("start the errands' provider");
-    let mut run = pty(&layout, service.base_url(), &interactive_args());
-    let ready = run.wait_for(READY, TEST_TIMEOUT);
-    run.send(b"R23_SPAWN delegate the errands\r").expect("send the errands");
-    let asked = Instant::now();
-    while helper_requests(&service.recorded().await, "R23_SLEEP") < plan.children {
-        assert!(asked.elapsed() < TEST_TIMEOUT, "the six helpers never worked at once");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    let (service, mut session) = errands_at_work(&layout, "Bash").await;
 
-    run.send(b"\x1b").expect("Esc while they work");
-    let stopped = run.wait_for_after("interrupted", ready, TEST_TIMEOUT);
+    esc_leaves_nothing_running(&mut session, &service).await;
+    let stopped = session.run.output_len();
     // Esc ends the command each was in, so one that went on would ask at once.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    run.send(b"what now?\r").expect("the person's next words");
-    run.wait_for_after(e2e::measure::TURN_SETTLED, stopped, TEST_TIMEOUT);
+    session.run.send(b"what now?\r").expect("the person's next words");
+    session.run.wait_for_after(e2e::measure::TURN_SETTLED, stopped, TEST_TIMEOUT);
     let recorded = service.recorded().await;
-    let _ = run.finish();
+    let _ = session.run.finish();
+    session.watcher.abort();
 
-    assert_eq!(helper_requests(&recorded, "R23_SLEEP"), plan.children, "a helper went on after Esc");
+    assert_eq!(helper_requests(&recorded, "R23_SLEEP"), ERRANDS, "a helper went on after Esc");
     let conversation = recorded
         .iter()
         .rev()
@@ -5094,6 +5126,20 @@ async fn e2e_esc_ends_every_helper_a_skill_brought_and_no_result_opens_a_turn() 
         !conversation.contains(e2e::measure::HELPER_NOTICE_HEAD),
         "a helper's result opened a turn of its own: {conversation}"
     );
+}
+
+/// A helper that was told to stop and is still in its last program is no work
+/// the turn left, though its record says `running` until the program is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_stopped_turn_does_not_count_helpers_that_are_in_their_last_program() {
+    let layout = Layout::new();
+    let (service, mut session) = errands_at_work(&layout, "REPL").await;
+
+    esc_leaves_nothing_running(&mut session, &service).await;
+
+    fs::write(layout.cwd.join(e2e::measure::PROGRAMS_OVER), "").expect("end the programs");
+    let _ = session.run.finish();
+    session.watcher.abort();
 }
 
 /// The channel method the window stops ONE helper by id with (t-16031), as zo's

@@ -2966,6 +2966,21 @@ pub fn agent_worker_is_live(agent_id: &str) -> bool {
         .is_ok_and(|signals| signals.keys().any(|(id, _)| id == agent_id))
 }
 
+/// Whether every run of `agent_id` that still stands in this process was told
+/// to stop. Such a run begins nothing more, but its record says `running` until
+/// the call it is in has come back.
+#[must_use]
+pub fn agent_was_told_to_stop(agent_id: &str) -> bool {
+    agent_cancel_signals().lock().is_ok_and(|signals| {
+        let mut runs = signals
+            .iter()
+            .filter(|((id, _), _)| id == agent_id)
+            .map(|(_, signal)| signal.is_aborted())
+            .peekable();
+        runs.peek().is_some() && runs.all(|stopped| stopped)
+    })
+}
+
 /// Whether the worker for *this exact* `(agent_id, generation)` is still live.
 ///
 /// The registry keys each generation separately, so a same-id resume coexists
@@ -3337,7 +3352,7 @@ mod agent_manifest_tests {
     };
     use super::{
         abort_agent_cancel_signal, abort_and_unregister_agent_cancel_signal, agent_live_brief,
-        cancel_and_salvage_agent_in, clear_background_agent, display_agent_label,
+        agent_was_told_to_stop, cancel_and_salvage_agent_in, clear_background_agent, display_agent_label,
         ensure_agent_store_writable, execute_agent_with_spawn_and_parent_model_and_hooks,
         is_background_agent, make_agent_id,
         persist_agent_terminal_state_with_history, record_current_tool,
@@ -3363,6 +3378,24 @@ mod agent_manifest_tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// A helper is one that was told to stop while every run of it here was. A
+    /// run that took over from it works, and one that has ended is no run.
+    #[test]
+    fn a_helper_was_told_to_stop_only_while_each_run_of_it_here_was() {
+        let id = "agent-told-to-stop";
+        register_agent_cancel_signal(id.to_string(), 1, runtime::HookAbortSignal::new());
+        let before = agent_was_told_to_stop(id);
+        assert!(abort_agent_cancel_signal(id, 1));
+        let told = agent_was_told_to_stop(id);
+        register_agent_cancel_signal(id.to_string(), 2, runtime::HookAbortSignal::new());
+        let taken_over = agent_was_told_to_stop(id);
+        unregister_agent_cancel_signal(id, 2);
+        unregister_agent_cancel_signal(id, 1);
+        let ended = agent_was_told_to_stop(id);
+
+        assert_eq!([before, told, taken_over, ended], [false, true, false, false]);
     }
 
     fn write_agent_for_stop_test(
