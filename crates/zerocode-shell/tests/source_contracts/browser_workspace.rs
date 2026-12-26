@@ -230,7 +230,7 @@ fn managed_popups_use_one_deferred_backend_route_with_the_captured_revision() {
 
     // A closed browser's cut download has no last word from CEF.
     let before_close = block_after(CEF, "fn on_before_close(");
-    assert!(before_close.contains(".downloads.borrow_mut().drain()"));
+    assert!(before_close.contains("std::mem::take(&mut *held(&self.inner.downloads))"));
     assert!(before_close.contains("state: \"failed\""));
 
     // The popup keeps the opener's guard on its own handler.
