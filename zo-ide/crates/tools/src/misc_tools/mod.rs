@@ -1230,7 +1230,7 @@ pub(crate) fn run_spawn_multi_agent(
                 }
             }
             if collect.stopped() {
-                errors.push(json!({"index": idx, "error": "the turn stopped before this agent was spawned"}));
+                errors.push(json!({"index": idx, "error": agent_tools::TURN_STOPPED_FIRST}));
                 continue;
             }
             let prompt = agent_val

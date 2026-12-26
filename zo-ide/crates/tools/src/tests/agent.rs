@@ -615,6 +615,7 @@ fn what_a_session_hands_on_reaches_the_job() {
         agent_rules: false,
         disabled_tools: ["WebSearch".to_string()].into(),
         skill_effort: None,
+        ends_with: None,
     };
     let captured = Arc::new(Mutex::new(None::<AgentJob>));
     let captured_for_spawn = Arc::clone(&captured);

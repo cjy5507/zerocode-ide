@@ -1354,6 +1354,18 @@ fn ensure_agent_store_writable(output_dir: &std::path::Path) -> Result<(), ToolE
     }
 }
 
+/// What a call is told whose turn stopped before its helper was started.
+pub(super) const TURN_STOPPED_FIRST: &str = "the turn stopped before this agent was spawned";
+
+/// A helper that would end with a turn that has stopped is not started: a
+/// worker of the window's ledger opens its pane before it hears a stop.
+fn refuse_after_the_turn(handed_on: Option<&HandedOn>) -> Result<(), ToolError> {
+    if handed_on.is_some_and(HandedOn::turn_stopped) {
+        return Err(ToolError::Execution(TURN_STOPPED_FIRST.to_string()));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)] // single spawn→wait→report pipeline kept in execution order
 pub(crate) fn execute_agent_with_spawn_and_parent_model_and_hooks<F>(
     mut input: AgentInput,
@@ -1372,6 +1384,7 @@ where
     if input.prompt.trim().is_empty() {
         return Err(ToolError::InvalidInput("prompt must not be empty".into()));
     }
+    refuse_after_the_turn(handed_on)?;
 
     let agent_id = make_agent_id();
     // The store is the SESSION's, fixed when it opened — never re-derived from
@@ -1707,7 +1720,7 @@ where
             ..AgentLifecycle::default()
         },
     };
-    let cancel_signal = runtime::HookAbortSignal::new();
+    let cancel_signal = handed_on.helper_cancel();
     register_agent_cancel_signal(
         manifest.agent_id.clone(),
         manifest.run_generation,
@@ -1988,6 +2001,7 @@ where
     if message.trim().is_empty() {
         return Err(ToolError::InvalidInput("message must not be empty".into()));
     }
+    refuse_after_the_turn(handed_on)?;
     let transcript_path =
         resume::transcript_path_for(manifest).map_err(ToolError::Execution)?;
     if !transcript_path.is_file() {
@@ -2089,7 +2103,7 @@ where
     // Like the mode: what the resuming session turned off is a fact about now,
     // so a stored list does not bring it back.
     allowed_tools.retain(|tool| !handed_on.turns_off(tool));
-    let cancel_signal = runtime::HookAbortSignal::new();
+    let cancel_signal = handed_on.helper_cancel();
     let steering = runtime::SteeringQueue::default();
     let next_manifest = manifest::persist_agent_resumed_state_with(
         manifest,
@@ -3299,12 +3313,13 @@ mod agent_manifest_tests {
     use super::{
         abort_agent_cancel_signal, abort_and_unregister_agent_cancel_signal, agent_live_brief,
         cancel_and_salvage_agent_in, clear_background_agent, display_agent_label,
-        ensure_agent_store_writable, is_background_agent,
+        ensure_agent_store_writable, execute_agent_with_spawn_and_parent_model_and_hooks,
+        is_background_agent, make_agent_id,
         persist_agent_terminal_state_with_history, record_current_tool,
         register_agent_cancel_signal, register_agent_steering, resume_agent_with_spawn,
         steer_agent, stop_agent_for_session_in,
-        unregister_agent_cancel_signal, unregister_agent_steering, AgentJob, AgentOutput,
-        AgentStopOutcome, StopReason,
+        unregister_agent_cancel_signal, unregister_agent_steering, AgentInput, AgentJob, AgentOutput,
+        AgentRegistry, AgentStopOutcome, StopReason,
     };
     use crate::ToolError;
     use serde_json::json;
@@ -3843,6 +3858,68 @@ mod agent_manifest_tests {
         assert!(!after.allowed_tools.contains("WebSearch"));
         assert!(after.allowed_tools.contains("WebFetch"));
         assert!(after.handed_on.turns_off("web_search"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where no host brings a helper's result back, the turn's stop is the
+    /// helper's cancel too, and a turn that has stopped starts nobody. Where one
+    /// does, the stop leaves the helper alone. No stop ends a helper the person
+    /// continues themselves. Helpers of every kind start or go on here.
+    #[test]
+    fn a_helper_ends_with_its_turn_only_where_nobody_would_hear_it() {
+        let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = temp_dir("ends-with-its-turn");
+        let registry = AgentRegistry::at_root_for_tests("session-ends", &dir);
+        // Starts a helper, or continues one that ended, and gives its cancel.
+        let helper = |goes_on: bool, handed_on: &crate::HandedOn| {
+            let mut cancel = None;
+            let spawn = |job: AgentJob| {
+                cancel = Some(job.cancel_signal);
+                Ok(())
+            };
+            let running = if goes_on {
+                let ended = seed_terminal_agent(&dir, &make_agent_id(), true);
+                resume_agent_with_spawn(None, &ended, "go on", Some(handed_on), None, None, false, spawn)
+                    .map(|resumed| resumed.manifest)
+            } else {
+                let mut input: AgentInput = serde_json::from_value(
+                    json!({"description": "survey", "prompt": "look around", "subagent_type": "Explore"}),
+                )
+                .expect("agent input");
+                input.registry = Some(std::sync::Arc::clone(&registry));
+                execute_agent_with_spawn_and_parent_model_and_hooks(input, spawn, None, Some(handed_on))
+            };
+            running.map(|helper| {
+                clear_background_agent(&helper.agent_id);
+                unregister_agent_cancel_signal(&helper.agent_id, helper.run_generation);
+                unregister_agent_steering(&helper.agent_id, helper.run_generation);
+                cancel.expect("a job")
+            })
+        };
+        for goes_on in [false, true] {
+            for results_come_back in [false, true] {
+                let case = format!("goes on: {goes_on}, results come back: {results_come_back}");
+                let context = crate::ToolContext::new();
+                context.set_background_agent_default(results_come_back);
+                let stop = runtime::HookAbortSignal::new();
+                context.set_turn_stop(Some(stop.clone()));
+                let cancel = helper(goes_on, &context.handed_on()).expect(&case);
+                assert!(!cancel.is_aborted(), "{case}");
+
+                stop.abort();
+
+                assert_eq!(cancel.is_aborted(), !results_come_back, "{case}");
+                match helper(goes_on, &context.handed_on()) {
+                    Ok(late) => assert!(results_come_back && !late.is_aborted(), "{case}"),
+                    Err(refused) => {
+                        assert!(!results_come_back && refused.to_string().contains("turn stopped"), "{case}: {refused}");
+                    }
+                }
+                registry.set_handed_on(context.handed_on());
+                let by_the_person = helper(goes_on, &registry.handed_on()).expect(&case);
+                assert!(!by_the_person.is_aborted(), "{case}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

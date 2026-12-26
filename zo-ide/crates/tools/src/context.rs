@@ -271,9 +271,24 @@ pub struct HandedOn {
     /// and keeps it, and hands on what its own skills name. A worker of the
     /// window's ledger starts at the ledger's level.
     pub skill_effort: Option<api::EffortLevel>,
+    /// The stop of the turn a helper ends with. `None` where its result comes
+    /// back as a message of its own, so that it goes on when the turn stops.
+    /// [`ToolContext::handed_on`] reads it anew for every helper.
+    pub ends_with: Option<runtime::HookAbortSignal>,
 }
 
 impl HandedOn {
+    /// Whether the turn a helper would end with has stopped.
+    pub(crate) fn turn_stopped(&self) -> bool {
+        self.ends_with.as_ref().is_some_and(runtime::HookAbortSignal::is_aborted)
+    }
+
+    /// The cancel of a helper that starts or goes on with this: it is stopped
+    /// alone, or in the same call as the turn it ends with.
+    pub(crate) fn helper_cancel(&self) -> runtime::HookAbortSignal {
+        self.ends_with.as_ref().map_or_else(runtime::HookAbortSignal::new, runtime::HookAbortSignal::child)
+    }
+
     /// What a helper runs under: all of it, without the hooks that are the
     /// main conversation's alone ([`runtime::RuntimeHookConfig::for_subagent`])
     /// and without the effort of the turn's skill, which the start itself reads.
@@ -993,13 +1008,17 @@ impl ToolContext {
         self
     }
 
-    /// What a helper started now is handed.
+    /// What a helper started now is handed. It ends with the running turn where
+    /// no host brings its result back ([`Self::background_agent_default`]).
     #[must_use]
     pub fn handed_on(&self) -> HandedOn {
-        self.handed_on
+        let ends_with = if self.background_agent_default() { None } else { self.turn_stop() };
+        let handed_on = self
+            .handed_on
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        HandedOn { ends_with, ..handed_on }
     }
 
     /// Replace the active foreground model at runtime (e.g. after `/model`),

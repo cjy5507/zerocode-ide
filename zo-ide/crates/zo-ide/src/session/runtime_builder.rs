@@ -63,6 +63,7 @@ pub(crate) fn build_runtime_plugin_state_with_loader(
         agent_rules: false,
         disabled_tools,
         skill_effort: None,
+        ends_with: None,
     };
     let tool_context = tasks.map_or_else(ToolContext::new, |tasks| {
         ToolContext::new().with_tasks(tasks)

@@ -407,9 +407,10 @@ impl AgentRegistry {
 
     /// Keep what the session of this registry hands on to its helpers, for a
     /// helper the person continues themselves: no tool context stands behind
-    /// that call. Never part of the record on disk.
+    /// that call, and no turn whose stop would end the helper. Never part of the
+    /// record on disk.
     pub fn set_handed_on(&self, handed_on: crate::HandedOn) {
-        self.lock().handed_on = handed_on;
+        self.lock().handed_on = crate::HandedOn { ends_with: None, ..handed_on };
     }
 
     /// What a helper the person continues now is handed.
