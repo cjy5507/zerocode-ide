@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use crate::bash::BashCommandOutput;
+use crate::bash::{sides_of_the_cut, BashCommandOutput};
 use crate::context_compression::compact_bash_stream;
 use crate::file_ops::{ReadFileOutput, TextFilePayload};
 
@@ -203,12 +203,31 @@ pub fn truncate_tool_output(
     }
 }
 
-/// What a `!` line of a command file or a skill puts into a prompt: what it
-/// printed, held to the ceiling of a tool's result. No copy of it is kept, so
-/// the cut names the command as the way to the rest.
+/// What a `!` line of a command file puts into a prompt: what it printed, held
+/// to the ceiling of a tool's result. No copy of it is kept, so the cut names
+/// the command as the way to the rest; one that was cut in memory already says
+/// where all of it is.
 #[must_use]
 pub fn cut_inline_output(output: &str) -> String {
+    if output.chars().count() > RESULT_MAX_CHARS {
+        if let Some(cut) = cut_beside_the_line(output, RESULT_MAX_CHARS, 2) {
+            return cut;
+        }
+    }
     digest_text_head_tail(output, RESULT_MAX_CHARS, "output", "run the command again for the part you need")
+}
+
+/// `text` cut to `limit` at the place where it was cut in memory: the line
+/// there stays, which says how much the run printed and where all of it is.
+/// Cut elsewhere it lost that line, and the count at the new cut was of what
+/// memory held. The head has `head_thirds` of three parts of the room. `None`
+/// for a text that memory held whole.
+fn cut_beside_the_line(text: &str, limit: usize, head_thirds: usize) -> Option<String> {
+    let (before, line, after) = sides_of_the_cut(text)?;
+    let room = limit.checked_sub(line.chars().count())?;
+    let head = take_chars(before, room / 3 * head_thirds);
+    let end = take_last_chars(after, room - head.chars().count());
+    Some(head + line + &end)
 }
 
 
@@ -412,9 +431,12 @@ fn digest_bash_over_cap(output: &str, limit: usize) -> Option<String> {
         return Some(append_within_limit(header, &marker, limit));
     }
 
+    // One character for the line break between the two streams: a stdout that
+    // did not end its last line is given one.
     let stream_budget_total = limit
         .saturating_sub(header.chars().count())
-        .saturating_sub(stderr_separator.chars().count());
+        .saturating_sub(stderr_separator.chars().count())
+        .saturating_sub(stream_count - 1);
     let (stdout_budget, stderr_budget) = split_stream_budget(stream_budget_total, &stdout, &stderr);
 
     let mut view = String::with_capacity(limit.min(output.len()));
@@ -532,15 +554,18 @@ fn append_within_limit(mut base: String, suffix: &str, limit: usize) -> String {
     base
 }
 
+/// The room of each stream: half of `total`, and what one leaves of its half
+/// goes to the other. One warning on stderr used to cost a long stdout half of
+/// what it was shown.
 fn split_stream_budget(total: usize, stdout: &str, stderr: &str) -> (usize, usize) {
-    match (stdout.is_empty(), stderr.is_empty()) {
-        (true, true) => (0, 0),
-        (false, true) => (total, 0),
-        (true, false) => (0, total),
-        (false, false) => {
-            let first = total / 2;
-            (first, total - first)
-        }
+    let half = total / 2;
+    let (stdout, stderr) = (stdout.chars().count(), stderr.chars().count());
+    if stdout <= half {
+        (stdout, total - stdout)
+    } else if stderr <= total - half {
+        (total - stderr, stderr)
+    } else {
+        (half, total - half)
     }
 }
 
@@ -548,6 +573,10 @@ fn render_bash_stream_window(stream_name: &str, text: &str, budget: usize) -> St
     let total_chars = text.chars().count();
     if total_chars <= budget {
         return text.to_string();
+    }
+
+    if let Some(cut) = cut_beside_the_line(text, budget, 1) {
+        return cut;
     }
 
     let omitted_lines_for_marker = text.lines().count();
@@ -962,6 +991,23 @@ mod tests {
         assert!(result.content.contains("chars /"));
         assert!(result.content.contains("lines — full stream available via retrieve_tool_output full artifact"));
         assert!(serde_json::from_str::<serde_json::Value>(&result.content).is_err());
+    }
+
+    /// A stream that fits in less than its half leaves the rest to the other,
+    /// and is itself shown whole — also a stdout that did not end its line.
+    #[test]
+    fn a_short_stream_leaves_its_room_to_the_long_one() {
+        let long = unique_lines("a line of the long one", 4_000);
+        for (stdout, stderr, whole) in [
+            (long.as_str(), "warning: just this\n", "\n── stderr ──\nwarning: just this\n"),
+            ("just this", long.as_str(), "[bash]\njust this\n── stderr ──\na line of the long one 0\n"),
+        ] {
+            let view = truncate_tool_output(&bash_envelope(stdout, stderr, None), "bash", &default_config()).content;
+            assert!(view.contains(whole), "{}", &view[..200]);
+            assert!(view.contains("a line of the long one 3999\n"), "the end of the long one");
+            let shown = view.chars().count();
+            assert!(shown > RESULT_MAX_CHARS - 100 && shown <= RESULT_MAX_CHARS, "{shown}");
+        }
     }
 
     /// A run past the cap opens on the line its view on the wire opens on. It

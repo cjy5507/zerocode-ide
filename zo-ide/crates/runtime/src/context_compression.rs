@@ -1022,8 +1022,17 @@ fn cargo_test_status(line: &str) -> Option<&'static str> {
     }
 }
 
+/// What the failed tests printed and the list of their names. `failures:`
+/// stands before each of the two, and the names are indented under theirs. When
+/// the list comes first, what they printed lost its beginning: the text begins
+/// in it (`| tail`), or was cut in memory there ([`crate::bash::CUT_IN_MEMORY`]).
 fn cargo_failures_section(lines: &[&str]) -> Option<String> {
-    let start = lines.iter().position(|line| line.trim() == "failures:")?;
+    let mut start = lines.iter().position(|line| line.trim() == "failures:")?;
+    if lines.get(start + 1).is_some_and(|line| line.starts_with("    ")) {
+        let cut = lines[..start].iter().rposition(|line| line.starts_with(crate::bash::CUT_IN_MEMORY.trim_start()));
+        // With the empty line before it, which is part of how the line is known.
+        start = cut.map_or(0, |line| line.saturating_sub(1));
+    }
     let mut out = String::new();
     for line in &lines[start..] {
         if is_cargo_test_summary(line) {
@@ -1650,6 +1659,25 @@ mod tests {
         assert!(failure_detail < collapsed, "collapse marker follows failures");
         assert!(!out.content.contains("test alpha::passes ... ok"));
         assert!(out.compressed_chars < out.original_chars);
+    }
+
+    /// What the failed tests printed is shown also when the line that opens it
+    /// is gone: to a `| tail` that began after it, or to the cut in memory.
+    #[test]
+    fn a_test_log_without_the_opening_of_its_failures_shows_what_is_left_of_them() {
+        let left = "expected true at the end\n\nfailures:\n    gamma::fails\n\n\
+            test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let next = "\nrunning 1 test\ntest delta::passes ... ok\n\n\
+            test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let cut = format!("{}200000 bytes in all]\n\n", crate::bash::CUT_IN_MEMORY);
+        for (stdout, kept, gone) in [
+            (format!("{left}{next}"), String::from(left), "delta::passes ... ok"),
+            (format!("running 2 tests\ntest alpha::passes ... ok{cut}{left}"), format!("{cut}{left}"), "alpha::passes ... ok"),
+        ] {
+            let view = compress_tool_output(&bash_envelope(&stdout, ""), "bash", None).content;
+            let kept = kept.split("test result:").next().unwrap_or_default();
+            assert!(view.contains(kept) && !view.contains(gone), "{view}");
+        }
     }
 
     #[test]

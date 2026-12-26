@@ -388,7 +388,7 @@ mod transport_tests {
         assert!(captured.raw_output_path.is_some(), "the transport must actually exceed the in-memory stream cap");
         let (decoded, surface) = replace_bash_transport_output(captured);
         assert_eq!(surface, expected.surface_execution);
-        assert!(decoded.stdout.contains("output truncated"), "decoded content must retain the original stream bound");
+        assert!(decoded.stdout.contains(CUT_IN_MEMORY), "decoded content must retain the original stream bound");
         assert!(decoded.raw_output_path.is_some(), "the full decoded body must remain recoverable");
         assert_eq!(std::fs::read_to_string(directory.path().join("executions.txt")).unwrap().lines().count(), 1);
     }
@@ -2309,12 +2309,12 @@ mod tests {
     #[test]
     fn a_run_past_the_cap_keeps_its_whole_output_in_the_spill() {
         let output = execute_bash(input("seq 1 20000", Some(20_000))).expect("bash runs");
-        assert!(output.stdout.contains("[output truncated"), "{}", output.stdout);
+        assert!(output.stdout.contains(super::CUT_IN_MEMORY), "{}", output.stdout);
         let path = output.raw_output_path.expect("a spill path");
         let raw = std::fs::read_to_string(&path).expect("spill readable");
         let _ = std::fs::remove_file(&path);
         assert_eq!(raw.lines().count(), 20_000);
-        assert!(!output.stdout.contains("\n18000\n") && raw.contains("\n18000\n"), "the middle the cap dropped is in the spill");
+        assert!(!output.stdout.contains("\n8000\n") && raw.contains("\n8000\n"), "the middle the cap dropped is in the spill");
         let short = execute_bash(input("printf 'hi'", Some(20_000))).expect("bash runs");
         assert_eq!(short.raw_output_path, None, "a short run never touches the disk");
     }
@@ -3950,11 +3950,20 @@ mod tests {
 const MAX_OUTPUT_BYTES: usize = crate::tool_output_truncation::RESULT_MAX_CHARS * 3;
 
 /// When output overflows `MAX_OUTPUT_BYTES`, this many bytes from the END are
-/// preserved alongside the head. A command's actual failure — the compiler
-/// error, the panic, the failing test summary — almost always sits at the tail,
-/// and head-only truncation discarded it, forcing the model to re-run the whole
-/// command (a second full invocation re-billing its output plus another turn).
-const TAIL_OUTPUT_BYTES: usize = 4 * 1024;
+/// preserved, and the head gives up the room for them. A command's actual
+/// failure — the compiler error, the panic, the failing test summary — almost
+/// always sits at the tail, and head-only truncation discarded it, forcing the
+/// model to re-run the whole command (a second full invocation re-billing its
+/// output plus another turn).
+///
+/// Two thirds: the share of its end that the cut to a result's length shows
+/// (`tool_output_truncation::render_bash_stream_window`). With 4 KiB kept here
+/// four fifths of the end it showed were lines from the middle of the run.
+const TAIL_OUTPUT_BYTES: usize = MAX_OUTPUT_BYTES / 3 * 2;
+
+/// How the line begins that stands where a stream was cut in memory
+/// ([`render_capped`]), with the empty line before it.
+pub(crate) const CUT_IN_MEMORY: &str = "\n\n[output cut in the middle: ";
 
 /// A spill stops growing here; past it the file is removed and the run keeps
 /// only its in-memory head and tail, as before. Sixty-four MiB is far past any
@@ -4154,8 +4163,8 @@ impl CappedStream {
 /// finish writing (a full pipe would otherwise block the producer forever).
 ///
 /// Trade-off: we still pay the kernel-side I/O of reading every byte, but
-/// the heap footprint stays bounded at `cap`. For a `find /` style output
-/// this turns a multi-GB resident-set spike into ~90 KB.
+/// the heap footprint stays bounded at `cap` and `tail_cap`. For a `find /`
+/// style output this turns a multi-GB resident-set spike into ~150 KB.
 async fn read_capped<R>(
     reader: &mut R,
     into: &mut CappedStream,
@@ -4196,7 +4205,8 @@ where
 /// `TAIL_OUTPUT_BYTES`; `total` is the full byte count seen. When the whole
 /// output fit in `head` it is returned verbatim (lossless). `whole` is the
 /// spill that holds every byte, named at the cut so the middle can be read
-/// where it went missing ([`whole_output_pointer`]).
+/// where it went missing ([`whole_output_pointer`]). A later cut to a result's
+/// length is made at the same place and leaves that line ([`sides_of_the_cut`]).
 fn render_capped(head: &[u8], tail: &[u8], total: usize, whole: Option<&str>) -> String {
     if total <= head.len() {
         // Everything fit in the head buffer — lossless.
@@ -4204,19 +4214,24 @@ fn render_capped(head: &[u8], tail: &[u8], total: usize, whole: Option<&str>) ->
     }
     let head_keep = MAX_OUTPUT_BYTES.saturating_sub(TAIL_OUTPUT_BYTES);
     let head_slice = &head[..head_keep.min(head.len())];
-    let elided = total
-        .saturating_sub(head_slice.len())
-        .saturating_sub(tail.len());
-    let pointer = whole.map_or_else(String::new, |path| format!("; {}", whole_output_pointer(path)));
+    let rest = whole.map_or_else(
+        || String::from(", and the whole was not kept"),
+        |path| format!("; {}", whole_output_pointer(path)),
+    );
     format!(
-        "{}\n\n[output truncated — kept first {} B and last {} B of {} B total; {} B elided in the middle{pointer}. A command's error usually appears at the end.]\n\n{}",
+        "{}{CUT_IN_MEMORY}{total} bytes in all{rest}. A command's error usually appears at the end.]\n\n{}",
         String::from_utf8_lossy(head_slice),
-        head_slice.len(),
-        tail.len(),
-        total,
-        elided,
         String::from_utf8_lossy(tail),
     )
+}
+
+/// A text that was cut in memory, in three: what stands before the cut, the
+/// line there with the empty lines around it, and what stands after.
+pub(crate) fn sides_of_the_cut(text: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = text.split_at(text.find(CUT_IN_MEMORY)?);
+    let end = "]\n\n";
+    let (line, after) = rest.split_at(rest.find(end)? + end.len());
+    Some((before, line, after))
 }
 
 /// Where the whole output of a cut run is, and the tool that reads it, in the
@@ -4232,8 +4247,8 @@ fn whole_output_pointer(path: &str) -> String {
 /// The header note of a result whose run was cut in the middle (t-115139
 /// Z1). A spill path is only ever set on such a run, so the note says the
 /// middle is missing on the first line the model reads
-/// ([`BashCommandOutput::first_line`]), rather than only in the marker
-/// twelve kilobytes down where a skim passes it.
+/// ([`BashCommandOutput::first_line`]), rather than only at the cut, where a
+/// skim passes it.
 fn cut_output_note(path: &str) -> String {
     format!("output cut in the middle — {}", whole_output_pointer(path))
 }
@@ -4293,8 +4308,7 @@ mod truncation_tests {
         let tail = b"TAIL_ERROR".repeat(TAIL_OUTPUT_BYTES / 10);
         let total = 1_000_000;
         let out = render_capped(&head, &tail, total, None);
-        assert!(out.contains("[output truncated"), "marker present");
-        assert!(out.contains("1000000 B total"), "reports the true total");
+        assert!(out.contains("\n\n[output cut in the middle: 1000000 bytes in all, and the whole was not kept."), "says so at the cut");
         // The tail (where the error lives) survives.
         assert!(out.ends_with("TAIL_ERROR"), "tail preserved at the end");
         // The head is trimmed to leave room for the tail.
@@ -4312,10 +4326,42 @@ mod truncation_tests {
         assert_eq!(tail.make_contiguous(), b"456789AB");
     }
 
+    /// A run past the cap is cut in memory and then to a result's length. What
+    /// is shown has one cut all the same: it begins as the run began, the line
+    /// there says how much it printed and where all of it is, and from there it
+    /// goes on without a gap to the end, where an error stands. A `!` line of a
+    /// command file, which has no first line to say it, is shown the same.
+    #[test]
+    fn a_run_past_the_cap_is_shown_its_own_end() {
+        let output = execute_bash(BashCommandInput {
+            command: String::from("seq 1 40000; echo 'error: the last word'"),
+            timeout: Some(20_000),
+            description: None,
+            run_in_background: Some(false),
+            cwd: None,
+            run_as_allowed: false,
+        })
+        .expect("bash runs");
+        let path = output.raw_output_path.clone().expect("a spill path");
+        let whole = std::fs::read_to_string(&path).expect("spill readable");
+        let _ = std::fs::remove_file(&path);
+        let envelope = serde_json::to_string_pretty(&output).expect("json");
+        let capped =
+            crate::truncate_tool_output(&envelope, "bash", &crate::TruncationConfig::default()).content;
+        let capped = capped.strip_prefix(&output.first_line()).expect("the first line");
+        for view in [capped, &crate::cut_inline_output(&output.stdout)] {
+            let (head, line, end) = sides_of_the_cut(view).expect("the line at the cut");
+            assert!(line.contains(&format!("{} bytes in all; whole output: {path}", whole.len())), "{line}");
+            assert!(whole.starts_with(head) && whole.ends_with(end), "a gap that nothing names");
+            assert!(end.ends_with("40000\nerror: the last word\n"), "the last line is there");
+            assert!(head.len().min(end.len()) > 9_000 && view.chars().count() <= 30_000, "{} and {}", head.len(), end.len());
+        }
+    }
+
     /// A run cut in the middle says so on the first line the model reads, and
     /// the cut itself names the file that holds the whole output and the tool
-    /// that reads it (t-115139 Z1). The marker alone sat twelve kilobytes
-    /// down: a reader who skimmed past it lost the middle without knowing.
+    /// that reads it (t-115139 Z1). At the cut alone a reader who skimmed
+    /// past it lost the middle without knowing.
     /// Both first lines count — the wire view of a run that fits the result
     /// cap, and the dispatch digest of one that does not.
     #[test]
@@ -4346,7 +4392,7 @@ mod truncation_tests {
         let marker = output
             .stdout
             .lines()
-            .find(|line| line.starts_with("[output truncated"))
+            .find(|line| line.starts_with(CUT_IN_MEMORY.trim_start()))
             .expect("the cut is marked where it is");
         assert!(marker.contains(&path) && marker.contains(read), "{marker}");
     }
