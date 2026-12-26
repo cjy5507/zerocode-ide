@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU8, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, PoisonError, Weak,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -145,6 +145,8 @@ struct HookAbortState {
     aborted: AtomicBool,
     origin: AtomicU8,
     handled: AtomicBool,
+    /// The signals that stop with this one ([`HookAbortSignal::child`]).
+    children: Mutex<Vec<Weak<HookAbortState>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -158,6 +160,39 @@ impl HookAbortSignal {
         Self::default()
     }
 
+    /// A signal that stops when this one does and can also be stopped alone.
+    /// Whoever stops this one stops it in the same call, so nobody has to look
+    /// at two signals.
+    #[must_use]
+    pub fn child(&self) -> Self {
+        let child = Self::new();
+        {
+            let mut children = self.state.children.lock().unwrap_or_else(PoisonError::into_inner);
+            children.retain(|held| held.strong_count() > 0);
+            children.push(Arc::downgrade(&child.state));
+        }
+        // Read after the child is on the list: a stop meets it there, or here.
+        match self.origin() {
+            Some(HookAbortOrigin::User) => child.abort(),
+            Some(HookAbortOrigin::Host) => child.abort_host(),
+            None => {}
+        }
+        child
+    }
+
+    fn stop_children(&self, stop: fn(&Self)) {
+        for state in self
+            .state
+            .children
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+        {
+            stop(&Self { state });
+        }
+    }
+
     /// Request cancellation on behalf of the user. User origin wins if a host
     /// failure races with the same turn stop.
     pub fn abort(&self) {
@@ -165,6 +200,7 @@ impl HookAbortSignal {
             .origin
             .store(ABORT_ORIGIN_USER, Ordering::SeqCst);
         self.state.aborted.store(true, Ordering::SeqCst);
+        self.stop_children(Self::abort);
     }
 
     /// Request cancellation because the host stopped independently of the user.
@@ -176,6 +212,7 @@ impl HookAbortSignal {
             Ordering::SeqCst,
         );
         self.state.aborted.store(true, Ordering::SeqCst);
+        self.stop_children(Self::abort_host);
     }
 
     #[must_use]
@@ -1718,7 +1755,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        shell_command, CommandExecution, HookAbortSignal, HookCall, HookEvent, HookRunResult, HookRunner,
+        shell_command, CommandExecution, HookAbortOrigin, HookAbortSignal, HookCall, HookEvent, HookRunResult,
+        HookRunner,
     };
     use crate::config::{RuntimeFeatureConfig, RuntimeHookConfig};
     use crate::hook_test_shell::shell_snippet;
@@ -2339,6 +2377,48 @@ mod tests {
             .iter()
             .any(|message| message.contains("broken")));
         assert!(!result.messages().iter().any(|message| message == "later"));
+    }
+
+    #[test]
+    fn a_child_signal_stops_with_its_parent_and_never_stops_it() {
+        for (stop, origin) in [
+            (HookAbortSignal::abort as fn(&HookAbortSignal), HookAbortOrigin::User),
+            (HookAbortSignal::abort_host as fn(&HookAbortSignal), HookAbortOrigin::Host),
+        ] {
+            let turn = HookAbortSignal::new();
+            let helper = turn.child();
+            let helpers_helper = helper.child();
+            assert!(!helper.is_aborted() && !helpers_helper.is_aborted());
+
+            stop(&turn);
+
+            // The last one is made after the stop.
+            for signal in [&helper, &helpers_helper, &turn.child()] {
+                assert!(signal.is_aborted());
+                assert_eq!(signal.origin(), Some(origin));
+            }
+        }
+
+        let turn = HookAbortSignal::new();
+        let (stopped, sibling) = (turn.child(), turn.child());
+        stopped.abort();
+        stopped.mark_handled();
+        assert!(!turn.is_aborted() && !sibling.is_aborted());
+        turn.abort();
+        assert!(!turn.is_handled() && !sibling.is_handled());
+    }
+
+    #[test]
+    fn a_signal_forgets_the_children_nobody_holds() {
+        let turn = HookAbortSignal::new();
+        for _ in 0..3 {
+            drop(turn.child());
+        }
+        let kept = turn.child();
+
+        assert_eq!(turn.state.children.lock().expect("children").len(), 1);
+        turn.abort();
+        assert!(kept.is_aborted());
     }
 
     #[test]
