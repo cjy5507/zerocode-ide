@@ -1826,7 +1826,7 @@ const POPUP_BIRTH_SEAT: Rect = Rect {
 struct PopupBirth {
     admitted: crate::cmd::browser::AdmittedPopup,
     /// The opener's list of popups still being built.
-    opener: Rc<RefCell<HashMap<i32, String>>>,
+    opener: Shared<HashMap<i32, String>>,
     popup_id: i32,
     user_agent: Option<String>,
 }
@@ -2023,17 +2023,17 @@ fn begin_create_pane(
         app: options.app.clone(),
         label: options.label.clone(),
         closed: Arc::new(AtomicBool::new(false)),
-        downloads: Rc::new(RefCell::new(HashMap::new())),
-        creation: Rc::new(RefCell::new(Some(PendingPaneCreation {
+        downloads: Shared::default(),
+        creation: Arc::new(Mutex::new(Some(PendingPaneCreation {
             options,
             ready,
             created,
             birth: Birth::begin(),
         }))),
-        popup_birth: Rc::new(RefCell::new(None)),
-        popups: Rc::new(RefCell::new(HashMap::new())),
+        popup_birth: Shared::default(),
+        popups: Shared::default(),
         first_request: Arc::new(FirstRequest::default()),
-        first_document: Rc::new(RefCell::new(None)),
+        first_document: Shared::default(),
     };
     let mut client = BrowserClient::new(handler);
     // CEF waits for the persistent profile before invoking on_after_created.
@@ -2102,7 +2102,7 @@ fn popup_commands(scripts: &[String], user_agent: Option<&str>) -> Vec<(&'static
 /// popup with no document answers nothing until its first navigation commits,
 /// which is the very request [`FirstRequest`] is holding (measured, t-90671).
 fn finish_popup(birth: PopupBirth, browser: &mut Browser, first_request: Arc<FirstRequest>) {
-    birth.opener.borrow_mut().remove(&birth.popup_id);
+    held(&birth.opener).remove(&birth.popup_id);
     let label = birth.admitted.label().to_string();
     let app = birth.admitted.app().clone();
     let close = |browser: &Browser| {
@@ -2284,6 +2284,21 @@ pub(crate) fn moved_in_place(kept: &str, url: &str) -> bool {
     kept != url && origin(kept).is_some_and(|kept| kept.is_tuple() && Some(kept) == origin(url))
 }
 
+/// What a pane's handlers hold together.
+type Shared<T> = Arc<Mutex<T>>;
+
+fn held<T>(shared: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// CEF asks a client for its request handler on the IO thread while the main
+/// thread asks for the others, and each asking clones this state. `cef` calls
+/// every handler `Send + Sync` whatever it holds, so the check stands here.
+const _: () = {
+    const fn crosses_threads<T: Send + Sync>() {}
+    crosses_threads::<HandlerState>();
+};
+
 #[derive(Clone)]
 struct HandlerState {
     /// The tab that opened this pane, when CEF built it as a popup.
@@ -2291,16 +2306,16 @@ struct HandlerState {
     app: AppHandle,
     label: String,
     closed: Arc<AtomicBool>,
-    downloads: Rc<RefCell<HashMap<u32, RunningDownload>>>,
-    creation: Rc<RefCell<Option<PendingPaneCreation>>>,
+    downloads: Shared<HashMap<u32, RunningDownload>>,
+    creation: Shared<Option<PendingPaneCreation>>,
     /// This pane as a popup CEF is still building.
-    popup_birth: Rc<RefCell<Option<PopupBirth>>>,
+    popup_birth: Shared<Option<PopupBirth>>,
     /// Popups this pane opened that CEF is still building, by CEF's popup id.
-    popups: Rc<RefCell<HashMap<i32, String>>>,
+    popups: Shared<HashMap<i32, String>>,
     first_request: Arc<FirstRequest>,
     /// A popup's first document can begin before its scripts arrive; they go in
     /// once more when it has loaded. They are written to run twice.
-    first_document: Rc<RefCell<Option<Vec<String>>>>,
+    first_document: Shared<Option<Vec<String>>>,
 }
 
 impl HandlerState {
@@ -2606,7 +2621,7 @@ wrap_download_handler! {
             };
             let path = landing.to_string_lossy().into_owned();
             let file = landing.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-            self.inner.downloads.borrow_mut().insert(item.id(), RunningDownload {
+            held(&self.inner.downloads).insert(item.id(), RunningDownload {
                 path: landing, url: url.clone(), home: home.clone(), also: also.clone(),
             });
             let _ = self.inner.app.emit_to("main", "browser:download", BrowserDownload {
@@ -2626,7 +2641,7 @@ wrap_download_handler! {
             if item.is_complete() == 0 && item.is_canceled() == 0 && item.is_interrupted() == 0 {
                 return;
             }
-            let Some(running) = self.inner.downloads.borrow_mut().remove(&item.id()) else { return; };
+            let Some(running) = held(&self.inner.downloads).remove(&item.id()) else { return; };
             // A link that opens in a new window and turns out to be a file leaves a
             // popup with no page in it. It closes when the file is done, not before:
             // the download belongs to this browser while it runs.
@@ -2675,10 +2690,9 @@ wrap_load_handler! {
             self.inner.emit_nav(frame, "started");
         }
         fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
-            if let Some(main) = frame.as_ref().filter(|frame| frame.is_main() == 1)
-                && let Some(scripts) = self.inner.first_document.borrow_mut().take()
-            {
-                for script in &scripts {
+            if let Some(main) = frame.as_ref().filter(|frame| frame.is_main() == 1) {
+                let scripts = held(&self.inner.first_document).take();
+                for script in scripts.iter().flatten() {
                     main.execute_java_script(Some(&CefString::from(script.as_str())), None, 1);
                 }
             }
@@ -2738,12 +2752,12 @@ wrap_life_span_handler! {
             let Some(browser) = browser else { return; };
             OPEN_BROWSERS.fetch_add(1, Ordering::AcqRel);
             crate::boot_timeline::mark(crate::boot_timeline::Phase::FirstBrowserTab);
-            let birth = self.inner.popup_birth.borrow_mut().take();
+            let birth = held(&self.inner.popup_birth).take();
             if let Some(birth) = birth {
                 finish_popup(birth, browser, self.inner.first_request.clone());
                 return;
             }
-            let pending = self.inner.creation.borrow_mut().take();
+            let pending = held(&self.inner.creation).take();
             let Some(pending) = pending else {
                 if let Some(host) = browser.host() { host.close_browser(1); }
                 return;
@@ -2846,26 +2860,23 @@ wrap_life_span_handler! {
                     .and_then(|panes| panes.get(&self.inner.label)?.user_agent.clone())
             });
             let label = admitted.label().to_string();
-            self.inner
-                .popups
-                .borrow_mut()
-                .insert(popup_id, label.clone());
+            held(&self.inner.popups).insert(popup_id, label.clone());
             *client = Some(BrowserClient::new(HandlerState {
                 opener: Some(self.inner.label.clone()),
                 app: self.inner.app.clone(),
                 label,
                 closed: Arc::new(AtomicBool::new(false)),
-                downloads: Rc::new(RefCell::new(HashMap::new())),
-                creation: Rc::new(RefCell::new(None)),
-                popup_birth: Rc::new(RefCell::new(Some(PopupBirth {
+                downloads: Shared::default(),
+                creation: Shared::default(),
+                popup_birth: Arc::new(Mutex::new(Some(PopupBirth {
                     admitted,
                     opener: self.inner.popups.clone(),
                     popup_id,
                     user_agent,
                 }))),
-                popups: Rc::new(RefCell::new(HashMap::new())),
+                popups: Shared::default(),
                 first_request: Arc::new(FirstRequest::held()),
-                first_document: Rc::new(RefCell::new(Some(
+                first_document: Arc::new(Mutex::new(Some(
                     crate::cmd::browser::chromium_guest_scripts(),
                 ))),
             }));
@@ -2873,7 +2884,8 @@ wrap_life_span_handler! {
         }
 
         fn on_before_popup_aborted(&self, _browser: Option<&mut Browser>, popup_id: i32) {
-            if let Some(label) = self.inner.popups.borrow_mut().remove(&popup_id) {
+            let label = held(&self.inner.popups).remove(&popup_id);
+            if let Some(label) = label {
                 crate::cmd::browser::popup_aborted(&self.inner.app, &self.inner.label, &label);
             }
         }
@@ -2881,7 +2893,8 @@ wrap_life_span_handler! {
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             // Closing a browser cuts its downloads and CEF sends no last word
             // (measured, t-90671). A row kept on another tab would say "coming" for ever.
-            for (_, running) in self.inner.downloads.borrow_mut().drain() {
+            let cut = std::mem::take(&mut *held(&self.inner.downloads));
+            for running in cut.into_values() {
                 if running.also.is_some() {
                     let _ = self.inner.app.emit_to("main", "browser:download", BrowserDownload {
                         label: running.home, state: "failed",
