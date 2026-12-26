@@ -159,6 +159,7 @@ final class RequestContext {
 
     func restoreWindow(_ change: () -> Void) throws {
         try requireInput()
+        try OperatorHandHost.refuseALostHold()
         frontEpoch.advance()
         change()
     }
@@ -11087,6 +11088,14 @@ enum OperatorHandHost {
         }
     }
 
+    /// Refuse a request whose hold was taken back; one that needs none passes.
+    static func refuseALostHold() throws {
+        lock.lock()
+        let token = requests[ObjectIdentifier(Thread.current)]
+        lock.unlock()
+        if let token, let refusal = hand.refusal(for: token) { throw providerError(refusal, acquiring: false) }
+    }
+
     static func revokeForShare() {
         lock.lock()
         let held = Array(requests.values)
@@ -11162,6 +11171,8 @@ enum OperatorHandHost {
     /// action (`acquiring`) or in the middle of one.
     static func providerError(_ refusal: OperatorHand.Refusal, acquiring: Bool) -> ProviderError {
         switch refusal {
+        case .revoked("person_took_control"):
+            return .coded("person_took_control", "the person took control in the middle of this; wait until they hand it back, then look")
         case let .stopped(reason), let .revoked(reason):
             return acquiring
                 ? .coded("stopped", "the operator is stopped (\(reason)); `zerocode-computer resume` lifts it")

@@ -579,11 +579,13 @@ final class OpenBehindWatchTests: XCTestCase {
             let moves = try XCTUnwrap(body.range(of: site.move), site.name)
             XCTAssertLessThan(tells.lowerBound, moves.lowerBound, "\(site.name): the watches are told before the move")
         }
-        // A restore the stop refused moved nothing: the stop comes first.
+        // A restore the stop refused moved nothing, and none goes on for a
+        // request the person took the hand from: both are asked first.
         let restore = try slice(source, from: "func restoreWindow(_ change: () -> Void) throws {", to: "/// Whether anything reached the app")
-        let stop = try XCTUnwrap(restore.range(of: "try requireInput()"))
         let tells = try XCTUnwrap(restore.range(of: "frontEpoch.advance()"))
-        XCTAssertLessThan(stop.lowerBound, tells.lowerBound)
+        for asked in ["try requireInput()", "try OperatorHandHost.refuseALostHold()"] {
+            XCTAssertLessThan(try XCTUnwrap(restore.range(of: asked), asked).lowerBound, tells.lowerBound, asked)
+        }
     }
 
     func testALaunchAndEveryOpenBeginTheirWatchOnWhatHoldsFromTheirOwnStart() throws {
