@@ -272,10 +272,11 @@ pub const BROWSER_DOOR_BUDGET_MS: u64 = BROWSER_WAIT_MAX_MS;
 /// verb can hold a walk no longer than this.
 pub const BROWSER_CALLBACK_DEADLINE_MS: u64 = 5_000;
 
-/// How long the person's card stands for a press in a page (§1.5). Under a
-/// desktop press's ([`crate::computer_use::COMPUTER_CONFIRM_TIMEOUT_MS`]): an
-/// agent's shell gives a command two minutes by default, and one that nobody
-/// answered is to say so inside them.
+/// How long the person's card stands for a press in a page (§1.5), and for a
+/// recipe's money step. Under a desktop press's
+/// ([`crate::computer_use::COMPUTER_CONFIRM_TIMEOUT_MS`]): an agent's shell
+/// gives a command two minutes by default, and one that nobody answered is to
+/// say so inside them.
 pub const BROWSER_ASK_MS: u64 = 100_000;
 /// The shim's own clock: its usual one on each side of that card.
 pub const BROWSER_LONGEST_DEADLINE_SECONDS: u64 =

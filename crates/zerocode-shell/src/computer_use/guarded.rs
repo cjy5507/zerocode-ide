@@ -4,8 +4,8 @@
 //! transaction is the caller's parameters (never the page's), the page is a
 //! witness asked at no wait, one ledger line is on disk before the hand
 //! moves, and a confirmation is bound to the transaction it confirms. The
-//! words (the codes, the amount grammar, the confirm rule) are the core's;
-//! this file only puts them in order and keeps the ledger.
+//! words (the codes, the amount grammar) are the core's; this file only puts
+//! them in order and keeps the ledger.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use zerocode_core::computer_flow::{Amount, Check, CheckKind, Confirm, Money, Observed};
+use zerocode_core::computer_flow::{Amount, Check, CheckKind, Money, Observed};
 use zerocode_core::computer_recipe::{
     RECIPE_PARAM_CLOSE, RECIPE_PARAM_OPEN, RecipeLine, RecipeTool,
 };
@@ -23,7 +23,7 @@ use zerocode_core::computer_use_protocol::error_code;
 /// The ledger's extension, beside its recipe: `<slug>.ledger.jsonl`.
 pub const LEDGER_EXTENSION: &str = "ledger.jsonl";
 /// The flag a desktop money step names its app by, and the witness aims at.
-const APP_FLAG: &str = "--app";
+pub(super) const APP_FLAG: &str = "--app";
 /// The desktop witness: the check verb the Flow already judges, asked with
 /// no wait by the walk (`FLOW_BASELINE_PROBE_MS`); and the browser's.
 const DESKTOP_WITNESS: [&str; 1] = ["wait-for"];
@@ -34,9 +34,8 @@ const BROWSER_WITNESS: [&str; 1] = ["find"];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
-    /// The person (or the cap) let the hand through: written right before
-    /// `acting`, so the ledger says who confirmed even if the next line
-    /// never came.
+    /// The hand was let through: written right before `acting`, so the ledger
+    /// says so even if the next line never came.
     Confirmed,
     /// Written before the hand moves: from here the transaction is spent.
     Acting,
@@ -65,15 +64,9 @@ impl State {
     }
 }
 
-/// Who confirmed the transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum By {
-    Person,
-    Auto,
-}
-
-/// One ledger line, as the design writes it.
+/// One ledger line, as the design writes it. One written while a document
+/// could let money through by itself also names who confirmed (`by`): it reads
+/// as any other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     pub txn: String,
@@ -87,7 +80,6 @@ pub struct Line {
     /// The money step, counted from 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<usize>,
-    pub by: By,
 }
 
 /// The transaction a run was given: the values of the money line's three
@@ -255,28 +247,18 @@ pub fn transaction(money: &Money, values: &Map<String, Value>) -> Result<Transac
     })
 }
 
-/// Who confirms this transaction (§4): `--confirm <txn>` is the person's
-/// word when it names this transaction, and a mistake
-/// (`flow_confirm_unbound`) when it names another; without it, an auto cap
-/// covers the amount or nobody has confirmed yet (`None`: the walk stops
-/// at the money step for the person).
-pub fn confirmation(
-    confirm: &Confirm,
-    txn: &Transaction,
-    flag: Option<&str>,
-) -> Result<Option<By>, &'static str> {
+/// Whether `--confirm <txn>` names this transaction (§4) — whoever typed it,
+/// the person is asked at the money step. A mistake (`flow_confirm_unbound`)
+/// when it names another; without it the walk stops at that step for them.
+pub fn confirmation(txn: &Transaction, flag: Option<&str>) -> Result<bool, &'static str> {
     match flag {
-        Some(given) if given == txn.txn => Ok(Some(By::Person)),
-        Some(_) => Err(error_code::FLOW_CONFIRM_UNBOUND),
-        None => {
-            let amount = Amount::read(&txn.amount).map_err(|_| error_code::FLOW_MONEY_UNBOUND)?;
-            Ok(confirm.covers(&amount).then_some(By::Auto))
-        }
+        Some(given) if given != txn.txn => Err(error_code::FLOW_CONFIRM_UNBOUND),
+        named => Ok(named.is_some()),
     }
 }
 
 /// The value after `flag` among a step's words.
-fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+pub(super) fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
     argv.windows(2)
         .find(|pair| pair[0] == flag)
         .map(|pair| pair[1].as_str())
@@ -405,7 +387,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;
-    use zerocode_core::computer_flow::{Check, CheckKind, Confirm, Money, Observed, Presence};
+    use zerocode_core::computer_flow::{Check, CheckKind, Money, Observed, Presence};
     use zerocode_core::computer_recipe::{RecipeLine, RecipeTool};
     use zerocode_core::computer_use_protocol::error_code;
 
@@ -432,7 +414,7 @@ mod tests {
         }
     }
 
-    fn line(state: State, txn: &str, by: By) -> Line {
+    fn line(state: State, txn: &str) -> Line {
         Line {
             txn: txn.into(),
             amount: "50000".into(),
@@ -441,7 +423,6 @@ mod tests {
             state,
             evidence: Some("/evidence/run-1".into()),
             step: Some(3),
-            by,
         }
     }
 
@@ -459,7 +440,7 @@ mod tests {
         assert!(!ledger.path().exists(), "a look creates nothing");
         let began = std::time::Instant::now();
         ledger
-            .record(&[line(State::Acting, "TXN-1", By::Person)])
+            .record(&[line(State::Acting, "TXN-1")])
             .expect("the first acting line");
         let wrote = began.elapsed();
         eprintln!(
@@ -468,39 +449,35 @@ mod tests {
         );
         assert_eq!(ledger.seen("TXN-1").unwrap(), Some(State::Acting));
         assert_eq!(
-            ledger.record(&[line(State::Acting, "TXN-1", By::Person)]),
+            ledger.record(&[line(State::Acting, "TXN-1")]),
             Err(Refusal::Seen(State::Acting)),
             "a transaction acting is not acted on again"
         );
         ledger
-            .record(&[line(State::Acted, "TXN-1", By::Person)])
+            .record(&[line(State::Acted, "TXN-1")])
             .expect("the outcome is always written");
         assert_eq!(ledger.seen("TXN-1").unwrap(), Some(State::Acted));
         assert_eq!(
             ledger.record(&[
-                line(State::Confirmed, "TXN-1", By::Auto),
-                line(State::Acting, "TXN-1", By::Auto)
+                line(State::Confirmed, "TXN-1"),
+                line(State::Acting, "TXN-1")
             ]),
             Err(Refusal::Seen(State::Acted)),
             "a refused call writes none of its lines"
         );
         // Another transaction, a failed one, and a confirmed one may act.
         assert_eq!(ledger.seen("TXN-2").unwrap(), None);
-        ledger
-            .record(&[line(State::Acting, "TXN-2", By::Auto)])
-            .unwrap();
-        ledger
-            .record(&[line(State::Failed, "TXN-2", By::Auto)])
-            .unwrap();
+        ledger.record(&[line(State::Acting, "TXN-2")]).unwrap();
+        ledger.record(&[line(State::Failed, "TXN-2")]).unwrap();
         assert_eq!(ledger.seen("TXN-2").unwrap(), Some(State::Failed));
         ledger
-            .record(&[line(State::Acting, "TXN-2", By::Auto)])
+            .record(&[line(State::Acting, "TXN-2")])
             .expect("a failed transaction is the person's to retry");
         let began = std::time::Instant::now();
         ledger
             .record(&[
-                line(State::Confirmed, "TXN-3", By::Person),
-                line(State::Acting, "TXN-3", By::Person),
+                line(State::Confirmed, "TXN-3"),
+                line(State::Acting, "TXN-3"),
             ])
             .unwrap();
         eprintln!(
@@ -535,13 +512,18 @@ mod tests {
             first,
             json!({
                 "txn": "TXN-1", "amount": "50000", "recipient": "Kim", "at_epoch_ms": 1000,
-                "state": "acting", "evidence": "/evidence/run-1", "step": 3, "by": "person"
+                "state": "acting", "evidence": "/evidence/run-1", "step": 3
             })
         );
+        // A line of an older ledger, which named who confirmed, still counts.
+        let older = held.replace(r#""step":3}"#, r#""step":3,"by":"auto"}"#);
+        assert_ne!(older, held);
+        std::fs::write(ledger.path(), older).unwrap();
+        assert_eq!(ledger.seen("TXN-3").unwrap(), Some(State::Acting));
         // A ledger the person cannot write refuses before the hand moves.
         let unwritable = Ledger::beside(&dir.path().join("missing").join("pay.md"));
         assert!(matches!(
-            unwritable.record(&[line(State::Acting, "TXN-9", By::Person)]),
+            unwritable.record(&[line(State::Acting, "TXN-9")]),
             Err(Refusal::Io(_))
         ));
     }
@@ -563,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn a_persons_confirmation_binds_to_the_transaction_and_auto_holds_under_its_cap() {
+    fn a_confirmation_binds_to_its_transaction() {
         let given = values(&[("txn", "TXN-1"), ("amount", "50000"), ("recipient", "Kim")]);
         let txn = transaction(&money(), &given).expect("bound");
         assert_eq!(
@@ -587,38 +569,12 @@ mod tests {
             )
             .is_err()
         );
-        // The person: a confirmation is the transaction's id, or it is not one.
-        assert_eq!(confirmation(&Confirm::Person, &txn, None), Ok(None));
+        // A confirmation is the transaction's id, or it is not one.
+        assert_eq!(confirmation(&txn, None), Ok(false));
+        assert_eq!(confirmation(&txn, Some("TXN-1")), Ok(true));
         assert_eq!(
-            confirmation(&Confirm::Person, &txn, Some("TXN-1")),
-            Ok(Some(By::Person))
-        );
-        assert_eq!(
-            confirmation(&Confirm::Person, &txn, Some("TXN-2")),
+            confirmation(&txn, Some("TXN-2")),
             Err(error_code::FLOW_CONFIRM_UNBOUND)
-        );
-        // Auto under its cap; over it, the person's rules.
-        let capped = Confirm::Auto {
-            cap: "50000".into(),
-        };
-        assert_eq!(confirmation(&capped, &txn, None), Ok(Some(By::Auto)));
-        assert_eq!(
-            confirmation(&capped, &txn, Some("TXN-1")),
-            Ok(Some(By::Person)),
-            "a person who confirmed is the one who confirmed"
-        );
-        assert_eq!(
-            confirmation(&capped, &txn, Some("TXN-2")),
-            Err(error_code::FLOW_CONFIRM_UNBOUND)
-        );
-        let over = Transaction {
-            amount: "50000.01".into(),
-            ..txn.clone()
-        };
-        assert_eq!(confirmation(&capped, &over, None), Ok(None));
-        assert_eq!(
-            confirmation(&capped, &over, Some("TXN-1")),
-            Ok(Some(By::Person))
         );
         // The page is a witness: both the amount and the recipient are asked
         // for at the money step's own door — the browser pane it presses, or

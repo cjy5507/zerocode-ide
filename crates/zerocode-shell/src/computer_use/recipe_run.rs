@@ -14,13 +14,13 @@
 //! budget after a walk that reached its end, the probe's zero wait after
 //! one cut short —, sends its app acts with or without their picture by its
 //! evidence level (D10), stands the money gate before a Flow's money step
-//! (docs/design/flow-engine-guarded-money-path.md — the transaction given
-//! and confirmed, unseen by the ledger, shown by the page, one ledger line
-//! before the hand), and writes the report the one evidence writer keeps as
-//! the walk's record. Nothing here writes evidence: the caller hands the
-//! report to the writer. The one file the walk writes itself is a guarded
-//! Flow's ledger (`guarded::Ledger`), because its line must be on disk
-//! before the hand moves.
+//! (docs/design/flow-engine-guarded-money-path.md — the transaction given,
+//! unseen by the ledger, shown by the page, allowed by the person on the
+//! window's card, one ledger line before the hand), and writes the report the
+//! one evidence writer keeps as the walk's record. Nothing here writes
+//! evidence: the caller hands the report to the writer. The one file the walk
+//! writes itself is a guarded Flow's ledger (`guarded::Ledger`), because its
+//! line must be on disk before the hand moves.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -28,21 +28,22 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
-use zerocode_core::agent_browser;
+use zerocode_core::agent_browser::{self, BROWSER_ASK_MS};
 use zerocode_core::agent_emulator;
+use zerocode_core::card_words::{self, WORD_MAX_CHARS};
 use zerocode_core::computer_flow::{
-    Check, CheckKind, EvidenceLevel, Fingerprint, FlowRecord, FlowSpec, Money, Observed, Policy,
-    Presence, Target, judge, page_host, parse_flow,
+    Check, CheckKind, EvidenceLevel, FLOW_HEADING, FLOW_KEY_MONEY, Fingerprint, FlowRecord,
+    FlowSpec, Money, Observed, Policy, Presence, Target, judge, page_host, parse_flow,
 };
 use zerocode_core::computer_recipe::{
-    Plan, RECIPE_CHECKS, RecipeLine, RecipeStop, RecipeTool, TabBindingError, TabBindings,
-    browser_tab_target, is_tab_alias, preflight, recipe_landing_box, recipe_line_argv,
+    Plan, RECIPE_CHECKS, RECIPE_MARK_MONEY, RecipeLine, RecipeStop, RecipeTool, TabBindingError,
+    TabBindings, browser_tab_target, is_tab_alias, preflight, recipe_landing_box, recipe_line_argv,
     recipe_line_holds_ms, recipe_lines, recipe_step_argv,
 };
 use zerocode_core::computer_use::{
     COMPUTER_CLI, ComputerCommand, ComputerMethod, FLOW_BASELINE_PROBE_MS, FLOW_VERIFY_MS, Next,
-    WalkBudget, Walked, hold_of, look_until_settled, named_point, parse_command, refusal_delivery,
-    verb_method, walk, walk_budget_ms, walk_step_report,
+    WALK_UNWATCHED_PARAM, WalkBudget, Walked, hold_of, look_until_settled, named_point,
+    parse_command, refusal_delivery, verb_method, walk, walk_budget_ms, walk_step_report,
 };
 use zerocode_core::computer_use_protocol::frame::ShotFrame;
 use zerocode_core::computer_use_protocol::marks::ITEMS_KEY;
@@ -51,8 +52,9 @@ use zerocode_core::computer_use_protocol::{
 };
 use zerocode_hookd::TeamAnswer;
 
-use super::guarded::{self, By, Ledger, Line, Refusal, State, Transaction};
-use crate::cmd::browser::{WAIT_TIMED_OUT, pressed_rect};
+use super::confirm::{self, Decision};
+use super::guarded::{self, Ledger, Line, Refusal, State, Transaction};
+use crate::cmd::browser::{SITE_NAME_CHARS, WAIT_TIMED_OUT, pressed_rect};
 
 /// What a walk reads from the desk besides the steps it runs — each a seam a
 /// test replaces.
@@ -72,6 +74,9 @@ pub trait Desk {
     /// 2026-09-07): where a Flow's fingerprint is matched against the tabs
     /// the walk aims at, and what a browser act is bound to before it is sent.
     fn pages(&mut self) -> Vec<(String, String)>;
+    /// Ask the person whether the money step `card` names may be pressed, whose
+    /// control says `said`. `None` where their settings ask about no such press.
+    fn allows(&mut self, said: &str, card: &str) -> Option<Decision>;
 }
 
 /// The desk as it is: the helper's pointer and pictures, the one diff
@@ -146,6 +151,12 @@ impl Desk for LiveDesk {
             .collect();
         pages.sort();
         pages
+    }
+
+    fn allows(&mut self, said: &str, card: &str) -> Option<Decision> {
+        let kind = confirm::policy().money_kind(said)?;
+        let verb = ComputerMethod::RecipeRun.verb_name();
+        Some(confirm::ask_within(BROWSER_ASK_MS, kind, card, verb))
     }
 }
 
@@ -354,21 +365,28 @@ const MONEY_UNREAD: &str = "nobody read whether this money moved: the person loo
 /// not "run again from it", which it refuses as often as it is asked.
 const MONEY_SPENT: &str = "this step refuses a spent transaction every time: the person says whether that money moved, and what comes next";
 
+/// What to do at a money step the person did not allow. `next` is that step
+/// itself: to go on behind it would take the press for made by hand.
+pub(super) const MONEY_NOT_ALLOWED: &str = "nothing was pressed and the transaction is not spent: tell the person, and do not press it another way — if they still want it made, run again from next, this same step";
+
 /// What stands before a Flow's money step (design §1–§4), bound before the
-/// walk from the words the run was given: the transaction, who confirmed it
-/// (or nobody yet), the Flow's ledger — and, once the gate let the hand
-/// through, who it was that confirmed, for the outcome line.
+/// walk from the words the run was given: the transaction, whether it was
+/// confirmed, the Flow's ledger — and whether the gate let the hand through,
+/// for the outcome line.
 struct MoneyGate {
     policy: Policy,
     step: usize,
     name: String,
     txn: Transaction,
-    by: Option<By>,
+    /// Whether `--confirm` named the transaction. Whoever runs the walk can type
+    /// it, so the person is asked at the step (`asks`).
+    confirmed: bool,
+    asks: bool,
     ledger: Ledger,
     evidence: Option<String>,
     /// The lines watching the money whose baseline could not be read.
     unread: Vec<usize>,
-    acting: Cell<Option<By>>,
+    acting: Cell<bool>,
     /// Whether the money step's act went out, may have, or was left to the
     /// person to make by hand.
     spent: Cell<bool>,
@@ -388,7 +406,7 @@ impl MoneyGate {
             message: why,
         })?;
         let flag = confirm_flag(run.command);
-        let by = guarded::confirmation(&spec.confirm, &txn, flag).map_err(|code| Refused {
+        let confirmed = guarded::confirmation(&txn, flag).map_err(|code| Refused {
             code,
             message: format!(
                 "--confirm {} is not a confirmation of this transaction ({}): a confirmation is the transaction's own",
@@ -396,6 +414,9 @@ impl MoneyGate {
                 txn.txn
             ),
         })?;
+        // Nobody watches a job's walk, so nobody there can be asked: it waits.
+        let unwatched = run.command.params.get(WALK_UNWATCHED_PARAM) == Some(&Value::Bool(true));
+        let confirmed = confirmed && !unwatched;
         // The document's ledger says what moved. A rehearsal moves nothing: its
         // ledger is its own, in the folder it leaves.
         let document = Path::new(run.file);
@@ -415,17 +436,19 @@ impl MoneyGate {
                 .unwrap_or_default()
                 .to_string(),
             txn,
-            by,
+            confirmed,
+            // A rehearsal presses nothing, so it asks nobody.
+            asks: confirmed && run.command.params.get("arena").is_none(),
             ledger,
             evidence: run.evidence_dir.map(|dir| dir.display().to_string()),
             unread: Vec::new(),
-            acting: Cell::new(None),
+            acting: Cell::new(false),
             spent: Cell::new(false),
         })
     }
 
     /// One ledger line for this transaction.
-    fn line(&self, state: State, by: By, at_epoch_ms: i64) -> Line {
+    fn line(&self, state: State, at_epoch_ms: i64) -> Line {
         Line {
             txn: self.txn.txn.clone(),
             amount: self.txn.amount.clone(),
@@ -434,7 +457,6 @@ impl MoneyGate {
             state,
             evidence: self.evidence.clone(),
             step: Some(self.step),
-            by,
         }
     }
 
@@ -446,17 +468,112 @@ impl MoneyGate {
         )
     }
 
+    /// The question on the person's card: the site or the app first, where no
+    /// word of a page's or an agent's own can stand, then the recipe, the
+    /// transaction, its money and whom it goes to, and what the control says.
+    fn card(&self, place: &str, said: &str) -> String {
+        let money = format!("{} → {}", self.txn.amount, self.txn.recipient);
+        let words: [&str; 4] = [&self.name, &self.txn.txn, &money, said];
+        let shown = words.map(|words| card_words::shown(words, WORD_MAX_CHARS));
+        let place = card_words::shown(place, SITE_NAME_CHARS);
+        format!("{place} · {}", shown.join(" · "))
+    }
+
+    /// The money step through its gate. Where the person is asked it is here, on
+    /// the window's own card, once all that would refuse the step without them
+    /// has been read — the control it presses too, as its page tells it. After
+    /// their yes it is read again: a page goes on while a person reads. Then the
+    /// ledger's lines, on disk before the hand. It comes to what the control says
+    /// that they allowed, if they were asked, for its page to press that one and
+    /// no other ([`confirm::past_the_gate`]); beside it, the time they took.
+    fn through(
+        &self,
+        line: &RecipeLine,
+        argv: &[String],
+        deadline_ms: u64,
+        step: &mut impl FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+        desk: &RefCell<impl Desk>,
+        caller_waits: &impl Fn() -> bool,
+    ) -> (Result<Option<String>, Gated>, u64) {
+        let mut person_ms = 0;
+        let stands = |step: &mut _| {
+            self.before(line, |witnesses| {
+                check_walk(
+                    witnesses.iter(),
+                    FLOW_BASELINE_PROBE_MS,
+                    deadline_ms,
+                    step,
+                    desk,
+                    caller_waits,
+                )
+            })
+        };
+        let mut pass = || -> Result<Option<String>, Gated> {
+            stands(&mut *step)?;
+            let mut allowed = None;
+            if self.asks {
+                let place = || money_place(line.tool, argv, &mut *desk.borrow_mut());
+                let elsewhere =
+                    |why: String| (error_code::FLOW_PAGE_DISAGREES, why, RecipeStop::StepFailed);
+                let pressed = money_press(line, argv, &mut *step)?;
+                let said = money_said(line, argv, pressed.as_deref());
+                let Some(shown) = place() else {
+                    return Err(elsewhere(
+                        "the window does not know which site or app this step presses in".into(),
+                    ));
+                };
+                let asking = desk.borrow().elapsed_ms();
+                let answer = desk.borrow_mut().allows(&said, &self.card(&shown, &said));
+                person_ms = desk.borrow().elapsed_ms().saturating_sub(asking);
+                if let Some(answer) = answer {
+                    if answer != Decision::Allowed {
+                        return Err(self.not_allowed(answer));
+                    }
+                    stands(&mut *step)?;
+                    let now = place().unwrap_or_default();
+                    if now != shown {
+                        return Err(elsewhere(format!(
+                            "the person was asked about a press in {shown} and it would go to `{now}` now: nothing was pressed"
+                        )));
+                    }
+                    allowed = pressed.or(Some(said));
+                }
+            }
+            self.opens(desk.borrow().now_epoch_ms())?;
+            Ok(allowed)
+        };
+        let passed = pass();
+        (passed, person_ms)
+    }
+
+    /// The stop at a money step the person did not allow: theirs to make, with
+    /// nothing pressed and no line of it in the ledger.
+    fn not_allowed(&self, answer: Decision) -> Gated {
+        let (code, why) = match answer {
+            Decision::TimedOut => (
+                error_code::CONFIRMATION_TIMEOUT,
+                "nobody answered the card in time",
+            ),
+            Decision::Refused | Decision::Allowed => {
+                (error_code::CONFIRMATION_REFUSED, "the person said no")
+            }
+        };
+        (
+            code,
+            format!("{} was not pressed: {why}", self.said()),
+            RecipeStop::PersonsLastStep,
+        )
+    }
+
     /// The gate before the money step, in the design's order (§2–§4): a
     /// rehearsal ends here; a guarded step needs its confirmation, a
     /// transaction the ledger has not seen spent, a baseline for every line
-    /// that watches the money, a page that agrees — then
-    /// its `confirmed` and `acting` lines, on disk before the hand. `probe`
-    /// is the walk's own check road, asked at no wait.
+    /// that watches the money, a page that agrees. Nothing is written yet.
+    /// `probe` is the walk's own check road, asked at no wait.
     fn before(
         &self,
         line: &RecipeLine,
         probe: impl FnOnce(&[Check]) -> BTreeMap<usize, Observed>,
-        at_epoch_ms: i64,
     ) -> Result<(), Gated> {
         if self.policy == Policy::Dry {
             return Err((
@@ -469,11 +586,11 @@ impl MoneyGate {
                 RecipeStop::MoneyStep,
             ));
         }
-        let Some(by) = self.by else {
+        if !self.confirmed {
             return Err((
                 error_code::RECIPE_STOPPED,
                 format!(
-                    "{} waits for the person's confirmation — `{COMPUTER_CLI} recipe-run --name {} --start {} --confirm {} --params …` presses it",
+                    "{} waits for the person's yes — `{COMPUTER_CLI} recipe-run --name {} --start {} --confirm {} --params …` asks them on the window's card, and presses it if they allow it",
                     self.said(),
                     self.name,
                     self.step,
@@ -481,41 +598,14 @@ impl MoneyGate {
                 ),
                 RecipeStop::MoneyStep,
             ));
-        };
-        let seen = |state: State| {
-            (
-                error_code::FLOW_TXN_SEEN,
-                format!(
-                    "{} is already {} in {}: a transaction moves once{}",
-                    self.said(),
-                    state.as_str(),
-                    self.ledger.path().display(),
-                    if state == State::Acting {
-                        format!(" — unless another run is at it now, {MONEY_UNREAD}")
-                    } else {
-                        String::new()
-                    }
-                ),
-                RecipeStop::StepFailed,
-            )
-        };
-        let unwritten = |why: String| {
-            (
-                error_code::ACCESSIBILITY_ERROR,
-                format!(
-                    "the ledger {} could not be written, so the hand stays still: {why}",
-                    self.ledger.path().display()
-                ),
-                RecipeStop::StepFailed,
-            )
-        };
+        }
         if let Some(state) = self
             .ledger
             .seen(&self.txn.txn)
-            .map_err(|error| unwritten(error.to_string()))?
+            .map_err(|error| self.unwritten(&error))?
             .filter(|state| state.spent())
         {
-            return Err(seen(state));
+            return Err(self.seen(state));
         }
         // An event with no baseline cannot be told from one that already
         // stood: the press would go out with nobody able to say it landed.
@@ -535,35 +625,70 @@ impl MoneyGate {
             ));
         }
         guarded::page_agrees(line, &self.txn, probe)
-            .map_err(|why| (error_code::FLOW_PAGE_DISAGREES, why, RecipeStop::StepFailed))?;
-        // Who let the hand through, then the hand: two lines in one durable
-        // write, refused whole if another writer's acting line came first.
+            .map_err(|why| (error_code::FLOW_PAGE_DISAGREES, why, RecipeStop::StepFailed))
+    }
+
+    /// That the hand was let through, then the hand: two lines in one durable
+    /// write, refused whole if another writer's acting line came first.
+    fn opens(&self, at_epoch_ms: i64) -> Result<(), Gated> {
         self.ledger
             .record(&[
-                self.line(State::Confirmed, by, at_epoch_ms),
-                self.line(State::Acting, by, at_epoch_ms),
+                self.line(State::Confirmed, at_epoch_ms),
+                self.line(State::Acting, at_epoch_ms),
             ])
             .map_err(|refusal| match refusal {
-                Refusal::Seen(state) => seen(state),
-                Refusal::Io(error) => unwritten(error.to_string()),
+                Refusal::Seen(state) => self.seen(state),
+                Refusal::Io(error) => self.unwritten(&error),
             })?;
-        self.acting.set(Some(by));
+        self.acting.set(true);
         Ok(())
+    }
+
+    /// The refusal of a transaction the ledger holds spent.
+    fn seen(&self, state: State) -> Gated {
+        (
+            error_code::FLOW_TXN_SEEN,
+            format!(
+                "{} is already {} in {}: a transaction moves once{}",
+                self.said(),
+                state.as_str(),
+                self.ledger.path().display(),
+                if state == State::Acting {
+                    format!(" — unless another run is at it now, {MONEY_UNREAD}")
+                } else {
+                    String::new()
+                }
+            ),
+            RecipeStop::StepFailed,
+        )
+    }
+
+    /// The refusal of a ledger that cannot be read or written.
+    fn unwritten(&self, why: &std::io::Error) -> Gated {
+        (
+            error_code::ACCESSIBILITY_ERROR,
+            format!(
+                "the ledger {} could not be written, so the hand stays still: {why}",
+                self.ledger.path().display()
+            ),
+            RecipeStop::StepFailed,
+        )
     }
 
     /// After the oracle: the outcome line of a transaction the gate let
     /// through — `acted` when every line watching the money passed, `failed`
-    /// when nothing was pressed — and what the report says of it. A press that
-    /// went out and whose lines did not pass writes no outcome: a page can be
-    /// late, or say it in other words, so the transaction stays `acting`,
-    /// spent, and is not pressed a second time. Nor does a line that could not
-    /// be judged. A ledger that cannot take the outcome is said so, never
-    /// silently.
+    /// when nothing was pressed, whatever could not be read — and what the
+    /// report says of it. A press that went out, or may have, and whose lines did
+    /// not pass writes no outcome: a page can be late, or say it in other words,
+    /// so the transaction stays `acting`, spent, and is not pressed a second time.
+    /// A ledger that cannot take the outcome is said so, never silently.
     fn after(&self, record: &FlowRecord, at_epoch_ms: i64) -> Option<Value> {
-        let by = self.acting.get()?;
+        if !self.acting.get() {
+            return None;
+        }
         let state = if record.spec.money_acted(&record.verdict) {
             State::Acted
-        } else if self.spent.get() || record.spec.money_unknown(&record.verdict) {
+        } else if self.spent.get() {
             State::Acting
         } else {
             State::Failed
@@ -571,12 +696,11 @@ impl MoneyGate {
         let mut said = json!({
             "txn": self.txn.txn,
             "state": state.as_str(),
-            "by": by,
             "ledger": self.ledger.path().display().to_string(),
         });
         if state == State::Acting {
             said["next"] = json!(MONEY_UNREAD);
-        } else if let Err(refusal) = self.ledger.record(&[self.line(state, by, at_epoch_ms)]) {
+        } else if let Err(refusal) = self.ledger.record(&[self.line(state, at_epoch_ms)]) {
             said["unwritten"] = json!(refusal.to_string());
         }
         Some(said)
@@ -647,7 +771,7 @@ fn observed_browser_steps(
                 {
                     revisions.insert(label, revision);
                 }
-            } else if answer.exit_code != 0 || verb == "close" {
+            } else if (answer.exit_code != 0 && !confirm::only_read()) || verb == "close" {
                 revisions.remove(&label);
             }
         }
@@ -712,6 +836,14 @@ pub fn run(
         command
     });
     let (lines, start, mut decided) = decide(resumed.as_ref().unwrap_or(run.command), run.text)?;
+    if gate.is_none()
+        && let Some(line) = lines.iter().find(|line| line.money)
+    {
+        return Err(Refused::invalid(format!(
+            "step {} is marked `{RECIPE_MARK_MONEY}` and no `- {FLOW_KEY_MONEY}:` line under `{FLOW_HEADING}` names its transaction, so the person could not be asked about it",
+            line.step
+        )));
+    }
     let tabs = RefCell::new(
         TabBindings::prepare(
             &decided.planned,
@@ -1023,7 +1155,13 @@ fn stop_for(tool: RecipeTool, code: &str, check: bool) -> RecipeStop {
         // Browser and emulator checks are judged in the oracle pass;
         // a refusal in the ordinary steps means that step failed.
         (RecipeTool::Browser | RecipeTool::Emulator, _) => RecipeStop::StepFailed,
-        (_, error_code::CONFIRMATION_REQUIRED) => RecipeStop::PersonsLastStep,
+        // Theirs too once they were asked about it and did not allow it.
+        (
+            _,
+            error_code::CONFIRMATION_REQUIRED
+            | error_code::CONFIRMATION_REFUSED
+            | error_code::CONFIRMATION_TIMEOUT,
+        ) => RecipeStop::PersonsLastStep,
         // A password field: the person types it, then the walk goes on.
         (_, error_code::SECURE_INPUT) => RecipeStop::PersonsTurn,
         (_, error_code::STOPPED | error_code::BUDGET_EXCEEDED | error_code::PERSON_ASKED) => {
@@ -1080,11 +1218,7 @@ fn browser_act_outside(
     let host = if verb == "goto" {
         argv.get(2).and_then(|url| page_host(url))
     } else {
-        let label = argv.get(1)?;
-        desk.pages()
-            .into_iter()
-            .find(|(shown, _)| shown == label)
-            .and_then(|(_, url)| page_host(&url))
+        host_shown(desk, argv.get(1)?)
     };
     match host {
         Some(host) if print.allows(&Target::Host(host.clone())) => None,
@@ -1095,6 +1229,59 @@ fn browser_act_outside(
             "{verb} aims at a page whose host the window does not know"
         )),
     }
+}
+
+/// The host of the page the pane `label` shows, by the window's own records.
+fn host_shown(desk: &mut impl Desk, label: &str) -> Option<String> {
+    let mut pages = desk.pages().into_iter();
+    let (_, url) = pages.find(|(shown, _)| shown == label)?;
+    page_host(&url)
+}
+
+/// Where a money step presses, as the person's card names it: its page's site,
+/// or its app.
+fn money_place(tool: RecipeTool, argv: &[String], desk: &mut impl Desk) -> Option<String> {
+    match tool {
+        RecipeTool::Browser => host_shown(desk, argv.get(1)?),
+        _ => guarded::flag_value(argv, guarded::APP_FLAG).map(str::to_string),
+    }
+}
+
+/// What the control says that a money step presses in a page: the press itself,
+/// sent for its page to say what it would press and not press it
+/// ([`confirm::read_at_the_gate`]). One the page could not press is no question
+/// to ask. `None` for a click in an app.
+fn money_press(
+    line: &RecipeLine,
+    argv: &[String],
+    step: &mut impl FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+) -> Result<Option<String>, Gated> {
+    if line.tool != RecipeTool::Browser {
+        return Ok(None);
+    }
+    let (answer, held) = confirm::read_at_the_gate(|| step(line.tool, argv, &line.argv));
+    match held {
+        Some(held) => Ok(Some(held.said)),
+        None => Err((
+            error_code::UNANSWERED,
+            format!(
+                "its page did not say what this step presses — {}",
+                answer.stderr.trim()
+            ),
+            RecipeStop::StepFailed,
+        )),
+    }
+}
+
+/// What the person's card says a money step presses: what its page's control
+/// says (`pressed`), or the words a click in an app looks for. A control that
+/// says nothing stands there as the recipe writes its step.
+fn money_said(line: &RecipeLine, argv: &[String], pressed: Option<&str>) -> String {
+    let mut flags = ["--text", "--label"].iter();
+    pressed
+        .or_else(|| flags.find_map(|flag| guarded::flag_value(argv, flag)))
+        .filter(|said| !said.trim().is_empty())
+        .map_or_else(|| line.argv.join(" "), str::to_string)
 }
 
 /// The app a desktop act answered from, when it is not one of the
@@ -1410,7 +1597,11 @@ fn walk_lines(
             out_of_time: RecipeStop::Budget,
             clips_waits: false,
         },
-        |(line, _), argv| recipe_line_holds_ms(line.tool, argv),
+        |(line, _), argv| {
+            // The person's card stands its whole time, or is not raised.
+            let asks = line.money && gate.is_some_and(|gate| gate.asks);
+            recipe_line_holds_ms(line.tool, argv) + if asks { BROWSER_ASK_MS } else { 0 }
+        },
         |_, (line, plan)| match plan {
             Plan::Run(argv) => Next::Run(recipe_line_argv(line.tool, argv, framed)),
             Plan::Skip(why) => Next::Skip(why),
@@ -1454,30 +1645,22 @@ fn walk_lines(
                 return (finish(report, phases), Some(RecipeStop::StepFailed));
             }
             // The money gate (design §2–§4), at the money step alone: what it
-            // spent is the step's `gate` ms, beside its four phases.
+            // spent, the person's own time aside, is the step's `gate` ms,
+            // beside its four phases.
             let mut gate_ms = None;
+            let mut allowed = None;
             if let Some(gate) = gate.filter(|_| line.money) {
                 let gating = elapsed();
-                let at_epoch_ms = desk.borrow().now_epoch_ms();
-                let passed = gate.before(
-                    line,
-                    |witnesses| {
-                        check_walk(
-                            witnesses.iter(),
-                            FLOW_BASELINE_PROBE_MS,
-                            deadline_ms,
-                            step,
-                            desk,
-                            caller_waits,
-                        )
-                    },
-                    at_epoch_ms,
-                );
-                gate_ms = Some(elapsed().saturating_sub(gating));
-                if let Err((code, message, kind)) = passed {
-                    let mut report = refused_report(n, argv, code, message);
-                    report["gate"] = json!(gate_ms);
-                    return (finish(report, phases), Some(kind));
+                let (passed, person_ms) =
+                    gate.through(line, argv, deadline_ms, &mut *step, desk, caller_waits);
+                gate_ms = Some(elapsed().saturating_sub(gating + person_ms));
+                match passed {
+                    Ok(said) => allowed = said,
+                    Err((code, message, kind)) => {
+                        let mut report = refused_report(n, argv, code, message);
+                        report["gate"] = json!(gate_ms);
+                        return (finish(report, phases), Some(kind));
+                    }
                 }
             }
             let seed = region.and_then(|region| desk.borrow_mut().picture(region));
@@ -1493,7 +1676,7 @@ fn walk_lines(
             }
             let mut send = || step(tool, argv, &recipe_line_argv(tool, &line.argv, framed));
             let (answer, sent) = crate::run_evidence::observing(observed, || match gate_ms {
-                Some(_) => super::confirm::past_the_gate(send),
+                Some(_) => confirm::past_the_gate(allowed, send),
                 None => (send(), false),
             });
             phases.act = elapsed().saturating_sub(acting);
@@ -1674,6 +1857,11 @@ fn report(
             let code = error.as_ref().and_then(|error| error.get("code")).cloned();
             let advice = match code.as_ref().and_then(Value::as_str) {
                 Some(error_code::FLOW_TXN_SEEN) => MONEY_SPENT,
+                Some(error_code::CONFIRMATION_REFUSED | error_code::CONFIRMATION_TIMEOUT)
+                    if line.is_some_and(|line| line.money) =>
+                {
+                    MONEY_NOT_ALLOWED
+                }
                 _ => kind.advice(),
             };
             (
@@ -1691,7 +1879,10 @@ fn report(
     };
     let next = match (&walked.halted, stopped_at) {
         (Some((_, kind)), Some(at)) => {
-            let next = at + usize::from(kind.resumes_after());
+            let again = stop
+                .as_ref()
+                .is_some_and(|stop| stop["advice"] == MONEY_NOT_ALLOWED);
+            let next = at + usize::from(kind.resumes_after() && !again);
             (next <= lines.len()).then_some(next)
         }
         _ => None,
@@ -1803,6 +1994,15 @@ pub(crate) mod bench {
         pub(crate) pictures: &'a Cell<usize>,
         pub(crate) regions: &'a RefCell<Vec<[f64; 4]>>,
         pub(crate) pages: &'a RefCell<Vec<(String, String)>>,
+        pub(crate) person: &'a Person,
+    }
+
+    /// The person at the bench: the cards they were shown, each with what its
+    /// control says, what they answer to each and how long they take.
+    pub(crate) struct Person {
+        pub(crate) cards: RefCell<Vec<(String, String)>>,
+        pub(crate) answer: Cell<Option<Decision>>,
+        pub(crate) thinks_ms: Cell<u64>,
     }
 
     impl Desk for FakeDesk<'_> {
@@ -1827,6 +2027,12 @@ pub(crate) mod bench {
         fn pages(&mut self) -> Vec<(String, String)> {
             self.pages.borrow().clone()
         }
+        fn allows(&mut self, said: &str, card: &str) -> Option<Decision> {
+            let shown = (said.to_string(), card.to_string());
+            self.person.cards.borrow_mut().push(shown);
+            self.pause(Duration::from_millis(self.person.thinks_ms.get()));
+            self.person.answer.get()
+        }
     }
 
     pub(crate) struct Bench {
@@ -1834,6 +2040,7 @@ pub(crate) mod bench {
         pub(crate) pictures: Cell<usize>,
         pub(crate) regions: RefCell<Vec<[f64; 4]>>,
         pub(crate) pages: RefCell<Vec<(String, String)>>,
+        pub(crate) person: Person,
     }
 
     impl Bench {
@@ -1843,7 +2050,17 @@ pub(crate) mod bench {
                 pictures: Cell::new(0),
                 regions: RefCell::new(Vec::new()),
                 pages: RefCell::new(Vec::new()),
+                person: Person {
+                    cards: RefCell::new(Vec::new()),
+                    answer: Cell::new(Some(Decision::Refused)),
+                    thinks_ms: Cell::new(0),
+                },
             }
+        }
+        /// The person says yes to a money step's card.
+        pub(crate) fn allowing(self) -> Self {
+            self.person.answer.set(Some(Decision::Allowed));
+            self
         }
         /// The browser panes the window shows, `(label, url)`.
         pub(crate) fn showing(self, pages: &[(&str, &str)]) -> Self {
@@ -1864,6 +2081,7 @@ pub(crate) mod bench {
                 pictures: &self.pictures,
                 regions: &self.regions,
                 pages: &self.pages,
+                person: &self.person,
             }
         }
     }
@@ -2167,18 +2385,19 @@ mod tests {
 
     use super::bench::*;
     use super::*;
-    use crate::computer_use::guarded::{By, LEDGER_EXTENSION, Line, State};
+    use crate::computer_use::confirm::Asking;
+    use crate::computer_use::guarded::{LEDGER_EXTENSION, Line, State};
     use std::cell::Cell;
     use std::collections::{BTreeMap, BTreeSet};
     use zerocode_core::computer_flow::{
-        Check, CheckKind, Confirm, EvidenceLevel, Fingerprint, FlowSpec, Money, Policy,
+        Check, CheckKind, EvidenceLevel, Fingerprint, FlowSpec, Money, Policy,
     };
     use zerocode_core::computer_recipe::{
         RECIPE_HEADING_STEPS, RECIPE_MARK_MONEY, RECIPE_MARK_SEPARATOR, RecipeTool,
     };
     use zerocode_core::computer_use::{
-        COMPUTER_USE_PROTOCOL_VERSION, FLOW_BASELINE_PROBE_MS, FLOW_VERIFY_MS, WALKED_STEP_FLAGS,
-        WALKED_STEP_UNFRAMED_FLAGS,
+        COMPUTER_USE_PROTOCOL_VERSION, FLOW_BASELINE_PROBE_MS, FLOW_VERIFY_MS,
+        WALK_HELD_PRESS_SAID, WALKED_STEP_FLAGS, WALKED_STEP_UNFRAMED_FLAGS, parsed_deadline_ms,
     };
 
     #[test]
@@ -3034,7 +3253,6 @@ mod tests {
             },
             checks,
             money: None,
-            confirm: Confirm::Person,
             trigger: None,
         }
     }
@@ -3721,7 +3939,6 @@ mod tests {
     fn an_emulator_step_reports_its_phases_and_binds_to_the_recorded_package() {
         let spec = FlowSpec {
             money: None,
-            confirm: zerocode_core::computer_flow::Confirm::default(),
             trigger: None,
             policy: Policy::Dry,
             evidence: EvidenceLevel::Full,
@@ -3880,7 +4097,7 @@ mod tests {
     /// The guarded Flow of the design (docs/design/flow-engine-guarded-money-
     /// path.md §6): the recipient and the amount typed from the parameters,
     /// the press marked money, one event line watching the transfer.
-    fn money_flow(policy: Policy, confirm: Confirm) -> FlowSpec {
+    fn money_flow(policy: Policy) -> FlowSpec {
         FlowSpec {
             policy,
             money: Some(Money {
@@ -3889,7 +4106,6 @@ mod tests {
                 recipient: "recipient".into(),
                 step: 3,
             }),
-            confirm,
             ..flow(vec![check(
                 1,
                 CheckKind::Event,
@@ -3913,11 +4129,13 @@ mod tests {
     const PARAMS: &str = r#"{"txn":"TXN-1","amount":"50000","recipient":"Kim"}"#;
 
     /// The pane as a fake bank shows it: it agrees with the transaction (or
-    /// not), and the transfer completes once the press lands (or never). What
-    /// was sent is kept, and the ledger's text at the moment of the press.
+    /// not), its button says what it does, and the transfer completes once the
+    /// press lands (or never). What was sent is kept, and the ledger's text at
+    /// the moment of the press.
     struct Bank {
         agrees: bool,
         completes: bool,
+        says: Cell<&'static str>,
         /// The transfer line's finds, by their order, that the page does not
         /// answer: sent, and unread.
         unread: Option<usize>,
@@ -3933,6 +4151,7 @@ mod tests {
             Self {
                 agrees,
                 completes,
+                says: Cell::new("송금하기"),
                 unread: None,
                 watched: Cell::new(0),
                 sent: RefCell::new(Vec::new()),
@@ -3942,15 +4161,35 @@ mod tests {
             }
         }
 
+        /// A press as its page takes it (`zcHeldPress`): told to hold it, the
+        /// page says what it would press; told what the person allowed, it
+        /// presses that and nothing else.
+        fn press(&self) -> zerocode_hookd::TeamAnswer {
+            let mut request = json!({});
+            confirm::hold_press(&mut request);
+            let says = self.says.get();
+            match request["asks"]["allowed"].as_str() {
+                Some(allowed) if allowed != says => return browser_refused("held_changed"),
+                None if request["held"].is_array() => {
+                    confirm::left_to_person(&json!({ "kind": "transfer", "said": says }));
+                    return browser_refused(WALK_HELD_PRESS_SAID);
+                }
+                _ => {}
+            }
+            *self.ledger_at_press.borrow_mut() = std::fs::read_to_string(&self.ledger).ok();
+            self.pressed.set(true);
+            browser_said("클릭 이벤트를 보냈습니다")
+        }
+
         fn road(&self, argv: &[String]) -> zerocode_hookd::TeamAnswer {
-            self.sent.borrow_mut().push(argv.to_vec());
+            let mut sent = argv.to_vec();
+            if confirm::only_read() {
+                sent[0].push_str(" unpressed");
+            }
+            self.sent.borrow_mut().push(sent);
             match argv[0].as_str() {
                 "type" => browser_said("입력했습니다"),
-                "click" => {
-                    *self.ledger_at_press.borrow_mut() = std::fs::read_to_string(&self.ledger).ok();
-                    self.pressed.set(true);
-                    browser_said("클릭 이벤트를 보냈습니다")
-                }
+                "click" => self.press(),
                 "find" => {
                     if argv[2] == "송금이 완료되었습니다" {
                         self.watched.set(self.watched.get() + 1);
@@ -4010,7 +4249,7 @@ mod tests {
             resume_from: None,
             file,
             text,
-            deadline_ms: DEADLINE,
+            deadline_ms: parsed_deadline_ms(Some(command)),
             cwd: None,
             evidence_dir: Some(dir),
         }
@@ -4022,7 +4261,7 @@ mod tests {
     fn a_dry_flow_stops_before_its_money_step() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pay.md").display().to_string();
-        let text = money_doc(&money_flow(Policy::Dry, Confirm::Person));
+        let text = money_doc(&money_flow(Policy::Dry));
         let given = bench::command(&["--params", PARAMS]);
         let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
         let bank = Bank::new(dir.path(), true, true);
@@ -4078,7 +4317,7 @@ mod tests {
     fn a_guarded_flow_needs_its_money_parameters_and_stops_when_the_page_disagrees() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pay.md").display().to_string();
-        let text = money_doc(&money_flow(Policy::Guarded, Confirm::Person));
+        let text = money_doc(&money_flow(Policy::Guarded));
         let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
         let mut begun = None;
         for (why, extra, code, names) in [
@@ -4147,6 +4386,7 @@ mod tests {
             "the press waits for the person; no witness is asked before their word"
         );
         assert_eq!(report["stop"]["kind"], "money_step", "{report}");
+        assert!(bench.person.cards.borrow().is_empty(), "nobody was asked");
         assert_eq!(
             (report["stoppedAt"].clone(), report["next"].clone()),
             (json!(3), json!(3))
@@ -4193,11 +4433,248 @@ mod tests {
         );
         assert_eq!(report["next"], 3);
         assert!(
+            bench.person.cards.borrow().is_empty(),
+            "the person is not asked about a step that would be refused"
+        );
+        assert!(
             bank.ledger_lines().is_empty(),
             "a disagreeing page writes no ledger line"
         );
         assert_eq!(report["ran"][2]["ok"], false);
         assert_eq!(verdict_of(&report).map(|(pass, _)| pass), Some(false));
+    }
+
+    /// `--confirm` is typed by whoever runs the walk, an agent too, so the press
+    /// waits for the person's own yes on the window's card. A no, and no answer,
+    /// press nothing, write nothing and leave the transaction unspent. Their yes
+    /// lets one press through; a transaction already spent is not asked about.
+    #[test]
+    fn a_typed_confirmation_asks_the_person_and_only_their_yes_presses() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pay.md").display().to_string();
+        let text = money_doc(&money_flow(Policy::Guarded));
+        let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
+        let given = bench::command(&["--params", PARAMS, "--confirm", "TXN-1"]);
+        let walk = |answer, thinks_ms| {
+            bench.clock.set(0);
+            bench.person.answer.set(Some(answer));
+            bench.person.thinks_ms.set(thinks_ms);
+            let bank = Bank::new(dir.path(), true, true);
+            let report = run(
+                &pay(&given, &text, &file, dir.path()),
+                |_, argv, _| bank.road(argv),
+                |_, _, _| {},
+                |_| {},
+                bench.desk(false, None),
+                || true,
+            )
+            .expect("walked");
+            (bank, report)
+        };
+        for (answer, thinks_ms, code) in [
+            (Decision::Refused, 3_000, error_code::CONFIRMATION_REFUSED),
+            (
+                Decision::TimedOut,
+                BROWSER_ASK_MS,
+                error_code::CONFIRMATION_TIMEOUT,
+            ),
+        ] {
+            let (bank, report) = walk(answer, thinks_ms);
+            assert!(!bank.pressed.get() && !bank.ledger.exists(), "{report}");
+            let stop = &report["stop"];
+            assert_eq!(stop["kind"], "persons_last_step", "{report}");
+            assert_eq!(stop["code"], code, "{report}");
+            assert_eq!(stop["advice"], MONEY_NOT_ALLOWED, "{report}");
+            assert_eq!(report["next"], 3, "{report}");
+            assert!(report.get("money").is_none(), "{report}");
+            assert_eq!(report["ran"][2]["gate"], 0, "the wait is the person's");
+            assert_eq!(
+                bank.verbs().last().map(String::as_str),
+                Some("find 송금이 완료되었습니다"),
+                "the time left holds the report"
+            );
+        }
+        let (bank, report) = walk(Decision::Allowed, 3_000);
+        assert_eq!(report["done"], true, "{report}");
+        let presses = bank.verbs().iter().filter(|verb| *verb == "click").count();
+        assert_eq!((presses, bank.ledger_lines().len()), (1, 3), "{report}");
+        let (bank, report) = walk(Decision::Allowed, 0);
+        assert!(!bank.pressed.get(), "{report}");
+        assert_eq!(report["stop"]["code"], error_code::FLOW_TXN_SEEN);
+        let card = "stg.example · test · TXN-1 · 50000 → Kim · 송금하기";
+        let shown = ("송금하기".to_string(), card.to_string());
+        assert_eq!(*bench.person.cards.borrow(), vec![shown; 3]);
+    }
+
+    /// A step marked money with no money line has no gate to stand at: nothing of
+    /// its walk is sent, whether its document is a Flow or a plain recipe.
+    #[test]
+    fn a_step_marked_money_without_its_money_line_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pay.md").display().to_string();
+        let unnamed = money_doc(&FlowSpec {
+            money: None,
+            ..money_flow(Policy::Dry)
+        });
+        let (plain, _) = unnamed.split_once(FLOW_HEADING).expect("a Flow");
+        let given = bench::command(&["--params", PARAMS]);
+        for text in [unnamed.as_str(), plain] {
+            let refused = run(
+                &pay(&given, text, &file, dir.path()),
+                |_, argv, _| panic!("{argv:?} was sent"),
+                |_, _, _| {},
+                |_| {},
+                Bench::new().desk(false, None),
+                || true,
+            )
+            .expect_err(text);
+            assert_eq!(refused.code, error_code::INVALID_ARGUMENT, "{refused:?}");
+            assert!(refused.message.contains("step 3"), "{refused:?}");
+        }
+    }
+
+    /// With no window to put the card in, the live desk lets nothing through.
+    #[test]
+    fn a_card_with_nobody_to_ask_is_a_no() {
+        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let answer = LiveDesk::new().allows("송금하기", "a card");
+        assert_eq!(answer, Some(Decision::Refused));
+    }
+
+    /// The card says what the control says, or the words a click in an app looks
+    /// for, and of a control that says nothing what the recipe says of its step.
+    #[test]
+    fn the_card_says_what_the_control_says() {
+        for (step, pressed, shown) in [
+            (
+                "zerocode-browser click browser-1 #send",
+                Some("송금하기"),
+                "송금하기",
+            ),
+            (
+                "zerocode-browser click browser-1 #send",
+                Some(""),
+                "click browser-1 #send",
+            ),
+            (
+                "zerocode-computer click --app Mail --text 송금",
+                None,
+                "송금",
+            ),
+            (
+                "zerocode-computer click --app Mail --label 송금",
+                None,
+                "송금",
+            ),
+        ] {
+            let text = format!("{RECIPE_HEADING_STEPS}\n\n1. `{step}`\n");
+            let line = recipe_lines(&text).expect(step).remove(0);
+            assert_eq!(money_said(&line, &line.argv, pressed), shown, "{step}");
+        }
+    }
+
+    /// The person allows what they were shown: that control, on that page, for
+    /// the walk that asked. Where one of them is another by the time they answer,
+    /// nothing is pressed and the transaction is not spent.
+    #[test]
+    fn what_changed_while_the_person_read_the_card_is_not_pressed() {
+        let text = money_doc(&money_flow(Policy::Guarded));
+        let given = bench::command(&["--params", PARAMS, "--confirm", "TXN-1"]);
+        let disagrees = error_code::FLOW_PAGE_DISAGREES;
+        let spent = [State::Confirmed, State::Acting, State::Acted];
+        let failed = [State::Confirmed, State::Acting, State::Failed];
+        // What is another, what stops the walk, and the ledger's lines of it.
+        type Row<'a> = (&'a str, Option<&'a str>, &'a [State]);
+        let rows: [Row; 5] = [
+            ("nothing", None, &spent),
+            ("the amount", Some(disagrees), &[]),
+            ("the site", Some(disagrees), &[]),
+            ("the caller", Some(disagrees), &[]),
+            ("the control", Some(error_code::UNANSWERED), &failed),
+        ];
+        for (changed, code, states) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("pay.md").display().to_string();
+            let bench = Bench::new()
+                .showing(&[("browser-1", "https://stg.example/pay")])
+                .allowing();
+            let bank = Bank::new(dir.path(), true, true);
+            let asked = || !bench.person.cards.borrow().is_empty();
+            let report = run(
+                &pay(&given, &text, &file, dir.path()),
+                |_, argv, _| {
+                    match changed {
+                        "the amount" if asked() && argv.iter().any(|word| word == "50000") => {
+                            return browser_said(r#"{"count":0,"index":0}"#);
+                        }
+                        "the site" if asked() => {
+                            bench.show(&[("browser-1", "https://other.example/pay")]);
+                        }
+                        "the control" if asked() => bank.says.set("모두 송금하기"),
+                        _ => {}
+                    }
+                    bank.road(argv)
+                },
+                |_, _, _| {},
+                |_| {},
+                bench.desk(false, None),
+                || changed != "the caller" || !asked(),
+            )
+            .expect("walked");
+            assert_eq!(bench.person.cards.borrow().len(), 1, "{changed}: {report}");
+            assert_eq!(bank.pressed.get(), code.is_none(), "{changed}: {report}");
+            assert_eq!(report["stop"]["code"], json!(code), "{changed}: {report}");
+            assert_eq!(
+                report["next"],
+                json!(code.map(|_| 3)),
+                "{changed}: {report}"
+            );
+            let lines = bank.ledger_lines();
+            let written: Vec<State> = lines.iter().map(|line| line.state).collect();
+            assert_eq!(written, states, "{changed}: {report}");
+        }
+    }
+
+    /// The card is raised only while it can stand its whole time, and only where
+    /// somebody watches: a walk whose steps before it took too long stops out of
+    /// time, and a job's stops at its money step as one nobody confirmed.
+    #[test]
+    fn a_card_nobody_could_answer_in_time_is_not_raised() {
+        let text = money_doc(&money_flow(Policy::Guarded));
+        for (extra, typing_ms, stop) in [
+            (None, 40_000, "budget"),
+            (Some("--unwatched"), 0, "money_step"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("pay.md").display().to_string();
+            let mut words = vec!["--params", PARAMS, "--confirm", "TXN-1"];
+            words.extend(extra);
+            let given = bench::command(&words);
+            let bench = Bench::new()
+                .showing(&[("browser-1", "https://stg.example/pay")])
+                .allowing();
+            let bank = Bank::new(dir.path(), true, true);
+            let report = run(
+                &pay(&given, &text, &file, dir.path()),
+                |_, argv, _| {
+                    if argv[0] == "type" {
+                        bench.clock.set(bench.clock.get() + typing_ms);
+                    }
+                    bank.road(argv)
+                },
+                |_, _, _| {},
+                |_| {},
+                bench.desk(false, None),
+                || true,
+            )
+            .expect("walked");
+            assert_eq!(report["stop"]["kind"], stop, "{report}");
+            assert_eq!(report["next"], 3, "{report}");
+            assert!(bench.person.cards.borrow().is_empty(), "{report}");
+            assert!(!bank.pressed.get() && !bank.ledger.exists(), "{report}");
+        }
     }
 
     /// The line watching the money must be read on both sides of the press.
@@ -4208,8 +4685,10 @@ mod tests {
     fn a_money_step_whose_event_line_could_not_be_read_is_never_open_to_a_second_press() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pay.md").display().to_string();
-        let text = money_doc(&money_flow(Policy::Guarded, Confirm::Person));
-        let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
+        let text = money_doc(&money_flow(Policy::Guarded));
+        let bench = Bench::new()
+            .showing(&[("browser-1", "https://stg.example/pay")])
+            .allowing();
         let given = bench::command(&["--params", PARAMS, "--confirm", "TXN-1"]);
         let walk = |bank: &Bank| {
             run(
@@ -4293,16 +4772,16 @@ mod tests {
                 RecipeTool::Computer,
                 &["wait-for", "--app", "Mail", "--text", "Sent"],
             )],
-            ..money_flow(Policy::Guarded, Confirm::Person)
+            ..money_flow(Policy::Guarded)
         };
         let text = format!(
             "# Pay\n\n{RECIPE_HEADING_STEPS}\n\n\
              1. `zerocode-computer type-text --app Mail --text {{{{recipient}}}}`\n\
              2. `zerocode-computer type-text --app Mail --text {{{{amount}}}}`\n\
-             3. `zerocode-computer click --app Mail --x 1 --y 1`{RECIPE_MARK_SEPARATOR}{RECIPE_MARK_MONEY}\n\n{}",
+             3. `zerocode-computer click --app Mail --text Send`{RECIPE_MARK_SEPARATOR}{RECIPE_MARK_MONEY}\n\n{}",
             spec.written()
         );
-        let bench = Bench::new();
+        let bench = Bench::new().allowing();
         // One run of `txn`: how its event line answers before and after the
         // press. Whether the press went out, and the report.
         let walk = |txn: &str, before: &str, after: &str| {
@@ -4313,6 +4792,7 @@ mod tests {
                 &pay(&given, &text, &file, dir.path()),
                 |_, argv, _| match argv[0].as_str() {
                     "click" => {
+                        assert_eq!(Asking::HandBack.at_the_gate(), Asking::Person);
                         pressed.set(true);
                         ok()
                     }
@@ -4351,6 +4831,9 @@ mod tests {
         let (pressed, report) = walk("TXN-3", absent, "seen");
         assert!(pressed, "{report}");
         assert_eq!(report["money"]["state"], "acted", "{report}");
+        let card = "Mail · test · TXN-3 · 50000 → Kim · Send".to_string();
+        let last = bench.person.cards.borrow().last().cloned();
+        assert_eq!(last, Some(("Send".to_string(), card)));
     }
 
     /// A web page leaves a press that says it pays to the person — but not the
@@ -4359,29 +4842,20 @@ mod tests {
     /// nothing written.
     #[test]
     fn a_confirmed_money_step_is_pressed_though_its_button_says_it_pays() {
-        use crate::computer_use::confirm::{hold_press, may_ask};
-        use zerocode_core::computer_use::WALK_HELD_PRESS_SAID;
-
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pay.md").display().to_string();
-        let spec = money_flow(Policy::Guarded, Confirm::Person);
-        let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
+        let spec = money_flow(Policy::Guarded);
+        let bench = Bench::new()
+            .showing(&[("browser-1", "https://stg.example/pay")])
+            .allowing();
         let given = bench::command(&["--params", PARAMS, "--confirm", "TXN-1"]);
         let walk = |text: &str| {
             let bank = Bank::new(dir.path(), true, true);
             let report = run(
                 &pay(&given, text, &file, dir.path()),
                 |_, argv, _| {
-                    let on_the_page = async {
-                        let mut request = json!({});
-                        hold_press(&mut request);
-                        if argv[0] == "click" && request["held"].is_array() {
-                            browser_refused(WALK_HELD_PRESS_SAID)
-                        } else {
-                            bank.road(argv)
-                        }
-                    };
-                    tauri::async_runtime::block_on(may_ask(None, on_the_page)).0
+                    let on_the_page = async { bank.road(argv) };
+                    tauri::async_runtime::block_on(confirm::may_ask(None, on_the_page)).0
                 },
                 |_, _, _| {},
                 |_| {},
@@ -4408,13 +4882,15 @@ mod tests {
 
     /// What moved stands in the document's ledger, and a rehearsal over a
     /// recorded folder moves nothing: it keeps a ledger in its own folder, so
-    /// neither spends a transaction of the other.
+    /// neither spends a transaction of the other, and it asks nobody.
     #[test]
     fn a_rehearsal_spends_no_transaction_of_the_documents() {
         let recipes = tempfile::tempdir().unwrap();
         let file = recipes.path().join("pay.md").display().to_string();
-        let text = money_doc(&money_flow(Policy::Guarded, Confirm::Person));
-        let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
+        let text = money_doc(&money_flow(Policy::Guarded));
+        let bench = Bench::new()
+            .showing(&[("browser-1", "https://stg.example/pay")])
+            .allowing();
         let rehearsed: &[&str] = &["--arena", "/recorded"];
         for (extra, lines) in [(rehearsed, 0), (&[], 3), (rehearsed, 3)] {
             let confirmed: &[&str] = &["--params", PARAMS, "--confirm", "TXN-1"];
@@ -4438,61 +4914,71 @@ mod tests {
                 "{report}"
             );
         }
+        let cards = bench.person.cards.borrow().len();
+        assert_eq!(cards, 1, "only the run that presses asks");
     }
 
     /// Whatever stops a walk at its money step or behind it, a transaction
     /// whose press went out, may have, or was left to the person stays spent,
     /// and its report never says to run that step again. One that was surely
-    /// not pressed may be tried again.
+    /// not pressed may be tried again, though nobody could read its event line.
     #[test]
     fn a_money_press_that_may_have_gone_out_leaves_the_transaction_spent() {
-        use crate::computer_use::confirm::went_out;
-        use zerocode_core::computer_use::WALK_HELD_PRESS_SAID;
-
         let held = || browser_refused(WALK_HELD_PRESS_SAID);
         let nowhere = || browser_refused("no element matches #send");
         let unheard = || {
-            went_out();
+            confirm::went_out();
             browser_refused("the page did not answer")
         };
         let gone = || refused(error_code::ELEMENT_NOT_FOUND);
         let left = || refused(error_code::CONFIRMATION_REQUIRED);
+        let denied = || refused(error_code::CONFIRMATION_REFUSED);
         let late = || refused(error_code::ACTION_TIMEOUT);
         // The step, how it is answered, where the walk stops, and what it says
         // to do. Only a step told to be run again leaves its transaction open.
         type Row<'a> = (&'a str, &'a dyn Fn() -> TeamAnswer, usize, &'a str);
         let theirs = RecipeStop::PersonsLastStep.advice();
         let again = RecipeStop::StepFailed.advice();
-        let rows: [Row; 7] = [
+        let rows: [Row; 8] = [
             ("#receipt", &held, 4, theirs),
             ("#send", &held, 3, theirs),
             ("#send", &unheard, 3, MONEY_UNREAD),
             ("#send", &nowhere, 3, again),
             ("Mail", &left, 3, theirs),
+            ("Mail", &denied, 3, MONEY_NOT_ALLOWED),
             ("Mail", &late, 3, MONEY_UNREAD),
             ("Mail", &gone, 3, again),
         ];
 
         let mark = format!("{RECIPE_MARK_SEPARATOR}{RECIPE_MARK_MONEY}\n");
-        let page = money_doc(&money_flow(Policy::Guarded, Confirm::Person)).replace(
+        let page = money_doc(&money_flow(Policy::Guarded)).replace(
             &mark,
             &format!("{mark}4. `zerocode-browser click browser-1 #receipt`\n"),
         );
         let app = page.replace(
             "zerocode-browser click browser-1 #send",
-            "zerocode-computer click --app Mail --x 1 --y 1",
+            "zerocode-computer click --app Mail --text Send",
         );
-        let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
+        let bench = Bench::new()
+            .showing(&[("browser-1", "https://stg.example/pay")])
+            .allowing();
         let given = bench::command(&["--params", PARAMS, "--confirm", "TXN-1"]);
-        for (row, (at, answer, stopped_at, advice)) in rows.into_iter().enumerate() {
+        let rows = rows.into_iter().enumerate();
+        for ((row, (at, answer, stopped_at, advice)), unread) in
+            rows.flat_map(|row| [(row, None), (row, Some(2))])
+        {
             let dir = tempfile::tempdir().unwrap();
             let file = dir.path().join("pay.md").display().to_string();
-            let bank = Bank::new(dir.path(), true, false);
+            let bank = Bank {
+                unread,
+                ..Bank::new(dir.path(), true, false)
+            };
             let text = if at == "Mail" { &app } else { &page };
             let report = run(
                 &pay(&given, text, &file, dir.path()),
                 |tool, argv, _| {
-                    if argv[0] == "click" && argv.iter().any(|word| word == at) {
+                    let presses = argv[0] == "click" && !confirm::only_read();
+                    if presses && argv.iter().any(|word| word == at) {
                         answer()
                     } else if tool == RecipeTool::Browser {
                         bank.road(argv)
@@ -4506,28 +4992,60 @@ mod tests {
                 || true,
             )
             .expect("walked");
+            let row = format!("row {row}, unread {unread:?}: {report}");
             let states: Vec<State> = bank.ledger_lines().iter().map(|line| line.state).collect();
             let mut wanted = vec![State::Confirmed, State::Acting];
-            if advice == again {
+            if [again, MONEY_NOT_ALLOWED].contains(&advice) {
                 wanted.push(State::Failed);
             }
-            assert_eq!(states, wanted, "row {row}: {report}");
-            assert_eq!(report["stoppedAt"], stopped_at, "row {row}: {report}");
-            assert_eq!(report["stop"]["advice"], advice, "row {row}: {report}");
+            assert_eq!(states, wanted, "{row}");
+            assert_eq!(report["stoppedAt"], stopped_at, "{row}");
+            assert_eq!(report["stop"]["advice"], advice, "{row}");
+            let persons = [theirs, MONEY_NOT_ALLOWED].contains(&advice);
+            let kind = report["stop"]["kind"] == RecipeStop::PersonsLastStep.as_str();
+            assert!(!persons || kind, "{row}");
         }
+    }
+
+    /// A press read for the person's card is no act on its tab: the press itself
+    /// still names the look its walk had of it. One that was refused is.
+    #[test]
+    fn a_press_only_read_keeps_the_look_its_walk_had_of_the_tab() {
+        let sent = RefCell::new(Vec::new());
+        let mut step = observed_browser_steps(|_, argv, _| {
+            sent.borrow_mut().push(argv.join(" "));
+            match argv[0].as_str() {
+                "marks" => browser_said(r#"{"items":[],"workspaceRevision":7}"#),
+                _ => browser_refused("held"),
+            }
+        });
+        let mut send = |argv: &[&str]| {
+            let argv = words(argv);
+            step(RecipeTool::Browser, &argv, &argv)
+        };
+        let press = ["click", "browser-1", "#send"];
+        send(&["marks", "browser-1", "--json"]);
+        confirm::read_at_the_gate(|| send(&press));
+        send(&press);
+        send(&press);
+        let named = |line: &String| line.contains("--workspace-revision 7");
+        let named: Vec<bool> = sent.borrow()[1..].iter().map(named).collect();
+        assert_eq!(named, [true, true, false], "{sent:?}");
     }
 
     /// The ledger line comes before the hand: `acting` is on disk when the
     /// press goes down the road, and `acted` follows when the event line
     /// watching the money passes: when it does not, `acting` stays; a
     /// transaction the ledger has seen acting or acted is refused at the money
-    /// step; an auto confirmation under its cap needs nobody, over it the person.
+    /// step; and nothing its document says lets one through without the person.
     #[test]
     fn a_guarded_money_step_writes_acting_before_the_hand_and_acted_after_its_event_line() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("pay.md").display().to_string();
-        let text = money_doc(&money_flow(Policy::Guarded, Confirm::Person));
-        let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
+        let text = money_doc(&money_flow(Policy::Guarded));
+        let bench = Bench::new()
+            .showing(&[("browser-1", "https://stg.example/pay")])
+            .allowing();
         let bank = Bank::new(dir.path(), true, true);
         let given = bench::command(&["--params", PARAMS, "--confirm", "TXN-1"]);
         let began = std::time::Instant::now();
@@ -4550,9 +5068,13 @@ mod tests {
                 "type",
                 "find 50000",
                 "find Kim",
+                "click unpressed",
+                "find 50000",
+                "find Kim",
                 "click",
                 "find 송금이 완료되었습니다"
-            ]
+            ],
+            "the page is read before the person is asked, and again after their yes"
         );
         let at_press = bank
             .ledger_at_press
@@ -4566,14 +5088,13 @@ mod tests {
         assert_eq!(
             acting.iter().map(|row| row.state).collect::<Vec<_>>(),
             [State::Confirmed, State::Acting],
-            "who let the hand through, then the hand: {at_press}"
+            "that the hand was let through, then the hand: {at_press}"
         );
         assert_eq!(
             (
                 acting[1].txn.as_str(),
                 acting[1].amount.as_str(),
                 acting[1].recipient.as_str(),
-                acting[1].by,
                 acting[1].step,
                 acting[1].evidence.as_deref(),
             ),
@@ -4581,7 +5102,6 @@ mod tests {
                 "TXN-1",
                 "50000",
                 "Kim",
-                By::Person,
                 Some(3),
                 Some(dir.path().display().to_string().as_str()),
             )
@@ -4632,70 +5152,46 @@ mod tests {
         );
         assert_eq!(bank.ledger_lines().len(), 3, "a refusal writes nothing");
 
-        // Auto under its cap: nobody asked, the ledger says auto.
-        let capped = money_doc(&money_flow(
-            Policy::Guarded,
-            Confirm::Auto {
-                cap: "60000".into(),
-            },
-        ));
-        let auto = Bank::new(dir.path(), true, true);
+        assert_eq!(bench.person.cards.borrow().len(), 1, "nor asked about");
+
+        // A document that names an amount nobody is asked about is refused, and
+        // without `--confirm` the walk waits at the step: neither presses.
+        let waits = Bank::new(dir.path(), true, true);
         let given = bench::command(&[
             "--params",
             r#"{"txn":"TXN-2","amount":"50000","recipient":"Kim"}"#,
         ]);
-        let report = run(
-            &pay(&given, &capped, &file, dir.path()),
-            |_, argv, _| auto.road(argv),
-            |_, _, _| {},
-            |_| {},
-            bench.desk(false, None),
-            || true,
-        )
-        .expect("walked");
-        assert_eq!(report["done"], true, "{report}");
-        let lines = auto.ledger_lines();
-        assert_eq!(lines.len(), 6, "{lines:?}");
-        assert_eq!(
-            lines[3..]
-                .iter()
-                .map(|row| (row.txn.as_str(), row.state, row.by))
-                .collect::<Vec<_>>(),
-            [
-                ("TXN-2", State::Confirmed, By::Auto),
-                ("TXN-2", State::Acting, By::Auto),
-                ("TXN-2", State::Acted, By::Auto)
-            ]
-        );
-
-        // Over the cap: the person's rules — the card, and no press.
-        let over = Bank::new(dir.path(), true, true);
-        let given = bench::command(&[
-            "--params",
-            r#"{"txn":"TXN-3","amount":"60000.01","recipient":"Kim"}"#,
-        ]);
-        let report = run(
-            &pay(&given, &capped, &file, dir.path()),
-            |_, argv, _| over.road(argv),
-            |_, _, _| {},
-            |_| {},
-            bench.desk(false, None),
-            || true,
-        )
-        .expect("walked to the money step");
+        let walk = |text: &str| {
+            run(
+                &pay(&given, text, &file, dir.path()),
+                |_, argv, _| waits.road(argv),
+                |_, _, _| {},
+                |_| {},
+                bench.desk(false, None),
+                || true,
+            )
+        };
+        let capped = text.replacen("- money:", "- confirm: auto cap=60000\n- money:", 1);
+        let refused = walk(&capped).expect_err("an amount nobody is asked about");
+        assert!(refused.message.contains("auto cap=60000"), "{refused:?}");
+        assert!(waits.sent.borrow().is_empty(), "nothing moved");
+        let report = walk(&text).expect("walked to the money step");
         assert_eq!(report["stop"]["kind"], "money_step", "{report}");
-        assert!(!over.verbs().iter().any(|verb| verb == "click"));
-        assert_eq!(over.ledger_lines().len(), 6);
+        assert!(!waits.pressed.get(), "{report}");
+        assert_eq!(waits.ledger_lines().len(), 3, "{report}");
+        assert_eq!(bench.person.cards.borrow().len(), 1);
 
         // The page never says the transfer is done: the transaction stays
         // spent, the verdict is not green, and the person looks.
         let stuck = Bank::new(dir.path(), true, false);
         let given = bench::command(&[
             "--params",
-            r#"{"txn":"TXN-4","amount":"50000","recipient":"Kim"}"#,
+            r#"{"txn":"TXN-3","amount":"50000","recipient":"Kim"}"#,
+            "--confirm",
+            "TXN-3",
         ]);
         let report = run(
-            &pay(&given, &capped, &file, dir.path()),
+            &pay(&given, &text, &file, dir.path()),
             |_, argv, _| stuck.road(argv),
             |_, _, _| {},
             |_| {},
@@ -4705,7 +5201,7 @@ mod tests {
         .expect("walked");
         let lines = stuck.ledger_lines();
         assert_eq!(
-            lines[6..].iter().map(|row| row.state).collect::<Vec<_>>(),
+            lines[3..].iter().map(|row| row.state).collect::<Vec<_>>(),
             [State::Confirmed, State::Acting],
             "{lines:?}"
         );
@@ -4713,7 +5209,7 @@ mod tests {
         assert_eq!(verdict_of(&report).map(|(pass, _)| pass), Some(false));
 
         // The gate's cost against the same walk with nothing to guard.
-        let plain = money_doc(&money_flow(Policy::Dry, Confirm::Person));
+        let plain = money_doc(&money_flow(Policy::Dry));
         let rehearsal = Bank::new(dir.path(), true, true);
         let given = bench::command(&["--params", PARAMS]);
         let began = std::time::Instant::now();

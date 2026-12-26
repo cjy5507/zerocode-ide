@@ -17,9 +17,9 @@ use serde_json::Value;
 use crate::agent_browser;
 use crate::agent_emulator;
 use crate::computer_recipe::{
-    NumberedLine, RECIPE_CHECKS, RECIPE_MARK_MONEY, RECIPE_MARK_SEPARATOR, RecipeTool, money_step,
-    numbered_code_span, recipe_command_words, recipe_line_text, recipe_lines, recipe_param_name,
-    section,
+    NumberedLine, RECIPE_CHECKS, RECIPE_MARK_MONEY, RECIPE_MARK_SEPARATOR, RecipeLine, RecipeTool,
+    money_step, numbered_code_span, recipe_command_words, recipe_line_text, recipe_lines,
+    recipe_param_name, section,
 };
 use crate::computer_use::{COMPUTER_USE_PROTOCOL_VERSION, parse_command, verb_method};
 use crate::computer_use_protocol::{
@@ -72,10 +72,8 @@ pub const FLOW_MONEY_ID: &str = "id";
 pub const FLOW_MONEY_AMOUNT: &str = "amount";
 pub const FLOW_MONEY_RECIPIENT: &str = "recipient";
 pub const FLOW_MONEY_FIELDS: [&str; 3] = [FLOW_MONEY_ID, FLOW_MONEY_AMOUNT, FLOW_MONEY_RECIPIENT];
-/// The confirm line's first word, and the one field `auto` takes.
+/// The confirm line's one word: nobody but the person confirms a money step.
 pub const FLOW_CONFIRM_PERSON: &str = "person";
-pub const FLOW_CONFIRM_AUTO: &str = "auto";
-pub const FLOW_CONFIRM_CAP: &str = "cap";
 /// The amount grammar's one mark: the decimal point.
 const FLOW_AMOUNT_POINT: char = '.';
 /// `- ` opens a Flow line, `:` parts its key from its value, `,` parts the
@@ -134,7 +132,7 @@ fn words_of<T: Copy>(all: impl IntoIterator<Item = T>, as_str: fn(T) -> &'static
 
 /// A line's `field=value` words held by field — each field one of `fields`
 /// and given once, refused by name otherwise. The one reader the
-/// fingerprint line, the money line and an auto confirmation share.
+/// fingerprint line and the money line share.
 fn fielded<'a>(
     value: &'a str,
     of: &str,
@@ -191,8 +189,8 @@ impl Policy {
 /// An amount as a document or a caller writes it: digits, at most one
 /// decimal point with digits on both sides — no sign, no currency, no
 /// thousands mark, no exponent (the review's P0 3: a financial value is
-/// never guessed). Two amounts compare exactly, digit by digit, in the
-/// unit the document writes; no float ever sees them.
+/// never guessed). Two amounts are one by their digits; no float ever sees
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Amount {
     /// The whole digits without leading zeros (`0` when none).
@@ -216,22 +214,6 @@ impl Amount {
             whole: if whole.is_empty() { "0" } else { whole }.to_string(),
             fraction: fraction.trim_end_matches('0').to_string(),
         })
-    }
-}
-
-impl Ord for Amount {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (self.whole.len(), &self.whole, &self.fraction).cmp(&(
-            other.whole.len(),
-            &other.whole,
-            &other.fraction,
-        ))
-    }
-}
-
-impl PartialOrd for Amount {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
     }
 }
 
@@ -285,69 +267,6 @@ impl Money {
             recipient: name(FLOW_MONEY_RECIPIENT)?,
             step: 0,
         })
-    }
-}
-
-/// How a guarded money step is confirmed (design §4): by the person, bound
-/// to the transaction — or without anyone under a cap the document writes
-/// in the amount's own unit, by the person above it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "by", rename_all = "lowercase")]
-pub enum Confirm {
-    #[default]
-    Person,
-    Auto {
-        cap: String,
-    },
-}
-
-impl Confirm {
-    /// Whether an amount moves without the person: under an auto cap.
-    #[must_use]
-    pub fn covers(&self, amount: &Amount) -> bool {
-        match self {
-            Self::Person => false,
-            Self::Auto { cap } => Amount::read(cap).is_ok_and(|cap| *amount <= cap),
-        }
-    }
-
-    fn written(&self) -> String {
-        match self {
-            Self::Person => FLOW_CONFIRM_PERSON.to_string(),
-            Self::Auto { cap } => {
-                format!("{FLOW_CONFIRM_AUTO} {FLOW_CONFIRM_CAP}{FLOW_FIELD_VALUE}{cap}")
-            }
-        }
-    }
-
-    /// The confirm line's words: `person` alone, or `auto cap=<amount>`.
-    fn read(value: &str) -> Result<Self, String> {
-        let grammar = || {
-            format!(
-                "`{FLOW_CONFIRM_PERSON}` | `{FLOW_CONFIRM_AUTO} {FLOW_CONFIRM_CAP}{FLOW_FIELD_VALUE}<amount>`"
-            )
-        };
-        let (word, rest) = value
-            .split_once(char::is_whitespace)
-            .map_or((value, ""), |(word, rest)| (word, rest.trim()));
-        match word {
-            FLOW_CONFIRM_PERSON if rest.is_empty() => Ok(Self::Person),
-            FLOW_CONFIRM_PERSON => Err(format!(
-                "`{FLOW_CONFIRM_PERSON}` takes no words, not `{rest}`: {}",
-                grammar()
-            )),
-            FLOW_CONFIRM_AUTO => {
-                let held = fielded(rest, FLOW_CONFIRM_AUTO, &[FLOW_CONFIRM_CAP])?;
-                let cap = held
-                    .get(FLOW_CONFIRM_CAP)
-                    .ok_or_else(|| format!("`{FLOW_CONFIRM_AUTO}` needs its cap: {}", grammar()))?;
-                Amount::read(cap).map_err(|why| format!("{FLOW_CONFIRM_CAP}: {why}"))?;
-                Ok(Self::Auto {
-                    cap: (*cap).to_string(),
-                })
-            }
-            other => Err(format!("`{other}` is not a confirmation: {}", grammar())),
-        }
     }
 }
 
@@ -670,9 +589,6 @@ pub struct FlowSpec {
     /// The money line, when the Flow moves money (design §1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub money: Option<Money>,
-    /// How the money step is confirmed: the person's unless written (§4).
-    #[serde(default)]
-    pub confirm: Confirm,
     /// What starts a round: an event line asked past where it stood after
     /// the last round. Absent from a record written before triggers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -705,18 +621,6 @@ impl FlowSpec {
             })
     }
 
-    /// Whether a line watching the money could not be judged: nobody can say
-    /// the money moved, and nobody can say it did not.
-    #[must_use]
-    pub fn money_unknown(&self, verdict: &FlowVerdict) -> bool {
-        self.money_lines().any(|check| {
-            verdict
-                .lines
-                .iter()
-                .any(|line| line.id == check.id && line.status == LineStatus::NotEvaluable)
-        })
-    }
-
     /// The two sections as a recipe document carries them, after its steps —
     /// what `parse_flow` reads back to this same spec.
     #[must_use]
@@ -740,7 +644,6 @@ impl FlowSpec {
         }
         if let Some(money) = &self.money {
             line(FLOW_KEY_MONEY, &money.written());
-            line(FLOW_KEY_CONFIRM, &self.confirm.written());
         }
         out.push_str(&format!("\n{FLOW_HEADING_CHECKS}\n\n"));
         for check in &self.checks {
@@ -855,7 +758,9 @@ fn parse_flow_legacy(text: &str) -> Result<Option<FlowSpec>, String> {
 /// The money contracts a document keeps before it is walked (design
 /// §1–§4): a `guarded` Flow names its money line; a money line binds to
 /// exactly one step marked `— money`, and has a required event line to
-/// watch that step's outcome.
+/// watch that step's outcome. The person allows one press on the window's
+/// card, so that step is one click on a button that is named there: by its
+/// page, which is asked before it, or by the words the click looks for in an app.
 fn bind_money(spec: &mut FlowSpec, text: &str) -> Result<(), String> {
     let Some(money) = spec.money.as_mut() else {
         if spec.policy == Policy::Guarded {
@@ -866,11 +771,23 @@ fn bind_money(spec: &mut FlowSpec, text: &str) -> Result<(), String> {
         }
         return Ok(());
     };
-    money.step = money_step(&recipe_lines(text)?)?.ok_or_else(|| {
+    let lines = recipe_lines(text)?;
+    money.step = money_step(&lines)?.ok_or_else(|| {
         format!(
             "the `{FLOW_KEY_MONEY}` line names a transaction but no step is marked `{RECIPE_MARK_MONEY}`"
         )
     })?;
+    let RecipeLine { tool, argv, .. } = &lines[money.step - 1];
+    let has = |flag: &str| argv.iter().any(|word| word == flag);
+    // A line read off a picture need not be what the button under it says, and
+    // one yes is good for one press.
+    let named = (has("--text") || has("--label")) && !has("--ocr") && !has("--click-count");
+    if argv.first().is_none_or(|verb| verb != "click") || !(named || *tool == RecipeTool::Browser) {
+        return Err(format!(
+            "step {} is marked `{RECIPE_MARK_MONEY}` and is no click on a button it names: the person allows one press on a card that names it, so the money step is a `click` in a page, or in an app a `click` with --text or --label and neither --ocr nor --click-count",
+            money.step
+        ));
+    }
     if spec.money_lines().next().is_none() {
         return Err(format!(
             "`{FLOW_HEADING_CHECKS}` has no `{}{FLOW_LIST_SEPARATOR} {FLOW_WORD_REQUIRED}` line: a money step whose outcome nobody watches does not move",
@@ -955,24 +872,27 @@ fn read_flow_lines(lines: &[&str]) -> Result<FlowSpec, String> {
         .get(FLOW_KEY_MONEY)
         .map(|value| Money::read(value).map_err(|why| format!("`{FLOW_KEY_MONEY}`: {why}")))
         .transpose()?;
-    let confirm = match held.get(FLOW_KEY_CONFIRM) {
-        None => Confirm::default(),
+    match held.get(FLOW_KEY_CONFIRM) {
         Some(_) if money.is_none() => {
             return Err(format!(
                 "`{FLOW_KEY_CONFIRM}` without a `{FLOW_KEY_MONEY}` line: nothing to confirm"
             ));
         }
-        Some(value) => {
-            Confirm::read(value).map_err(|why| format!("`{FLOW_KEY_CONFIRM}`: {why}"))?
+        // An agent can write a document too: what it says lets no money
+        // through without the person (§4).
+        Some(&word) if word != FLOW_CONFIRM_PERSON => {
+            return Err(format!(
+                "`{FLOW_KEY_CONFIRM}: {word}` — the person alone confirms a money step, up to any amount: `{FLOW_KEY_CONFIRM}: {FLOW_CONFIRM_PERSON}`, or no such line"
+            ));
         }
-    };
+        _ => {}
+    }
     Ok(FlowSpec {
         policy,
         evidence,
         fingerprint,
         checks: Vec::new(),
         money,
-        confirm,
         trigger: None,
     })
 }
@@ -1712,7 +1632,7 @@ mod tests {
     }
 
     #[test]
-    fn a_money_line_names_three_parameters_and_a_confirm_line_is_person_or_a_capped_auto() {
+    fn a_money_line_names_three_parameters_and_nobody_but_the_person_confirms() {
         let spec = parse_flow(&money_document("guarded", None, &[3]))
             .expect("readable")
             .expect("a Flow");
@@ -1725,64 +1645,36 @@ mod tests {
                 step: 3,
             })
         );
-        assert_eq!(
-            spec.confirm,
-            Confirm::Person,
-            "the person confirms unless the document says otherwise"
+        // Written back, the line reads the same; the record rides JSON as it
+        // is, and a record without the line (the first wave's) still reads.
+        let written = format!(
+            "{RECIPE_HEADING_STEPS}\n\n1. `zerocode-browser click browser-1 #send`{RECIPE_MARK_SEPARATOR}{RECIPE_MARK_MONEY}\n\n{}",
+            spec.written()
         );
-        let capped = parse_flow(&money_document(
-            "guarded",
-            Some(&format!("{FLOW_CONFIRM_AUTO} {FLOW_CONFIRM_CAP}=50000")),
-            &[3],
-        ))
-        .expect("readable")
-        .expect("a Flow");
+        let read_back = FlowSpec {
+            money: spec.money.clone().map(|money| Money { step: 1, ..money }),
+            ..spec.clone()
+        };
         assert_eq!(
-            capped.confirm,
-            Confirm::Auto {
-                cap: "50000".into()
-            }
+            parse_flow(&written).expect("its own writing"),
+            Some(read_back),
+            "{written}"
         );
-        // Written back, both lines read the same; the record rides JSON as it
-        // is, and a record without the two lines (the first wave's) still reads.
-        for spec in [&spec, &capped] {
-            let document = format!(
-                "{RECIPE_HEADING_STEPS}\n\n1. `zerocode-browser click browser-1 #send`{RECIPE_MARK_SEPARATOR}{RECIPE_MARK_MONEY}\n\n{}",
-                spec.written()
-            );
-            let read_back = FlowSpec {
-                money: spec.money.clone().map(|money| Money { step: 1, ..money }),
-                ..spec.clone()
-            };
-            assert_eq!(
-                parse_flow(&document).expect("its own writing"),
-                Some(read_back),
-                "{document}"
-            );
-            assert_eq!(
-                serde_json::from_value::<FlowSpec>(serde_json::to_value(spec).unwrap()).unwrap(),
-                *spec
-            );
-        }
+        assert_eq!(
+            serde_json::from_value::<FlowSpec>(serde_json::to_value(&spec).unwrap()).unwrap(),
+            spec
+        );
         let first_wave =
             serde_json::to_value(parse_flow(&document("dry")).unwrap().unwrap()).unwrap();
         let read: FlowSpec = serde_json::from_value(first_wave).expect("a record without money");
-        assert_eq!((read.money, read.confirm), (None, Confirm::Person));
+        assert_eq!(read.money, None);
         // The amount grammar is one: a plain decimal, no sign, no currency, no
-        // thousands mark — compared exactly, never as a float.
+        // thousands mark, and no float ever sees the digits.
         let amount = |text: &str| Amount::read(text).unwrap_or_else(|why| panic!("{text}: {why}"));
-        assert!(amount("49999.99") <= amount("50000"));
-        assert!(amount("50000") <= amount("50000"));
-        assert!(amount("50000.01") > amount("50000"));
-        assert!(amount("1000") > amount("999.99"));
         assert_eq!(
             amount("0100.50"),
             amount("100.5"),
             "leading and trailing zeros are no digits"
-        );
-        assert!(
-            amount("0.1") < amount("0.2"),
-            "no float ever sees the digits"
         );
         for bad in [
             "₩50000", "$5", "50,000", "-1", "+1", "1e3", "", ".", "1.", ".5", "1.2.3", "５",
@@ -1790,9 +1682,9 @@ mod tests {
             assert!(Amount::read(bad).is_err(), "`{bad}` read as an amount");
         }
         // Strict: a money line missing a field, a field twice, an unknown
-        // field, a value that is no parameter name; a confirm line whose word
-        // is unknown, an auto without its cap or with a cap that is no plain
-        // number, an extra word; confirm without money; guarded without money.
+        // field, a value that is no parameter name; a confirm line that names
+        // anybody but the person, or an amount that needs nobody; confirm
+        // without money; guarded without money.
         let flow = |money: Option<&str>, confirm: Option<&str>, policy: &str| {
             let lines: String = [
                 Some(format!("- {FLOW_KEY_POLICY}: {policy}")),
@@ -1869,33 +1761,9 @@ mod tests {
                 "guarded",
             ),
             (
-                "an auto without its cap",
+                "an amount nobody is asked about",
                 Some(good_money),
-                Some("auto"),
-                "guarded",
-            ),
-            (
-                "a cap with a currency sign",
-                Some(good_money),
-                Some("auto cap=₩50000"),
-                "guarded",
-            ),
-            (
-                "a cap with a thousands mark",
-                Some(good_money),
-                Some("auto cap=50,000"),
-                "guarded",
-            ),
-            (
-                "a cap that is a parameter",
-                Some(good_money),
-                Some("auto cap={{cap}}"),
-                "guarded",
-            ),
-            (
-                "an extra confirm word",
-                Some(good_money),
-                Some("auto cap=1 extra=2"),
+                Some("auto cap=50000"),
                 "guarded",
             ),
             (
@@ -1934,10 +1802,36 @@ mod tests {
             two.contains('1') && two.contains('3'),
             "two steps carry the mark, named: {two}"
         );
-        let one = parse_flow(&money_document("guarded", None, &[2]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(one.money.as_ref().map(|money| money.step), Some(2));
+        // The person allows one press of a button: a step that is anything else,
+        // or a click in an app that names no button, is no money step.
+        let marked = |step: &str| {
+            let click = "zerocode-browser click browser-1 #send";
+            parse_flow(&money_document("guarded", None, &[3]).replace(click, step))
+        };
+        for step in [
+            "zerocode-browser click browser-1 --text 보내기",
+            "zerocode-computer click --app Bank --text 보내기",
+            "zerocode-computer click --app Bank --label 보내기",
+        ] {
+            let money = marked(step).expect(step).expect(step).money;
+            assert_eq!(money.map(|money| money.step), Some(3), "{step}");
+        }
+        for step in [
+            "zerocode-browser type browser-1 #pin 4821",
+            "zerocode-browser press browser-1 enter",
+            "zerocode-browser goto browser-1 https://bank.example/send",
+            "zerocode-computer click --app Bank --x 1 --y 1",
+            "zerocode-computer click --app Bank --ocr --text 보내기 --foreground",
+            "zerocode-computer click --app Bank --text 보내기 --click-count 2",
+            "zerocode-computer press-key --app Bank --key Return",
+            "zerocode-computer type-text --app Bank --text 4821",
+        ] {
+            let refused = marked(step).expect_err(step);
+            assert!(
+                refused.contains("step 3") && refused.contains("click"),
+                "{refused}"
+            );
+        }
         // The money step's outcome is watched by an event line that must pass:
         // a Flow whose only required line is a state, or whose event line is
         // optional, does not watch the money.
@@ -2325,7 +2219,7 @@ mod tests {
             )
         };
         // Each valid shape the Flow tests above read: plain, triggered,
-        // guarded money (two steps, person or capped confirm) and emulator.
+        // guarded money (two steps, the confirm line written or not) and emulator.
         let corpus = [
             document("dry"),
             format!(
@@ -2333,12 +2227,9 @@ mod tests {
                 document("dry")
             ),
             money_document("guarded", None, &[3]),
-            money_document("guarded", None, &[2]),
-            money_document(
-                "guarded",
-                Some(&format!("{FLOW_CONFIRM_AUTO} {FLOW_CONFIRM_CAP}=50000")),
-                &[3],
-            ),
+            money_document("guarded", None, &[2])
+                .replace("type browser-1 #amount {{amount}}", "click browser-1 #pay"),
+            money_document("guarded", Some(FLOW_CONFIRM_PERSON), &[3]),
             emulator("find", "--text", "완료"),
             emulator("foreground", "--app", "com.example.app"),
         ];

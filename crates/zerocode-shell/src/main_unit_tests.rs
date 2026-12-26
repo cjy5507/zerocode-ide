@@ -28430,6 +28430,67 @@ pub(crate) mod computer_desktop_wait {
         assert!(sent[1].get("confirmGuard").is_none());
     }
 
+    /// A Flow's money step in an app goes out on the yes its own card was given:
+    /// a control that says what the card said is pressed without another question.
+    /// One that says anything more is asked about in its own words, one that
+    /// deletes too, and a step nobody was asked about is handed back as ever.
+    #[test]
+    fn a_money_step_allowed_on_its_card_is_pressed_in_an_app() {
+        use crate::agent_tools_runtime::call_with_the_persons_last_step;
+        use crate::computer_use::confirm::{self, Asking, past_the_gate};
+        use zerocode_core::computer_use::ConfirmKind;
+        use zerocode_core::computer_use_protocol::error_code;
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        confirm::set_policy(confirm::Policy::default());
+        let argv = ["click", "--app", "Mail", "--text", "송금"].map(str::to_string);
+        let press = zerocode_core::computer_use::parse_command(&argv).expect("a press");
+        // What the card named, what the control says that the helper finds, and how
+        // that press ends. With no window to ask in, a question is a no.
+        let (yes, no) = (None, Some(error_code::CONFIRMATION_REFUSED));
+        for (card, control, ends) in [
+            (Some("송금하기  50,000원"), "송금하기 50,000원", yes),
+            (Some("송금하기"), "송금하기 50,000원", no),
+            (Some("송금하기"), "모두 송금하기", no),
+            // Neither says a word of the table.
+            (Some("보내기"), "보내기", yes),
+            (Some("보내기"), "모두 보내기", no),
+            (Some("내역 삭제"), "내역 삭제", no),
+            (
+                None,
+                "송금하기 50,000원",
+                Some(error_code::CONFIRMATION_REQUIRED),
+            ),
+        ] {
+            let mut pressed = None;
+            let (answered, _) = past_the_gate(card.map(str::to_string), || {
+                call_with_the_persons_last_step(&press, Asking::HandBack, &mut |_, params| {
+                    // As the helper does: held where a word of the request's stands
+                    // in what the control says.
+                    let said = zerocode_core::guarded::folded(control);
+                    let stands = |word: &serde_json::Value| said.contains(word.as_str().unwrap());
+                    let held = ConfirmKind::ALL.into_iter().find(|kind| {
+                        let words = params["confirmGuard"][kind.as_str()].as_array();
+                        words.is_some_and(|words| words.iter().any(stands))
+                    });
+                    if let Some(kind) = held {
+                        return Err(crate::computer_use::ComputerUseError::new(
+                            error_code::CONFIRMATION_REQUIRED,
+                            format!("{}: {control}", kind.as_str()),
+                        ));
+                    }
+                    pressed = Some(params["confirmedTarget"].clone());
+                    Ok(serde_json::json!({}))
+                })
+            });
+            let stopped = answered.err().map(|error| error.code);
+            assert_eq!(stopped.as_deref(), ends, "{card:?}: {control}");
+            let named = (ends == yes).then(|| serde_json::json!(control));
+            assert_eq!(pressed, named, "{card:?}: {control}");
+        }
+    }
+
     fn ocr_window(id: u32) -> serde_json::Value {
         serde_json::json!({
             "id": id, "pid": 4243, "started": 1_800_000_000_123_456_u64,
@@ -30198,6 +30259,9 @@ pub(crate) mod computer_desktop_wait {
         }
         fn pages(&mut self) -> Vec<(String, String)> {
             Vec::new()
+        }
+        fn allows(&mut self, _: &str, _: &str) -> Option<crate::computer_use::confirm::Decision> {
+            Some(crate::computer_use::confirm::Decision::Refused)
         }
     }
 
@@ -42512,6 +42576,14 @@ fn a_scheduled_flow_with_no_agent_is_walked_through_the_windows_own_door() {
             "a press goes to its page by another road:\n{press}"
         );
     }
+    // A Flow's money step is asked about on a card that stands as long as a
+    // press in a page's: what its walk keeps its time for.
+    let desk = include_str!("computer_use/recipe_run.rs");
+    let desk = block_after(desk, "impl Desk for LiveDesk {");
+    assert!(
+        desk.contains("confirm::ask_within(BROWSER_ASK_MS, kind, card, verb)"),
+        "{desk}"
+    );
     // A money step whose page never answered may have paid: the browser's door
     // tells the walk of every act it does not know to be unsent.
     let answered = block_after(shipped_backend(), "async fn answer_browser_command(");

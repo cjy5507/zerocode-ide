@@ -4577,7 +4577,8 @@ async fn browser_step_at(
         }
         context.finish(argv, &answer, browser_observation.as_ref())
     });
-    if let Some(dir) = dir {
+    // A press only read for the person's card is no step: it comes again.
+    if let Some(dir) = dir.filter(|_| !computer_use::confirm::only_read()) {
         evidence_runtime::leave_browser_evidence(
             app,
             dir,
@@ -9305,6 +9306,7 @@ pub(super) fn call_with_confirmation_asker(
     use zerocode_core::computer_use::{ConfirmKind, parse_confirmation_required};
     use zerocode_core::computer_use_protocol::{NOT_DELIVERED, delivery_of_refusal, error_code};
 
+    let asking = asking.at_the_gate();
     // Models often send a chord to press-key. Use the hotkey provider path,
     // including its accessibility shortcuts and keyboard safety checks.
     let ran_as_hotkey = command.method == zerocode_core::computer_use::ComputerMethod::PressKey
@@ -9324,6 +9326,9 @@ pub(super) fn call_with_confirmation_asker(
     // The person's settings say which kinds are guarded — except on a walk
     // nobody is watching, where every kind is (`Asking::guards`).
     let policy = asking.guards(confirm::policy());
+    // A money step they have just allowed is held whatever its control says, for
+    // that to be what their card said (`confirm::ask`).
+    let money = policy.money_kind("").filter(|_| confirm::just_allowed());
     let refusal = |decision: Decision, kind: ConfirmKind, label: &str| {
         let (code, why) = match decision {
             Decision::TimedOut => (error_code::CONFIRMATION_TIMEOUT, "nobody answered in time"),
@@ -9371,7 +9376,11 @@ pub(super) fn call_with_confirmation_asker(
                 decision => return Err(refusal(decision, declared, &label)),
             }
             params["confirmed"] = serde_json::Value::Bool(true);
-        } else if let Some(words) = policy.guard_words() {
+        } else if let Some(mut words) = policy.guard_words() {
+            if let Some(kind) = money {
+                // A space stands in whatever the helper reads a control say.
+                words[kind.as_str()] = serde_json::json!([" "]);
+            }
             params["confirmGuard"] = words;
         }
     }
@@ -9409,6 +9418,9 @@ pub(super) fn call_with_confirmation_asker(
             let Some((kind, label)) = parse_confirmation_required(&error.message) else {
                 return Err(error);
             };
+            // Held by that space, it is still the kind its words say.
+            let said = money.and_then(|_| ConfirmKind::among(&label, |kind| policy.asks(kind)));
+            let kind = said.unwrap_or(kind);
             match ask(kind, &label, verb.verb_name()) {
                 Decision::Allowed => {
                     if computer_use::caller_disconnected() || computer_use::request_expired() {

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 use zerocode_core::computer_flow::{
-    Check, CheckKind, Confirm, EvidenceLevel, Fingerprint, FlowSpec, Policy, page_host, parse_flow,
+    Check, CheckKind, EvidenceLevel, Fingerprint, FlowSpec, Policy, page_host, parse_flow,
 };
 use zerocode_core::computer_recipe::{
     RECIPE_CHECKS, RecipeLine, RecipeTool, browser_tab_target, recipe_line_text, recipe_lines,
@@ -267,7 +267,6 @@ pub fn flow_register(
             argv,
         }],
         money: None,
-        confirm: Confirm::default(),
         trigger: None,
     };
     let mut next = splice_flow_sections(&text, &spec);

@@ -127,9 +127,18 @@ impl Repeated {
             "rounds": self.rounds,
             "passed": self.passed,
             "ended": self.ended.as_str(),
-            "said": self.ended.said(),
+            "said": self.said(),
             "last": self.last,
         })
+    }
+
+    /// Why it ended, as a person reads it: a walk that stopped for someone says
+    /// itself what to do.
+    fn said(&self) -> String {
+        let last = self.last.as_ref();
+        let stop = last.filter(|_| matches!(self.ended, Ended::Stopped(_)));
+        stop.and_then(|last| last.pointer("/stop/advice")?.as_str())
+            .map_or_else(|| self.ended.said(), str::to_string)
     }
 
     /// The answer as a person reads it in a terminal.
@@ -140,7 +149,7 @@ impl Repeated {
             self.rounds,
             self.passed,
             self.ended.as_str(),
-            self.ended.said()
+            self.said()
         )
     }
 }
@@ -348,14 +357,16 @@ fn round_passed(report: &Value) -> bool {
 mod tests {
     use super::super::ComputerUseError;
     use super::super::recipe_run::bench::*;
-    use super::super::recipe_run::{Run, run};
+    use super::super::recipe_run::{MONEY_NOT_ALLOWED, Run, run};
     use super::*;
     use serde_json::{Value, json};
     use std::collections::{BTreeSet, VecDeque};
     use zerocode_core::computer_flow::{
-        Check, CheckKind, EvidenceLevel, Fingerprint, FlowSpec, Policy,
+        Check, CheckKind, EvidenceLevel, Fingerprint, FlowSpec, Money, Policy,
     };
-    use zerocode_core::computer_recipe::{RecipeStop, RecipeTool};
+    use zerocode_core::computer_recipe::{
+        RECIPE_MARK_MONEY, RECIPE_MARK_SEPARATOR, RecipeStop, RecipeTool,
+    };
     use zerocode_core::computer_use::{
         COMPUTER_LONGEST_DEADLINE_MS, COMPUTER_USE_PROTOCOL_VERSION, FLOW_BASELINE_PROBE_MS,
         FLOW_REPEAT_MAX_FAILS, FLOW_TRIGGER_MS, RepeatUntil,
@@ -381,7 +392,6 @@ mod tests {
     fn flow(trigger: Option<Check>) -> FlowSpec {
         FlowSpec {
             money: None,
-            confirm: Default::default(),
             policy: Policy::Dry,
             evidence: EvidenceLevel::Off,
             fingerprint: Fingerprint {
@@ -811,6 +821,54 @@ mod tests {
             late.text()
         );
         assert_eq!(late.ended.as_str(), "deadline");
+    }
+
+    /// A no to a money step's card ends the repeat: one card, one round, and the
+    /// answer says what a lone walk's does.
+    #[test]
+    fn a_no_to_a_money_steps_card_ends_the_repeat() {
+        let press = "click --app Mail --text 송금하기";
+        let spec = FlowSpec {
+            policy: Policy::Guarded,
+            money: Some(Money {
+                id: "txn".into(),
+                amount: "amount".into(),
+                recipient: "recipient".into(),
+                step: 1,
+            }),
+            checks: vec![check(1, CheckKind::Event, &ORACLE)],
+            ..flow(None)
+        };
+        let text = flow_doc(&[(RecipeTool::Computer, press)], &spec).replace(
+            &format!("{press}`"),
+            &format!("{press}`{RECIPE_MARK_SEPARATOR}{RECIPE_MARK_MONEY}"),
+        );
+        let command = command(&[
+            "--params",
+            r#"{"txn":"TXN-1","amount":"50000","recipient":"Kim"}"#,
+            "--confirm",
+            "TXN-1",
+        ]);
+        let bench = Bench::new();
+        let pressed = std::cell::Cell::new(false);
+        let road: Road<'_> = Box::new(|_, argv, _| {
+            pressed.set(pressed.get() || argv[0] == "click");
+            ok()
+        });
+        let repeated = Rig {
+            bench: &bench,
+            command: &command,
+            text: &text,
+        }
+        .ends(None, COMPUTER_LONGEST_DEADLINE_MS, road, false, true);
+        let ended = (repeated.rounds, repeated.ended);
+        let theirs = Ended::Stopped(RecipeStop::PersonsLastStep);
+        assert_eq!(ended, (1, theirs), "{}", repeated.text());
+        assert_eq!(bench.person.cards.borrow().len(), 1);
+        assert!(!pressed.get(), "{}", repeated.text());
+        let said = repeated.value()["said"].clone();
+        assert_eq!(said, MONEY_NOT_ALLOWED);
+        assert!(repeated.text().contains(MONEY_NOT_ALLOWED));
     }
 
     /// The repeat layer's own cost per round, the trigger's wait left out:

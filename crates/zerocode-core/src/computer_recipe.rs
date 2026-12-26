@@ -265,7 +265,7 @@ impl RecipeStop {
                 "the operator was stopped: wait for the person's resume, then run again from next"
             }
             Self::MoneyStep => {
-                "this step moves money and was not pressed: a dry Flow rehearses up to it; a guarded Flow presses it once the person confirms the transaction the card names — run again from this step with --confirm <txn>"
+                "this step moves money and was not pressed: a dry Flow rehearses up to it; a guarded Flow presses it once the person says yes to its transaction on the window's card — if they want it made, run again from this step with --confirm <txn>, which asks them"
             }
         }
     }

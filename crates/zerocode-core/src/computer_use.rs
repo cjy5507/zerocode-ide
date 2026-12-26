@@ -12,6 +12,7 @@ use std::num::NonZeroU32;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::agent_browser::BROWSER_ASK_MS;
 use crate::agent_teams::ARGV_SEPARATOR;
 use crate::computer_use_protocol::keys::is_system_chord;
 
@@ -1215,6 +1216,10 @@ pub fn parsed_deadline_ms(parsed: Option<&ComputerCommand>) -> u64 {
         // person's whole turn — the ladder's top, like a handoff.
         ComputerMethod::RecipeRun if command.params.get("repeat") == Some(&Value::Bool(true)) => {
             COMPUTER_LONGEST_DEADLINE_MS
+        }
+        // The person's card for the money step stands beside the walk's own time.
+        ComputerMethod::RecipeRun if command.params.get("confirm").is_some() => {
+            base + BROWSER_ASK_MS
         }
         // The person reads a card and answers it: as long as the card stands.
         ComputerMethod::RecipeSchedule => RECIPE_SCHEDULE_ASK_MS + COMPUTER_BRIDGE_GRACE_MS,
@@ -6393,7 +6398,9 @@ pub fn usage() -> String {
         "      (walks the steps in one call, filling {{name}} from --params; stops at the person's turn or last step,",
         "       a step naming the saved screen's element or window, a check the screen fails, or an act that changed",
         "       nothing — and answers the step to resume from; a guarded Flow's",
-        "       money step waits for --confirm <txn>, the person's word on the transaction the card names;",
+        "       money step waits for --confirm <txn>, which asks the person about that transaction on the window's card",
+        "       and presses once, on their yes alone: a no, or no answer in 100 seconds, presses nothing",
+        "       (let that command run three minutes);",
         "       --repeat walks round after round — each when the document's `## Trigger` line flips, at once without one —",
         "       until --until (a time of day, or N rounds), a stop, a shared-desktop handoff, or the person's whole turn;",
         "       --arena rehearses the walk against a recorded evidence folder: every step is answered as recorded,",
@@ -11624,6 +11631,14 @@ mod tests {
             serde_json::json!([["wait", "--ms", "1"], ["key", "--key", "return"]]).to_string();
         assert!(
             deadline(&["batch", "--commands", &with_press]) > base + COMPUTER_CONFIRM_TIMEOUT_MS
+        );
+        assert_eq!(
+            [
+                deadline(&["recipe-run", "--name", "pay"]),
+                deadline(&["recipe-run", "--name", "pay", "--confirm", "TXN-1"]),
+            ],
+            [base, base + BROWSER_ASK_MS],
+            "a money step the person is asked about takes nothing off its walk"
         );
         let without = serde_json::json!([["wait", "--ms", "1"]]).to_string();
         assert_eq!(deadline(&["batch", "--commands", &without]), base);

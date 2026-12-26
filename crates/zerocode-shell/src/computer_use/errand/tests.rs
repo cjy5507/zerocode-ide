@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use super::*;
-use zerocode_core::computer_flow::{Confirm, EvidenceLevel, Fingerprint, Money};
+use zerocode_core::computer_flow::{EvidenceLevel, Fingerprint, Money};
 use zerocode_core::computer_use_protocol::marks::same_legend;
 use zerocode_core::jev::door::{REDACTED_LINES_KEY, REQUESTS_KEY};
 use zerocode_core::jev::summary::{HTTP_VERSION, MODEL};
@@ -1363,7 +1363,6 @@ fn a_guarded_flow_refuses_recovery_even_with_no_money_line_of_its_own() {
         fingerprint: Fingerprint::default(),
         checks: Vec::new(),
         money: None,
-        confirm: Confirm::default(),
         trigger: None,
     };
     let mut guarded = stopped(RecipeStop::StepFailed);
@@ -1942,7 +1941,6 @@ fn a_goal_walk_passes_every_gate_a_recovery_does() {
         fingerprint: Fingerprint::default(),
         checks: Vec::new(),
         money: None,
-        confirm: Confirm::default(),
         trigger: None,
     };
     let mut guarded = goal(10);
@@ -4283,6 +4281,9 @@ pub(super) fn goal_road_over(
         fn pause(&mut self, _: Duration) {}
         fn pages(&mut self) -> Vec<(String, String)> {
             vec![("browser-9".into(), "https://flights.example/search".into())]
+        }
+        fn allows(&mut self, _: &str, _: &str) -> Option<crate::computer_use::confirm::Decision> {
+            Some(crate::computer_use::confirm::Decision::Refused)
         }
     }
 

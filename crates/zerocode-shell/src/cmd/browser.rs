@@ -825,7 +825,7 @@ const HELD_CHANGED: &str = "held_changed";
 /// How much of what such a control said its refusal repeats, and the card.
 const HELD_PRESS_SAID_CHARS: usize = 80;
 /// The longest a site's name is: the card cuts none, whose end says whose it is.
-const SITE_NAME_CHARS: usize = 253;
+pub(crate) const SITE_NAME_CHARS: usize = 253;
 
 const fn kind_said(kind: zerocode_core::computer_use::ConfirmKind) -> &'static str {
     use zerocode_core::computer_use::ConfirmKind;
@@ -1360,8 +1360,12 @@ const zcDoes = (el, parts, row) => {
 // builds, are not asked about. A press nobody can be asked about, a walk's or one
 // behind an act not yet read, is held for any such word on its control, and for
 // whatever a person would have been asked about.
+//
+// A Flow's money step (`asks.every`) is asked about whatever it says, wherever its
+// page is, and even where it presses no control that says a word: a key.
 const zcHeldPress = (pressed, held, asks) => {
   if (!held) return null;
+  const every = Boolean(asks && asks.every);
   const holds = (acts) => (element) => {
     const control = acts ? zcPressed(element, held) : zcControl(element) || element;
     const named = (node, name) => (node.getAttribute ? node.getAttribute(name) : null);
@@ -1380,11 +1384,12 @@ const zcHeldPress = (pressed, held, asks) => {
     const own = acts ? read(all(zcControls)) : [], parts = own.length ? own : read([]);
     const said = (acts ? [...new Set(parts)] : parts).join(" ").replace(/\s+/g, " ").trim();
     const folded = zcFolded(said);
-    const row = held.find((one) => one.words.some((word) => folded.includes(word)) && (!acts || zcDoes(control, parts, one)));
+    const row = every ? held[0] : held.find((one) => one.words.some((word) => folded.includes(word)) && (!acts || zcDoes(control, parts, one)));
     return row && { element: pressed[0], control, said, kind: row.kind };
   };
   const each = pressed.filter(Boolean);
-  const found = (!asks && each.map(holds(false)).find(Boolean)) || each.map(holds(true)).find(Boolean);
+  const found = (!asks && each.map(holds(false)).find(Boolean)) || each.map(holds(true)).find(Boolean)
+    || (every && { said: "", kind: held[0].kind });
   const shown = ({ said }) => [...said].slice(0, 80).join("");
   if (asks) {
     const key = Symbol.for("zerocode.asked");
@@ -1398,7 +1403,7 @@ const zcHeldPress = (pressed, held, asks) => {
       return same ? null : zcFail("held_changed");
     }
     const host = location.hostname.replace(/^\[|\]$/g, "");
-    if (asks.own.includes(host) || host.endsWith(".localhost")) return null;
+    if (!every && (asks.own.includes(host) || host.endsWith(".localhost"))) return null;
   }
   return found ? zcEncode({ ok: false, code: "held_press", kind: found.kind, said: shown(found), site: location.hostname || location.protocol }) : null;
 };

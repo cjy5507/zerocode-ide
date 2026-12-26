@@ -26,6 +26,7 @@ use zerocode_core::computer_use_protocol::error_code;
 use zerocode_core::computer_use_protocol::frame::ShotFrame;
 use zerocode_hookd::TeamAnswer;
 
+use super::confirm::Decision;
 use super::recipe_run::Desk;
 use crate::agent_tools_runtime::{browser_refused, browser_said, computer_refused, computer_said};
 use crate::cmd::browser::WAIT_TIMED_OUT;
@@ -469,6 +470,11 @@ impl Desk for ArenaDesk {
     fn pages(&mut self) -> Vec<(String, String)> {
         self.pages.clone()
     }
+
+    // Nothing is pressed here, so nobody is asked (`MoneyGate`).
+    fn allows(&mut self, _: &str, _: &str) -> Option<Decision> {
+        Some(Decision::Refused)
+    }
 }
 
 /// Where a walk's desks come from: one per round, fresh — a closure that
@@ -531,6 +537,13 @@ impl<D: Desk> Desk for Stage<D> {
         match self {
             Self::Live(desk) => desk.pages(),
             Self::Arena(desk) => desk.pages(),
+        }
+    }
+
+    fn allows(&mut self, said: &str, card: &str) -> Option<Decision> {
+        match self {
+            Self::Live(desk) => desk.allows(said, card),
+            Self::Arena(desk) => desk.allows(said, card),
         }
     }
 }
@@ -650,7 +663,6 @@ mod tests {
         FlowRecord {
             spec: FlowSpec {
                 money: None,
-                confirm: Default::default(),
                 policy: Policy::Dry,
                 evidence: EvidenceLevel::Off,
                 fingerprint: Fingerprint {

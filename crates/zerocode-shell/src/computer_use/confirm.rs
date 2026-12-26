@@ -15,7 +15,7 @@ use serde_json::Value;
 use zerocode_core::agent_browser::BROWSER_ASK_MS;
 use zerocode_core::computer_use::{COMPUTER_CONFIRM_TIMEOUT_MS, ConfirmKind, handoff_ms};
 use zerocode_core::computer_use_protocol::error_code;
-use zerocode_core::guarded::COMMIT_WORDS;
+use zerocode_core::guarded::{COMMIT_WORDS, folded};
 use zerocode_core::handoff_code::{CodeLimits, OneTimeCode, reason_names_a_secret};
 use zerocode_core::localhost_label::LOOPBACK_HOSTS;
 
@@ -59,6 +59,17 @@ impl Policy {
             transfer: true,
             delete: self.delete,
         }
+    }
+
+    /// What a recipe's money step is asked about as: the payment or the transfer
+    /// its control says it makes, or — where the person is not asked about that
+    /// one, or it says neither — whichever of the two they are. `None` where they
+    /// are asked about neither.
+    #[must_use]
+    pub fn money_kind(self, said: &str) -> Option<ConfirmKind> {
+        let asked = |kind| kind != ConfirmKind::Delete && self.asks(kind);
+        let either = || ConfirmKind::ALL.into_iter().find(|kind| asked(*kind));
+        ConfirmKind::among(said, asked).or_else(either)
     }
 
     /// The words the helper matches, for the kinds that ask — nothing when
@@ -130,6 +141,14 @@ impl Asking {
             },
         }
     }
+
+    /// Who answers for this press: the person, where it is a money step's they
+    /// have just been asked about ([`just_allowed`]) — a walk does not hand
+    /// back to them what they allowed.
+    #[must_use]
+    pub fn at_the_gate(self) -> Self {
+        if just_allowed() { Self::Person } else { self }
+    }
 }
 
 tokio::task_local! {
@@ -141,9 +160,22 @@ tokio::task_local! {
     static UNREAD: Option<Unread>;
     /// How an agent's own press stands with the person ([`may_ask`]).
     static ASKS: std::cell::RefCell<Asks>;
-    /// There while a Flow's money step runs ([`past_the_gate`]): whether the
-    /// browser's door has sent its page an act ([`went_out`]).
-    static GATED: std::cell::Cell<bool>;
+    /// There while a Flow's money step stands at its gate.
+    static GATED: Gate;
+}
+
+/// Where a Flow's money step stands at its gate.
+enum Gate {
+    /// Its press is read for the person's card and not made
+    /// ([`read_at_the_gate`]): what its page says it would press.
+    Reads(std::cell::RefCell<Option<HeldPress>>),
+    /// It is let through ([`past_the_gate`]): what the control says whose press
+    /// the person has just allowed on the step's card, and whether the browser's
+    /// door has sent its page an act ([`went_out`]).
+    Through {
+        allowed: Option<String>,
+        sent: std::cell::Cell<bool>,
+    },
 }
 
 /// How an agent's own browser press stands with the person.
@@ -265,28 +297,98 @@ pub(crate) async fn may_ask<T>(
     .await
 }
 
+/// Run `step`, a press in a page that is a Flow's money step, up to the press
+/// itself: its page finds what it presses, sees that it can, and says what that
+/// is ([`hold_press`]). `None` where there is no such press, as the answer says.
+pub(crate) fn read_at_the_gate<T>(step: impl FnOnce() -> T) -> (T, Option<HeldPress>) {
+    GATED.sync_scope(Gate::Reads(None.into()), || {
+        let answer = step();
+        let held = GATED.with(|gate| match gate {
+            Gate::Reads(held) => held.borrow_mut().take(),
+            Gate::Through { .. } => None,
+        });
+        (answer, held)
+    })
+}
+
+/// Whether this press is read, and not made ([`read_at_the_gate`]): it is no
+/// step of its walk's.
+pub(crate) fn only_read() -> bool {
+    GATED
+        .try_with(|gate| matches!(gate, Gate::Reads(_)))
+        .unwrap_or(false)
+}
+
 /// Run `step`, a Flow's money step its gate has let through: the transaction
-/// is confirmed and the ledger says so, so the page does not hold it back.
-/// Beside its answer, whether the browser's door sent the page an act: one
-/// whose answer never came may still have paid.
-pub fn past_the_gate<T>(step: impl FnOnce() -> T) -> (T, bool) {
-    GATED.sync_scope(false.into(), || (step(), GATED.with(std::cell::Cell::get)))
+/// is confirmed and the ledger says so. `allowed` is what its control says on
+/// the card the person said yes to, where they were asked: its page presses
+/// that one and no other. Beside its answer, whether the browser's door sent
+/// the page an act: one whose answer never came may still have paid.
+pub fn past_the_gate<T>(allowed: Option<String>, step: impl FnOnce() -> T) -> (T, bool) {
+    let sent = false.into();
+    GATED.sync_scope(Gate::Through { allowed, sent }, || {
+        let answer = step();
+        let sent = GATED.with(|gate| matches!(gate, Gate::Through { sent, .. } if sent.get()));
+        (answer, sent)
+    })
 }
 
 /// The browser's door has sent a page an act, or cannot say that it has not.
 pub(crate) fn went_out() {
-    let _ = GATED.try_with(|sent| sent.set(true));
+    let _ = GATED.try_with(|gate| {
+        if let Gate::Through { sent, .. } = gate {
+            sent.set(true);
+        }
+    });
+}
+
+/// Whether the press in hand is a money step's that the person has just allowed
+/// on its card ([`past_the_gate`]).
+#[must_use]
+pub fn just_allowed() -> bool {
+    let asked = |gate: &Gate| {
+        matches!(
+            gate,
+            Gate::Through {
+                allowed: Some(_),
+                ..
+            }
+        )
+    };
+    GATED.try_with(asked).unwrap_or(false)
+}
+
+/// Whether the person's yes to the money step in hand is for the press of a
+/// control that says `label`: it says what their card did, and nothing more.
+fn allowed_at_the_gate(label: &str) -> bool {
+    let named = |gate: &Gate| match gate {
+        Gate::Through {
+            allowed: Some(allowed),
+            ..
+        } => folded(allowed) == folded(label),
+        _ => false,
+    };
+    GATED.try_with(named).unwrap_or(false)
 }
 
 /// Tell a browser press which controls it is not to press by itself
 /// (`zcHeldPress`). On a walk or behind an act not yet read they are left
 /// alone ([`held_on_this_walk`]); an agent's own press and a saved recipe's
 /// leave them to the person — on any page but this machine's own, where an
-/// agent tries what it builds.
+/// agent tries what it builds. A Flow's money step is held whatever its control
+/// says and wherever it stands: read for the person's card, then pressed if it
+/// is still the one they allowed.
 pub(crate) fn hold_press(request: &mut Value) {
-    if let Some(held) = held_on_this_walk() {
+    let gate = GATED.try_with(|gate| match gate {
+        Gate::Reads(_) => Some(None),
+        Gate::Through { allowed, .. } => allowed.clone().map(Some),
+    });
+    if let Ok(Some(allowed)) = &gate {
+        request["held"] = rows(Policy::default(), None);
+        request["asks"] = serde_json::json!({ "allowed": allowed, "every": true });
+    } else if let Some(held) = held_on_this_walk() {
         request["held"] = held;
-    } else if GATED.try_with(|_| ()).is_err()
+    } else if gate.is_err()
         && let Ok(allowed) = ASKS.try_with(|asks| asks.borrow().allowed.clone())
     {
         request["held"] = rows(policy(), None);
@@ -294,20 +396,24 @@ pub(crate) fn hold_press(request: &mut Value) {
     }
 }
 
-/// Keep what a page `held` back, unpressed, for [`may_ask`] to say, if that is
-/// the person's to allow.
+/// Keep what a page `held` back, unpressed, for [`may_ask`] and
+/// [`read_at_the_gate`] to say, if that is the person's to allow.
 pub(crate) fn left_to_person(held: &Value) {
     if held_on_this_walk().is_some() {
         return;
     }
     let word = |key: &str| held[key].as_str().unwrap_or_default().to_string();
-    let _ = ASKS.try_with(|asks| {
-        asks.borrow_mut().held = ConfirmKind::parse(&word("kind")).map(|kind| HeldPress {
-            kind,
-            said: word("said"),
-            site: word("site"),
-        });
+    let held = ConfirmKind::parse(&word("kind")).map(|kind| HeldPress {
+        kind,
+        said: word("said"),
+        site: word("site"),
     });
+    let _ = GATED.try_with(|gate| {
+        if let Gate::Reads(read) = gate {
+            *read.borrow_mut() = held.clone();
+        }
+    });
+    let _ = ASKS.try_with(|asks| asks.borrow_mut().held = held);
 }
 
 /// Whether this command's press waits for the person's word.
@@ -706,13 +812,22 @@ pub fn close(id: &str) {
 /// is a refusal — a press is never let through on silence.
 #[must_use]
 pub fn ask(kind: ConfirmKind, label: &str, verb: &str) -> Decision {
+    // Their yes to a money step stands for the control its card named. One that
+    // says something else, or deletes, is asked about in its own words.
+    if kind != ConfirmKind::Delete && allowed_at_the_gate(label) {
+        return Decision::Allowed;
+    }
+    ask_within(COMPUTER_CONFIRM_TIMEOUT_MS, kind, label, verb)
+}
+
+/// [`ask`], with a card that stands `limit_ms` at most.
+#[must_use]
+pub(crate) fn ask_within(limit_ms: u64, kind: ConfirmKind, label: &str, verb: &str) -> Decision {
     if crate::computer_use::caller_disconnected() || crate::computer_use::request_expired() {
         return Decision::TimedOut;
     }
-    let timeout_ms = crate::computer_use::remaining_request_ms()
-        .map_or(COMPUTER_CONFIRM_TIMEOUT_MS, |left| {
-            COMPUTER_CONFIRM_TIMEOUT_MS.min(left)
-        });
+    let timeout_ms =
+        crate::computer_use::remaining_request_ms().map_or(limit_ms, |left| limit_ms.min(left));
     let ask = Ask {
         id: next_id(),
         kind,
@@ -791,6 +906,23 @@ mod tests {
             transfer: true,
             delete: false,
         };
+        // A recipe's money step is asked about while either kind that moves money
+        // is, whatever its control says: as the one it says, if that is asked.
+        let only_delete = Policy {
+            delete: true,
+            ..none
+        };
+        for (policy, said, kind) in [
+            (all, "결제하기", Some(ConfirmKind::Payment)),
+            (all, "송금하기", Some(ConfirmKind::Transfer)),
+            (all, "다음", Some(ConfirmKind::Payment)),
+            (only_transfer, "결제하기", Some(ConfirmKind::Transfer)),
+            (only_transfer, "다음", Some(ConfirmKind::Transfer)),
+            (only_delete, "송금 내역 삭제", None),
+            (none, "송금하기", None),
+        ] {
+            assert_eq!(policy.money_kind(said), kind, "{policy:?}: {said}");
+        }
         let words = only_transfer.guard_words().expect("one kind");
         assert!(words.get("payment").is_none() && words.get("transfer").is_some());
         assert!(
@@ -911,11 +1043,56 @@ mod tests {
         };
         let stepping = || tauri::async_runtime::block_on(may_ask(None, async { told() })).0;
         assert!(stepping()["held"].is_array());
-        assert_eq!(past_the_gate(stepping), (serde_json::json!({}), false));
-        let (unwatched, _) = holding_here(policy(), || past_the_gate(stepping));
+        let through = || past_the_gate(None, stepping);
+        assert_eq!(through(), (serde_json::json!({}), false));
+        let (unwatched, _) = holding_here(policy(), through);
         assert!(unwatched["held"].is_array(), "{unwatched}");
         went_out();
-        assert!(past_the_gate(went_out).1 && !past_the_gate(|| ()).1);
+        assert!(past_the_gate(None, went_out).1 && !past_the_gate(None, || ()).1);
+    }
+
+    /// Read for the person's card, a money step's press is held whatever the walk
+    /// is told and whatever they are asked about: no page may go on with it. Then
+    /// it is sent with what they allowed.
+    #[test]
+    fn a_money_step_is_read_unpressed_and_sent_with_what_the_person_allowed() {
+        let told = || {
+            let mut request = serde_json::json!({});
+            hold_press(&mut request);
+            request
+        };
+        let nothing = Policy {
+            payment: false,
+            transfer: false,
+            delete: false,
+        };
+        let page = serde_json::json!({
+            "kind": "payment", "said": "다음", "site": "shop.example",
+        });
+        let every = |allowed: Value| serde_json::json!({ "allowed": allowed, "every": true });
+        let (asked, held) = read_at_the_gate(|| {
+            assert!(only_read());
+            let stepping = may_ask(None, async { told() });
+            let told = [
+                told(),
+                tauri::async_runtime::block_on(stepping).0,
+                holding_here(nothing, told),
+            ];
+            left_to_person(&page);
+            told
+        });
+        for request in asked {
+            let rows = request["held"].as_array().map_or(0, Vec::len);
+            assert_eq!(rows, ConfirmKind::ALL.len(), "{request}");
+            assert_eq!(request["asks"], every(Value::Null));
+        }
+        assert_eq!(held.map(|held| held.said).as_deref(), Some("다음"));
+        assert!(!only_read() && read_at_the_gate(|| ()).1.is_none());
+        let (sent, _) = past_the_gate(Some("다음".into()), || {
+            assert!(!only_read());
+            told()
+        });
+        assert_eq!(sent["asks"], every("다음".into()));
     }
 
     /// The card of a command whose caller has left goes away by itself, and a
