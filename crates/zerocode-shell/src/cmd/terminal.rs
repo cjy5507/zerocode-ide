@@ -1969,13 +1969,16 @@ pub(crate) fn end_all_terminal_sessions(app: AppHandle, state: State<'_, AppStat
     retired
 }
 
-/// Close one shell. Closing the tab is what ends the process.
-#[tauri::command(async)]
-pub(crate) fn close_term(
-    state: State<'_, AppState>,
-    term: TermId,
-) -> Result<(), TerminalCloseError> {
-    retire_terminal(&state, term).map(|_| ())
+/// Close one shell. Closing the tab is what ends the process, and many may be
+/// leaving at once: their waits stand off the runtime's own threads.
+#[tauri::command]
+pub(crate) async fn close_term(app: AppHandle, term: TermId) -> Result<(), TerminalCloseError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        retire_terminal(&state, term).map(|_| ())
+    })
+    .await
+    .map_err(|_| TerminalCloseError::Unconfirmed)?
 }
 
 /// Hand a prompt to whatever is running in this shell, once it is listening.

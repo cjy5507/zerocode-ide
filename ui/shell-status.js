@@ -6925,6 +6925,10 @@ function closeTab(id, started = handNow()) {
     closeChecks.delete(id);
     closeConfirmed.delete(id);
     closeChecks.add(id);
+    // Its programs may take their time to leave. The eye does not wait with
+    // them, so the next ⌘W is the next tab's.
+    const staying = activeTabId === id ? paneTabs(tab.pane).filter((one) => !closeChecks.has(one.id)) : [];
+    if (staying.length > 0) setActiveTab(pickNextActiveTab(staying, tab.pane, id));
     // Confirm each pane separately. A partial refusal keeps the tab and
     // only the panes whose programs did not confirm their exit.
     void closeTerminalTab(tab, "close-tab", flowHand(started)).finally(() => {

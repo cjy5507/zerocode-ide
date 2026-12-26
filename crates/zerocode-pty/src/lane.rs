@@ -816,12 +816,16 @@ impl PtyLane {
     }
 
     /// Ask the child to leave, as its terminal going away does, and use no
-    /// force. On Windows there is no such asking and this ends it.
+    /// force. Windows has no such asking: there this is [`Self::kill`].
     ///
     /// # Errors
     ///
     /// As [`Self::kill`], with the same rule for a reaped child.
     pub fn hang_up(&mut self) -> Result<(), PtyError> {
+        // `portable-pty`'s cloned killer answers an ended process with an error on Windows.
+        if cfg!(not(unix)) {
+            return self.kill();
+        }
         match self.child.try_wait().map_err(PtyError::Io)? {
             Some(_) => Ok(()),
             None => self.child.clone_killer().kill().map_err(PtyError::Io),
