@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! execute_tool / GlobalToolRegistry::execute
-//!     └── execute_tool_with_context
+//!     └── execute_tool_result_with_context
 //!             ├── dispatch_tool_inner           (per-family fan-out)
 //!             ├── maybe_enrich_file_tool_result (auto-format)
 //!             └── runtime::truncate_tool_output (per-tool size cap)
@@ -119,7 +119,7 @@ fn permission_denial_reason(reason: String, active_mode: &str, required_mode: &s
 
 /// Execute a tool using an externally-provided context. Prefer `GlobalToolRegistry::execute`.
 pub fn execute_tool(ctx: &ToolContext, name: &str, input: &Value) -> Result<String, ToolError> {
-    execute_tool_with_context(ctx, None, name, input)
+    execute_tool_with_context_and_artifact_dir(ctx, None, name, input, None)
 }
 
 /// Global default truncation config used for all tool dispatch results.
@@ -246,15 +246,6 @@ pub fn bound_tool_output_text(
     content
 }
 
-pub(crate) fn execute_tool_with_context(
-    ctx: &ToolContext,
-    enforcer: Option<&PermissionEnforcer>,
-    name: &str,
-    input: &Value,
-) -> Result<String, ToolError> {
-    execute_tool_with_context_and_artifact_dir(ctx, enforcer, name, input, None)
-}
-
 pub(crate) fn execute_tool_result_with_context(
     ctx: &ToolContext,
     enforcer: Option<&PermissionEnforcer>,
@@ -319,6 +310,11 @@ fn execute_tool_result_with_output_policy(
     if ctx.is_tool_disabled(canonical_ref) {
         return Err(disabled_tool_error(canonical_ref));
     }
+    // The pictures a call stages go back with its own result. One store for
+    // every call gave all the pictures of a wave to the result read first.
+    let mut own = ctx.clone();
+    own.image_sink = std::sync::Arc::default();
+    let ctx = &own;
     let raw = match spec.and_then(|spec| wrong_shape(spec, input)) {
         Some(error) => Err(error),
         None => dispatch_tool_inner(ctx, enforcer, canonical_ref, input)
@@ -331,7 +327,9 @@ fn execute_tool_result_with_output_policy(
     }
 
     let text = finish_successful_tool_output(ctx, canonical_ref, input, raw.text, artifact_dir);
-    Ok(ToolExecutionResult { text, surface: raw.surface })
+    let mut images = raw.images;
+    images.append(&mut ctx.image_sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    Ok(ToolExecutionResult { text, surface: raw.surface, images })
 }
 
 pub(crate) fn finish_successful_tool_output(
@@ -726,7 +724,7 @@ fn dispatch_tool_inner(
     if let Some(mcp) = ctx.mcp_passthrough() {
         if mcp.covers(name) {
             maybe_enforce_permission_check(enforcer, name, input)?;
-            return mcp.dispatch(name, input).map(ToolExecutionResult::from).map_err(ToolError::Execution);
+            return mcp.dispatch(name, input).map_err(ToolError::Execution);
         }
     }
 

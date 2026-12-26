@@ -25,7 +25,7 @@ use sections::{
     get_finish_rule_section, get_simple_doing_tasks_section, get_simple_intro_section,
     get_simple_system_section, get_skills_and_docs_section, get_solo_delegation_section,
     get_turn_discipline_section,
-    render_config_section, render_memory_index, render_second_brain_section, CLARIFICATION_HEADING,
+    render_config_section, render_memory_indexes, render_second_brain_section, CLARIFICATION_HEADING,
     TASK_WORK_HEADING,
 };
 
@@ -266,10 +266,11 @@ pub struct ProjectContext {
     pub git_status: Option<String>,
     pub git_diff: Option<String>,
     pub instruction_files: Vec<ContextFile>,
-    /// Global per-project `memory/MEMORY.md` index for `cwd`, if any.
-    /// Only the compact index is carried into the prompt — full entries stay
-    /// on disk and the model reads them on demand, keeping token cost low.
-    pub memory_index: Option<ContextFile>,
+    /// The memory indexes of `cwd`'s project that hold anything, in the order
+    /// they are read ([`crate::memory::paths::memory_index_candidates`]). The
+    /// prompt names them and counts their entries — the entries stay on disk
+    /// and the model reads them on demand, keeping token cost low.
+    pub memory_indexes: Vec<ContextFile>,
     /// Skills discovered from Zo roots plus enabled local Claude Code/Codex
     /// user and plugin catalogs.
     /// Only frontmatter metadata is carried; the skill body is loaded on demand.
@@ -294,7 +295,7 @@ impl ProjectContext {
         let instruction_files = discover_instruction_files(&cwd);
         log_prompt_boot_component("prompt/instructions", instruction_started);
         let memory_started = std::time::Instant::now();
-        let memory_index = discover_memory_index(&cwd);
+        let memory_indexes = discover_memory_indexes(&cwd);
         log_prompt_boot_component("prompt/memory-index", memory_started);
         let skills_started = std::time::Instant::now();
         let skills_index = discover_all_skills(&cwd);
@@ -307,7 +308,7 @@ impl ProjectContext {
             git_status: None,
             git_diff: None,
             instruction_files,
-            memory_index,
+            memory_indexes,
             skills_index,
             skills_index_road,
         })
@@ -623,8 +624,8 @@ impl SystemPromptBuilder {
                     }
                 });
             }
-            if let Some(memory) = &project_context.memory_index {
-                sections.push(render_memory_index(memory));
+            if !project_context.memory_indexes.is_empty() {
+                sections.push(render_memory_indexes(&project_context.memory_indexes));
             }
         }
         if let Some(vault) = &self.second_brain {
@@ -1022,6 +1023,19 @@ pub(crate) fn ancestor_discovery_disabled() -> bool {
 }
 
 fn discover_instruction_files(cwd: &Path) -> Vec<ContextFile> {
+    // Instruction files are best-effort context, and the ancestor walk
+    // probes fixed candidate paths in every directory up to the
+    // filesystem root — an unreadable probe there (permissions on a
+    // parent directory, a transient error on a shared temp root) must
+    // not kill session startup. Warn and boot without the file.
+    read_instruction_files(cwd, |path, error| {
+        eprintln!("warning: skipping unreadable instruction file {}: {error}", path.display());
+    })
+}
+
+/// The instruction files `cwd` works under, outermost folder first;
+/// `unreadable` hears of each that is there and cannot be read.
+fn read_instruction_files(cwd: &Path, mut unreadable: impl FnMut(&Path, &std::io::Error)) -> Vec<ContextFile> {
     let boundary = if ancestor_discovery_disabled() {
         let Ok(root) = cwd.canonicalize() else { return Vec::new() };
         Some(root)
@@ -1042,10 +1056,10 @@ fn discover_instruction_files(cwd: &Path) -> Vec<ContextFile> {
     let mut files = Vec::new();
     for dir in directories {
         for name in INSTRUCTION_FILE_NAMES {
-            push_context_file(&mut files, dir.join(name), boundary.as_deref());
+            push_context_file(&mut files, dir.join(name), boundary.as_deref(), &mut unreadable);
         }
         for (folder, name) in INSTRUCTION_FOLDER_FILES {
-            push_context_file(&mut files, dir.join(folder).join(name), boundary.as_deref());
+            push_context_file(&mut files, dir.join(folder).join(name), boundary.as_deref(), &mut unreadable);
         }
     }
     dedupe_instruction_files(files)
@@ -1076,22 +1090,21 @@ const INSTRUCTION_FILE_NAMES: &[&str] = &[
 /// directory holds that CLI's private notes to itself, not a project's rules.
 const INSTRUCTION_FOLDER_FILES: &[(&str, &str)] = &[(".zo", "context.md"), (".zo", "CONTEXT.md")];
 
-/// Find the persistent-memory index for `cwd` in Zo's global per-project
-/// store (`memory/MEMORY.md`) and then the machine-local overlay
-/// (`memory.local/MEMORY.md`). Read-only and best-effort: any IO error or
-/// absent file yields `None` so a missing memory store never blocks prompt
-/// assembly. Only the index is loaded as a locator; query-aware merged recall of
-/// the global stores happens in `memory::recall`, and individual entries stay on
-/// disk for on-demand reads, keeping the per-turn token cost to the small index.
-fn discover_memory_index(cwd: &Path) -> Option<ContextFile> {
-    for path in crate::memory::paths::memory_index_candidates(cwd) {
-        if let Ok(content) = fs::read_to_string(&path) {
-            if !content.trim().is_empty() {
-                return Some(ContextFile::new(path, content));
-            }
-        }
-    }
-    None
+/// Find the persistent-memory indexes for `cwd` in Zo's global per-project
+/// stores: the durable one (`memory/MEMORY.md`) and the machine-local overlay
+/// (`memory.local/MEMORY.md`), where notes go by default. Read-only and
+/// best-effort: an IO error or an absent file yields none, so a missing memory
+/// store never blocks prompt assembly. An index is loaded as a locator only;
+/// query-aware merged recall of the global stores happens in `memory::recall`,
+/// and individual entries stay on disk for on-demand reads.
+fn discover_memory_indexes(cwd: &Path) -> Vec<ContextFile> {
+    crate::memory::paths::memory_index_candidates(cwd)
+        .into_iter()
+        .filter_map(|path| {
+            let content = fs::read_to_string(&path).ok()?;
+            (!content.trim().is_empty()).then(|| ContextFile::new(path, content))
+        })
+        .collect()
 }
 
 /// Every active skill `cwd` can call by name (proposed drafts excluded). The
@@ -1359,7 +1372,12 @@ fn push_unique_skill_entry(entries: &mut Vec<SkillIndexEntry>, entry: SkillIndex
     entries.push(entry);
 }
 
-fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf, boundary: Option<&Path>) {
+fn push_context_file(
+    files: &mut Vec<ContextFile>,
+    path: PathBuf,
+    boundary: Option<&Path>,
+    unreadable: &mut impl FnMut(&Path, &std::io::Error),
+) {
     let resolved;
     let read_path = if let Some(boundary) = boundary {
         resolved = match path.canonicalize() {
@@ -1376,18 +1394,9 @@ fn push_context_file(files: &mut Vec<ContextFile>, path: PathBuf, boundary: Opti
             files.push(ContextFile::instruction(path, &expanded));
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        // Instruction files are best-effort context, and the ancestor walk
-        // probes fixed candidate paths in every directory up to the
-        // filesystem root — an unreadable probe there (permissions on a
-        // parent directory, a transient error on a shared temp root) must
-        // not kill session startup. Warn and boot without the file.
-        Err(error) => {
-            eprintln!(
-                "warning: skipping unreadable instruction file {}: {error}",
-                path.display()
-            );
-        }
+        // Not there, also where a plain file stands under its folder's name.
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+        Err(error) => unreadable(&path, &error),
     }
 }
 
@@ -1598,10 +1607,13 @@ fn truncate_git_status_snapshot(text: &str) -> String {
     out
 }
 
+/// What opens the prompt's line that names today's date.
+pub const DATE_LINE: &str = "Today's date is ";
+
 fn render_project_context(project_context: &ProjectContext) -> String {
     let mut lines = vec!["# Project context".to_string()];
     let mut bullets = vec![
-        format!("Today's date is {}.", project_context.current_date),
+        format!("{DATE_LINE}{}.", project_context.current_date),
         format!("Working directory: {}", project_context.cwd.display()),
     ];
     if let Some(project_root) = &project_context.project_root {
@@ -1670,6 +1682,31 @@ fn render_instruction_sections(project_context: &ProjectContext) -> Vec<String> 
     sections
 }
 
+/// The section of the instruction files that always apply, as a prompt built
+/// now would hold it; empty when there are none. `None` when one of them
+/// cannot be read now, which says nothing of what it holds.
+#[must_use]
+pub fn project_instructions(cwd: &Path) -> Option<String> {
+    let mut whole = true;
+    let mut files = read_instruction_files(cwd, |_, _| whole = false);
+    files.retain(ContextFile::is_always_instruction);
+    whole.then(|| if files.is_empty() { String::new() } else { render_instruction_files(&files) })
+}
+
+/// Whether the instruction files read in `prompt` as they do in `section`
+/// ([`project_instructions`]). The lines zo writes over them are not compared:
+/// a release may word those anew under a conversation that keeps its prompt. A
+/// prompt built without the project has nothing to keep up with.
+#[must_use]
+pub fn prompt_holds_instructions(prompt: &[String], section: &str) -> bool {
+    fn rules(section: &str) -> impl Iterator<Item = &str> {
+        let files = section.find("\n\n## ").map_or("", |first| &section[first..]);
+        files.lines().filter(|line| !(line.starts_with("## ") && line.contains(" (scope: ")))
+    }
+    let held = prompt.iter().find(|held| held.starts_with(PROJECT_INSTRUCTIONS_HEADING));
+    rules(held.map_or("", String::as_str)).eq(rules(section)) || !prompt.iter().any(|held| held.contains(DATE_LINE))
+}
+
 fn render_instruction_files(files: &[ContextFile]) -> String {
     let mut sections = vec![
         PROJECT_INSTRUCTIONS_HEADING.to_string(),
@@ -1689,7 +1726,7 @@ fn render_instruction_files(files: &[ContextFile]) -> String {
         let consumed = rendered_content.chars().count().min(remaining_chars);
         remaining_chars = remaining_chars.saturating_sub(consumed);
 
-        sections.push(format!("## {}", describe_instruction_file(file, files)));
+        sections.push(format!("## {}", describe_instruction_file(file)));
         sections.push(rendered_content);
     }
     sections.join("\n\n")
@@ -1760,16 +1797,16 @@ fn stable_content_hash(content: &str) -> u64 {
     hasher.finish()
 }
 
-fn describe_instruction_file(file: &ContextFile, files: &[ContextFile]) -> String {
+/// A file's name and the folder its rules hold for: the one it lies in, or
+/// the one above it for a file in `.zo`.
+fn describe_instruction_file(file: &ContextFile) -> String {
     let path = display_context_path(&file.path);
-    let scope = files
-        .iter()
-        .filter_map(|candidate| candidate.path.parent())
-        .find(|parent| file.path.starts_with(parent))
-        .map_or_else(
-            || "workspace".to_string(),
-            |parent| parent.display().to_string(),
-        );
+    let scope = file
+        .path
+        .ancestors()
+        .skip(1)
+        .find(|folder| folder.file_name().is_none_or(|name| name != ".zo"))
+        .map_or_else(|| "workspace".to_string(), |folder| folder.display().to_string());
     format!("{path} (scope: {scope})")
 }
 
@@ -2354,7 +2391,7 @@ mod import_tests {
         fs::write(&root, "Top.\n@./conventions.md").expect("write root");
 
         let mut files: Vec<ContextFile> = Vec::new();
-        push_context_file(&mut files, root, None);
+        push_context_file(&mut files, root, None, &mut |_, error| panic!("{error}"));
 
         let stored = &files.first().expect("one context file").content;
         assert!(

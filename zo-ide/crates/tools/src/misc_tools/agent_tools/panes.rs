@@ -1050,7 +1050,7 @@ mod tests {
         )]);
         let passthrough = crate::registry::McpPassthrough::for_tests(
             vec![mcp_definition("mcp__ctx7__query"), mcp_definition("mcp__ctx7__fetch")],
-            std::sync::Arc::new(|_, _| Ok(String::new())),
+            std::sync::Arc::new(|_, _| Ok(String::new().into())),
         );
         let mut digests = Vec::new();
         for role in ["Explore", "general-purpose", "triage"] {

@@ -11,7 +11,7 @@ use core_types::tool_names::CoreTool;
 use runtime::{
     edit_file,
     file_ops::{multi_edit_file, validate_workspace_boundary},
-    glob_search, grep_search,
+    glob_search, grep_search, image_guard::sniff_image_mime,
     permission_enforcer::PermissionEnforcer, read_file, write_file, FileFreshness,
     FileReadRegistry, GrepSearchInput, PermissionMode,
 };
@@ -556,7 +556,7 @@ pub(crate) fn run_read_file(
 /// learned from read both with the one tool — and until now that read failed
 /// on the bytes not being text, and the picture took a lookup of `read_image`
 /// and a second call to reach. What the file is comes from its first bytes
-/// ([`sniff_image_mime`]), not from its name, so a `.png` holding text is
+/// (`runtime::image_guard::sniff_image_mime`), not from its name, so a `.png` holding text is
 /// still read as text and a picture with no extension is still seen.
 ///
 /// The read boundary is `Read`'s own: a path it would refuse is handed on to
@@ -630,7 +630,7 @@ pub(crate) fn stage_image(
     intake: ImageIntake,
 ) -> Result<String, ToolError> {
     use base64::Engine as _;
-    use runtime::image_guard::{guard_image_bytes, ImageGuardOutcome};
+    use runtime::image_guard::{guard_image_bytes, read_dimensions, ImageGuardOutcome};
 
     // read_image is read-only multimodal staging and, unlike `read_file`, is
     // deliberately *not* confined to the workspace boundary: OCR/screenshot
@@ -650,6 +650,7 @@ pub(crate) fn stage_image(
     // the session (Anthropic rejects any dimension > 8000px). The wire-lowering
     // guard in `convert_messages` is the backstop for images already stored and
     // for the paste / MCP staging paths that bypass this tool.
+    let own_size = read_dimensions(&bytes);
     let (guarded_media_type, guarded, downscaled) = match guard_image_bytes(&bytes) {
         ImageGuardOutcome::Keep => (media_type.to_owned(), bytes, false),
         ImageGuardOutcome::Rescaled {
@@ -689,26 +690,20 @@ pub(crate) fn stage_image(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((staged_media_type.clone(), encoded));
-    to_pretty_json(json!({
+    let mut summary = json!({
         "staged": true,
         "media_type": staged_media_type,
         "bytes": staged_bytes,
         "downscaled": downscaled,
-    }))
-}
-
-/// Detect a supported image media type from magic bytes. Returns `None` for
-/// anything the Anthropic image API does not accept, so the tool fails loudly
-/// rather than staging an unusable blob.
-#[must_use]
-pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    match bytes {
-        [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some("image/png"),
-        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
-        [0x47, 0x49, 0x46, 0x38, ..] => Some("image/gif"),
-        [0x52, 0x49, 0x46, 0x46, _, _, _, _, 0x57, 0x45, 0x42, 0x50, ..] => Some("image/webp"),
-        _ => None,
+    });
+    // The model reads positions and small print off the picture it is shown. A
+    // frame of the screen brings a scale of its own.
+    if downscaled && intake == ImageIntake::AsIs {
+        let told = |size: Option<(u32, u32)>| size.map(|(width, height)| format!("{width}x{height}"));
+        summary["original_size"] = json!(told(own_size));
+        summary["shown_size"] = json!(told(read_dimensions(&staged)));
     }
+    to_pretty_json(summary)
 }
 
 fn enforce_read_boundary(
@@ -1544,7 +1539,7 @@ pub(crate) fn run_grep_search(
 
 #[cfg(test)]
 mod read_image_tests {
-    use super::{run_read_image, sniff_image_mime, stage_image, ImageIntake, ReadImageInput};
+    use super::{run_read_image, stage_image, ImageIntake, ReadImageInput};
     use crate::context::ToolContext;
     use runtime::session::{ContentBlock, ConversationMessage};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1577,12 +1572,13 @@ mod read_image_tests {
         let ctx = ToolContext::new();
         let picture = temp_file("read-image-file-path", PNG_1X1);
         for key in ["file_path", "path"] {
-            let out = crate::execute_tool(&ctx, "read_image", &serde_json::json!({ key: picture.to_string_lossy() }))
+            let input = serde_json::json!({ key: picture.to_string_lossy() });
+            let out = crate::dispatch::execute_tool_result_with_context(&ctx, None, "read_image", &input)
                 .unwrap_or_else(|error| panic!("{key}: {error}"));
-            let staged: serde_json::Value = serde_json::from_str(&out).expect("the staged envelope");
-            assert_eq!(staged["staged"], true, "{key}: {out}");
+            let staged: serde_json::Value = serde_json::from_str(&out.text).expect("the staged envelope");
+            assert_eq!(staged["staged"], true, "{key}: {}", out.text);
+            assert_eq!(out.images.len(), 1, "{key}: the picture is in the call's own result");
         }
-        assert_eq!(ctx.image_sink.lock().expect("image sink").len(), 2, "both pictures reached the model");
     }
 
     /// `Read` reads a file whatever it is. Pointed at a picture it stages the
@@ -1754,6 +1750,8 @@ mod read_image_tests {
         assert_eq!(summary["staged"], true, "summary: {out}");
         assert_eq!(summary["media_type"], "image/png", "summary: {out}");
         assert_eq!(summary["downscaled"], true, "summary: {out}");
+        assert_eq!(summary["original_size"], "2001x1", "summary: {out}");
+        assert_eq!(summary["shown_size"], "2000x1", "summary: {out}");
 
         let staged: Vec<(String, String)> = std::mem::take(
             &mut *ctx
@@ -1920,6 +1918,7 @@ mod read_image_tests {
 
         let (summary, staged) = staged_summary(&path, ImageIntake::Screenshot);
         assert_eq!(summary["downscaled"], true, "the guard shrank it: {summary}");
+        assert!(summary.get("shown_size").is_none(), "a frame brings its own scale: {summary}");
         assert_eq!(summary["media_type"], "image/jpeg", "and the PNG it kept was lightened: {summary}");
         let (width, height) = runtime::image_guard::peek_dimensions(&staged[0].1)
             .expect("the staged JPEG's header is readable");
@@ -1949,21 +1948,6 @@ mod read_image_tests {
             "nothing staged on rejection"
         );
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn sniff_image_mime_detects_supported_formats() {
-        assert_eq!(sniff_image_mime(PNG_1X1), Some("image/png"));
-        assert_eq!(
-            sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]),
-            Some("image/jpeg")
-        );
-        assert_eq!(sniff_image_mime(b"GIF89a..."), Some("image/gif"));
-        assert_eq!(
-            sniff_image_mime(&[0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0]),
-            Some("image/webp")
-        );
-        assert_eq!(sniff_image_mime(b"plain text"), None);
     }
 }
 

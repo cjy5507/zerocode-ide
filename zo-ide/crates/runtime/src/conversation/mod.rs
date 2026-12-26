@@ -1417,6 +1417,10 @@ fn take_truncation_continuation(
     }
 }
 
+/// What a result says that a hook turned into an error after it had taken a
+/// picture: its own words may still speak of one.
+const PICTURE_NOT_SHOWN: &str = "[Its picture is not shown: an error holds words only.]";
+
 fn tool_result_message(
     tool_use_id: &str,
     tool_name: &str,
@@ -1427,6 +1431,10 @@ fn tool_result_message(
 ) -> ConversationMessage {
     let message = if images.is_empty() {
         ConversationMessage::tool_result(tool_use_id, tool_name, output, is_error)
+    } else if is_error {
+        // An error is told in words alone: Claude refuses a request whose error
+        // result holds a picture, and the conversation would hold it for good.
+        ConversationMessage::tool_result(tool_use_id, tool_name, format!("{output}\n{PICTURE_NOT_SHOWN}"), is_error)
     } else {
         ConversationMessage::tool_result_with_images(tool_use_id, tool_name, output, is_error, images)
     };
@@ -3121,7 +3129,7 @@ where
                                 }
                             };
                         let mut is_error = kind.is_error();
-                        let ToolExecutionResult { text: mut output, surface } = execution;
+                        let ToolExecutionResult { text: mut output, surface, images } = execution;
                         // The seats beside a result know a call by the tool
                         // that ran: the one a wrapper carried.
                         let told_name = ToldCall::of(&p.tool_name, p.effective_input.as_ref()).name.into_owned();
@@ -3204,10 +3212,6 @@ where
 
                         post_hook_result.label_replacement(&mut output, is_error);
 
-                        // Drain any images the tool staged (single-threaded: image
-                        // tools run on this serial path). Drained unconditionally so
-                        // a stale image can never leak onto the next tool result.
-                        let images = self.tool_executor.take_pending_images();
                         tool_result_message(
                             p.tool_use_id.as_str(),
                             p.tool_name.as_str(),

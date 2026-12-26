@@ -1599,7 +1599,7 @@ fn build_injects_skills_index_after_dynamic_boundary() {
         git_status: None,
         git_diff: None,
         instruction_files: Vec::new(),
-        memory_index: None,
+        memory_indexes: Vec::new(),
         skills_index: vec![SkillIndexEntry::new(
             "debugger".to_string(),
             Some("Diagnose failing tests".to_string()),
@@ -1688,12 +1688,16 @@ fn discovers_and_injects_persistent_memory_locator() {
                 "- [Auth](auth.md) — JWT lives in httpOnly cookies\n",
             )
             .expect("write memory index");
+            let local_dir = crate::memory::paths::memory_write_dir(root, true);
+            fs::create_dir_all(&local_dir).expect("local memory dir");
+            fs::write(local_dir.join("MEMORY.md"), "- [A](a.md) — one\n- [B](b.md) — two\n")
+                .expect("write local memory index");
 
             let context = ProjectContext::discover(&nested, "2026-05-31").expect("context should load");
-            let memory = context
-                .memory_index
-                .clone()
-                .expect("memory index should be discovered from the global project root");
+            let indexes = context.memory_indexes.clone();
+            let [memory, local] = indexes.as_slice() else {
+                panic!("both memory indexes should be discovered from the global project root: {indexes:?}");
+            };
             assert!(memory.content.contains("JWT lives in httpOnly cookies"));
             assert!(memory.path.starts_with(&config_home));
 
@@ -1708,12 +1712,16 @@ fn discovers_and_injects_persistent_memory_locator() {
             // The locator names the store's index file in the host's own
             // separators, so match the discovered path rather than a `/` literal.
             assert!(memory.path.ends_with(Path::new("memory").join("MEMORY.md")));
-            assert!(prompt.contains(&memory.path.display().to_string()));
+            let both = format!(
+                "available at {} (1 entries) and {} (2 entries). Each entry",
+                memory.path.display(),
+                local.path.display()
+            );
+            assert!(prompt.contains(&both), "{prompt}");
             assert!(prompt.contains("global per-project memory store"));
             assert!(prompt.contains("NOT a session transcript, live todo list, or current task-plan store"));
             assert!(prompt.contains("session_recall"));
             assert!(prompt.contains("/resume"));
-            assert!(prompt.contains("(1 entries)"));
             assert!(
                 !prompt.contains("JWT lives in httpOnly cookies"),
                 "query-aware request recall owns pointer-line injection; the base prompt stays compact"
@@ -1738,7 +1746,7 @@ fn empty_memory_index_is_ignored() {
 
             let context = ProjectContext::discover(root, "2026-05-31").expect("context should load");
             assert!(
-                context.memory_index.is_none(),
+                context.memory_indexes.is_empty(),
                 "a blank MEMORY.md must not be injected"
             );
         },
@@ -2110,7 +2118,7 @@ fn the_overlapped_walk_finds_exactly_what_the_serial_one_finds() {
         overlapped.instruction_files, serial.instruction_files,
         "the concurrent walk must find the same instruction files"
     );
-    assert_eq!(overlapped.memory_index, serial.memory_index);
+    assert_eq!(overlapped.memory_indexes, serial.memory_indexes);
     assert_eq!(
         overlapped.skills_index, serial.skills_index,
         "and the same skills, in the same order"
@@ -2528,6 +2536,53 @@ fn renders_instruction_file_metadata() {
     assert!(rendered.contains("# Project instructions"));
     assert!(rendered.contains("scope: /tmp/project"));
     assert!(rendered.contains("Project rules"));
+}
+
+/// A prompt holds the rules it was built with until their own words change:
+/// one taken away at either end counts, a heading zo words anew does not. A
+/// rule file that cannot be read says nothing; a plain file named `.zo` holds
+/// none.
+#[test]
+fn a_prompt_holds_its_rule_files_until_their_words_change() {
+    use super::{project_instructions, prompt_holds_instructions};
+    let root = temp_dir();
+    let rules = root.join("AGENTS.md");
+    fs::create_dir_all(&root).expect("root dir");
+    fs::write(&rules, "Rule one.\n\n## Style\nRule two.\n").expect("write rules");
+    let context = ProjectContext::discover(&root, "2026-03-31").expect("context should load");
+    let prompt = SystemPromptBuilder::new().with_project_context(context).build();
+    fs::write(root.join(".zo"), "no folder").expect("write a plain file");
+    let held = |prompt: &[String]| prompt_holds_instructions(prompt, &project_instructions(&root).expect("readable rules"));
+    assert!(held(&prompt));
+    let older: Vec<String> = prompt.iter().map(|section| section.replace("(scope: ", "(scope: /else").replace("standing rules", "rules")).collect();
+    assert!(older != prompt && held(&older), "zo's own words changed");
+
+    for changed in ["Rule one.", "## Style\nRule two.", "Rule one.\n\n## Style\nRule three.", ""] {
+        fs::write(&rules, changed).expect("change rules");
+        assert!(!held(&prompt), "{changed:?}");
+        assert!(held(&["You help.".to_string()]), "a prompt without the project");
+    }
+    assert_eq!(project_instructions(&root).as_deref(), Some(""));
+    fs::create_dir_all(root.join("CLAUDE.md")).expect("a folder under a rule file's name");
+    assert_eq!(project_instructions(&root), None);
+
+    fs::remove_dir_all(root).expect("cleanup temp dir");
+}
+
+/// Two rule files on the way up to a folder are told apart, each by the folder
+/// its rules hold for. One in `.zo` holds for the folder above it.
+#[test]
+fn a_rule_file_is_named_with_the_folder_it_holds_for() {
+    let files = ["/w/AGENTS.md", "/w/.zo/context.md", "/w/pkg/AGENTS.md"].map(|path| ContextFile {
+        path: PathBuf::from(path),
+        content: format!("The rules of {path}"),
+        globs: Vec::new(),
+        always_apply: true,
+    });
+    let rendered = render_instruction_files(&files);
+    for (heading, file) in ["AGENTS.md (scope: /w)", "context.md (scope: /w)", "AGENTS.md (scope: /w/pkg)"].iter().zip(&files) {
+        assert!(rendered.contains(&format!("## {heading}\n\n{}", file.content)), "{rendered}");
+    }
 }
 
 #[test]

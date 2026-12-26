@@ -3,6 +3,8 @@ use std::env;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -1788,6 +1790,10 @@ enum GroupTermination {
 #[cfg(unix)]
 static FOREGROUND_BASH_GROUPS: OnceLock<ForegroundBashGroups> = OnceLock::new();
 
+/// This process ends: a command that starts from now on is ended at once.
+#[cfg(unix)]
+static ENDING: AtomicBool = AtomicBool::new(false);
+
 #[cfg(unix)]
 fn foreground_bash_groups() -> &'static ForegroundBashGroups {
     FOREGROUND_BASH_GROUPS.get_or_init(|| Mutex::new(Vec::new()))
@@ -1808,10 +1814,13 @@ struct ForegroundBashGroup {
 impl ForegroundBashGroup {
     fn register(owner: Option<&str>, pid: Option<u32>) -> Self {
         if let Some(pid) = pid {
-            foreground_bash_groups()
+            let mut groups = foreground_bash_groups()
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push((owner.map(ToOwned::to_owned), pid, GroupTermination::Running));
+                .unwrap_or_else(PoisonError::into_inner);
+            groups.push((owner.map(ToOwned::to_owned), pid, GroupTermination::Running));
+            if ENDING.load(Ordering::Relaxed) {
+                let _ = end_group(pid, Group::Kill);
+            }
         }
         Self { pid }
     }
@@ -1860,14 +1869,30 @@ impl Drop for ForegroundBashGroup {
 ///   own inner work has no kill route from here — see
 ///   [`crate::tool_cancel`] for what the caller does about that.
 #[cfg(unix)]
+#[must_use]
 pub fn interrupt_foreground_bash(session_id: Option<&str>) -> usize {
+    interrupt_foreground_bash_of(|owner| owner == session_id)
+}
+
+/// End every command somebody still waits for, a helper's included: this
+/// process ends, and nobody is left to read them. A helper goes on to its next
+/// command then: that one is ended as it starts. What was started in the
+/// background is not among them.
+#[cfg(unix)]
+pub fn end_foreground_commands() {
+    ENDING.store(true, Ordering::Relaxed);
+    let _ = interrupt_foreground_bash_of(|_| true);
+}
+
+#[cfg(unix)]
+fn interrupt_foreground_bash_of(whose: impl Fn(Option<&str>) -> bool) -> usize {
     let owned: Vec<u32> = {
         let groups = foreground_bash_groups()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         groups
             .iter()
-            .filter(|(owner, _, _)| owner.as_deref() == session_id)
+            .filter(|(owner, _, _)| whose(owner.as_deref()))
             .map(|(_, pid, _)| *pid)
             .collect()
     };
@@ -3123,25 +3148,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_moved_command_is_on_the_terminals_list_until_it_is_reaped() {
-        const TEST: &str = "a_moved_command_is_on_the_terminals_list_until_it_is_reaped";
-        const ALONE_ENV: &str = "ZO_BASH_TEST_TERMINAL_LIST";
-        if std::env::var_os(ALONE_ENV).is_none() {
-            let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
-            let output = {
-                let _guard = crate::test_env_lock();
-                std::process::Command::new(std::env::current_exe().expect("this test binary"))
-                    .arg(format!("{module}::{TEST}"))
-                    .args(["--exact", "--nocapture", "--test-threads=1"])
-                    .env(ALONE_ENV, "1")
-                    .output()
-                    .expect("run the test alone")
-            };
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains(" 1 passed;"),
-                "{TEST}, run alone:\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !alone_in_its_process("a_moved_command_is_on_the_terminals_list_until_it_is_reaped") {
             return;
         }
 
@@ -3166,6 +3173,47 @@ mod tests {
         run_until_moved("sleep 60");
         super::end_terminal_background_groups();
         wait_for(Duration::from_secs(20), || (live.load() == 0).then_some(()));
+    }
+
+    /// A helper whose command ends with the process goes on to its next one,
+    /// and nobody is left to end that. Run in a process of its own: from then
+    /// on every command in it ends as it starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_starts_while_the_process_ends_is_ended_too() {
+        if !alone_in_its_process("a_command_that_starts_while_the_process_ends_is_ended_too") {
+            return;
+        }
+        super::end_foreground_commands();
+        let output = execute_bash(unsandboxed("sleep 60", SPAWN_TEST_TIMEOUT_MS)).expect("bash runs");
+        assert_eq!(output.return_code_interpretation.as_deref(), Some("signal"), "{output:?}");
+    }
+
+    /// Run `test` once more in a process of its own and hold it to that run;
+    /// `true` inside that process.
+    #[cfg(unix)]
+    fn alone_in_its_process(test: &str) -> bool {
+        const ALONE_ENV: &str = "ZO_BASH_TEST_ALONE";
+        if std::env::var_os(ALONE_ENV).is_some() {
+            return true;
+        }
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        let output = {
+            let _guard = crate::test_env_lock();
+            std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .arg(format!("{module}::{test}"))
+                .args(["--exact", "--nocapture", "--test-threads=1"])
+                .env(ALONE_ENV, "1")
+                .output()
+                .expect("run the test alone")
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(" 1 passed;"),
+            "{test}, run alone:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
     }
 
     /// The command goes on, and the model gets its output so far, the id, and

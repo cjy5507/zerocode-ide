@@ -1597,7 +1597,7 @@ impl PlainSession {
                 .map_err(TurnAborted::Failed);
         }
         self.sync_turn_end_lines();
-        self.sync_role_notices();
+        self.sync_notices();
         self.refresh_credentials_for_turn(&sink.tx)
             .await
             .inspect_err(|_| self.clear_notice_mark())
@@ -1975,13 +1975,22 @@ impl PlainSession {
         tools::note_turn_ended(&self.cwd, &self.handle.id, &messages[from..]);
     }
 
-    /// The role notices, kept in step with the settings at each turn: a change
-    /// since the model last heard is told once, and a notice it has heard
-    /// stops riding the requests after (review t-147804, 8).
-    fn sync_role_notices(&mut self) {
+    /// The day's, the rule files' and the roles' notices, kept in step with
+    /// the clock, the disk and the settings at each turn: a change since the
+    /// model last heard is told once, and a notice it has heard stops riding
+    /// the requests after (review t-147804, 8).
+    fn sync_notices(&mut self) {
         let advisor_on = self.advisor_told();
         let helper = self.helper_model();
         if let Some(inner) = self.runtime.try_runtime_mut() {
+            sync_date_notice(inner, &crate::default_prompt_date());
+            // A helper in a pane works by the rules its parent wrote into its
+            // prompt, read at the parent's folder: its own may be another.
+            if !runtime::subagent_panes::nested() {
+                if let Some(rules) = runtime::project_instructions(&self.cwd) {
+                    sync_rules_notice(inner, &rules);
+                }
+            }
             sync_advisor_notice(inner, advisor_on);
             let line = runtime::delegation_first_line(helper.as_ref().map(crate::conversation_support::helper_spelling).as_deref());
             sync_helper_notice(inner, &line);
@@ -2472,6 +2481,18 @@ impl PlainSession {
                 .unattended_dispatched(super::task_continuity::GOAL_LABEL.to_string());
         }
         result
+    }
+
+    /// The goal's next turn could not be put on record, so it did not start,
+    /// and every look would fail the same way: the goal stands paused.
+    pub fn pause_unsaved_goal(&mut self, error: &str) {
+        let _ = self.autonomy.goal.pause_for_session_limit(&format!("its state could not be saved: {error}"));
+        self.sync_goal_reminder();
+    }
+
+    /// [`Self::pause_unsaved_goal`] for the loops, which share one file.
+    pub fn pause_unsaved_loops(&mut self, error: &str) {
+        let _ = self.autonomy.loops.pause_for_session_limit(&format!("its state could not be saved: {error}"));
     }
 
     #[must_use]
@@ -3698,6 +3719,52 @@ fn install_agent_registry(runtime: &BuiltRuntime, registry: &Arc<tools::AgentReg
     }
 }
 
+/// What opens the notice that another day has begun under a running
+/// conversation: its prompt keeps the date it was built with, since a changed
+/// prompt would re-bill the whole conversation.
+const DATE_NOTICE: &str = "Today's date is now ";
+
+/// Tell the model what day it is (`today`) where its prompt names another. A
+/// prompt that names no day is told none.
+fn sync_date_notice<C: runtime::ApiClient, T: runtime::ToolExecutor>(runtime: &mut ConversationRuntime<C, T>, today: &str) {
+    let prompt_has = |line: &str| runtime.system_prompt().iter().any(|section| section.contains(line));
+    let in_prompt = prompt_has(&format!("{}{today}.", runtime::DATE_LINE)) || !prompt_has(runtime::DATE_LINE);
+    sync_prompt_notice(runtime, DATE_NOTICE, &format!("{DATE_NOTICE}{today}."), in_prompt);
+}
+
+/// Hold the notice `now` in the conversation: what its prompt was built with,
+/// as it stands now. It is needed where the prompt says otherwise (not
+/// `in_prompt`) or another notice with this `opening` was told since. Told
+/// once, and again when a compaction took the copy, in the middle of a turn
+/// too.
+fn sync_prompt_notice<C: runtime::ApiClient, T: runtime::ToolExecutor>(
+    runtime: &mut ConversationRuntime<C, T>,
+    opening: &str,
+    now: &str,
+    in_prompt: bool,
+) {
+    let needed = !in_prompt || runtime.last_persisted_notice(&[opening]).is_some();
+    runtime.set_persisted_compaction_notice(opening, needed.then_some(now));
+}
+
+/// What opens the notice that the workspace's rule files read otherwise now:
+/// its prompt keeps the rules it was built with.
+const RULES_NOTICE: &str = "The project instructions have changed. ";
+
+/// Tell the model the rule files as they read now (`rules`,
+/// [`runtime::project_instructions`]) where its prompt holds them otherwise.
+/// All of them at once, as Codex does, so a rule taken out is gone with the
+/// rest it stood in.
+fn sync_rules_notice<C: runtime::ApiClient, T: runtime::ToolExecutor>(runtime: &mut ConversationRuntime<C, T>, rules: &str) {
+    let now = if rules.is_empty() {
+        format!("{RULES_NOTICE}None of those given before apply any more.")
+    } else {
+        format!("{RULES_NOTICE}These replace all given before.\n\n{rules}")
+    };
+    let in_prompt = runtime::prompt_holds_instructions(runtime.system_prompt(), rules);
+    sync_prompt_notice(runtime, RULES_NOTICE, &now, in_prompt);
+}
+
 /// The line a session is told when its advisor setting is not the one its
 /// prompt was built with (v2 PR 4): the prompt stays — a changed tool list
 /// would re-bill the whole conversation — and `Advisor` runs by name. Told
@@ -3965,7 +4032,7 @@ mod tests {
     type Conversation = runtime::ConversationRuntime<super::super::task_continuity::tests::Provider, runtime::StaticToolExecutor>;
 
     /// Two short turns and a third of eight tool rounds, each begun with `sync`
-    /// for one of `settings`, as `sync_role_notices` begins a turn: the
+    /// for one of `settings`, as `sync_notices` begins a turn: the
     /// requests the third turn sent, and how long the conversation was before
     /// it.
     fn third_turn<S>(
@@ -4044,6 +4111,61 @@ mod tests {
         let (requests, began) =
             third_turn("system".to_string(), [true, false, true], super::sync_advisor_notice);
         heard_once_and_last(&requests, began, ON, &[ON, OFF]);
+    }
+
+    /// [`super::sync_date_notice`], and then a compaction that takes every
+    /// notice told so far.
+    fn date_then_compaction(conversation: &mut Conversation, day: &str) {
+        super::sync_date_notice(conversation, day);
+        std::sync::Arc::make_mut(&mut conversation.session_mut().messages)
+            .retain(|message| message.role != runtime::MessageRole::System);
+    }
+
+    /// A conversation that goes on for days hears each new day once, from its
+    /// turn's first request, and once more where a compaction in the middle of
+    /// a turn took the copy. One whose prompt names the day, or no day, hears
+    /// nothing.
+    #[test]
+    fn a_new_day_is_told_once_from_the_turns_first_request() {
+        const DAYS: [&str; 3] = ["2026-12-24", "2026-12-25", "2026-12-26"];
+        let _env = crate::test_env_lock();
+        let _stores = super::super::task_continuity::tests::Stores::new();
+        let dated = format!("# Project context\n - {}{}.", runtime::DATE_LINE, DAYS[0]);
+        let told = |day: &str| format!("{}{day}.", super::DATE_NOTICE);
+        let (second, third) = (told(DAYS[1]), told(DAYS[2]));
+        let (requests, began) = third_turn(dated.clone(), DAYS, super::sync_date_notice);
+        heard_once_and_last(&requests, began, &third, &[third.as_str(), second.as_str()]);
+        let (requests, began) = third_turn(dated.clone(), [DAYS[0], DAYS[1], DAYS[1]], date_then_compaction);
+        heard_once_and_last(&requests, began, &second, &[second.as_str()]);
+        // Whatever else a turn in between was told, it is not said again.
+        let (requests, _) = third_turn(dated.clone(), [None, Some("[else] told"), None], |conversation, other| {
+            super::sync_date_notice(conversation, DAYS[1]);
+            conversation.set_turn_notice("[else]", other);
+        });
+        let last = format!("{:?}", requests[8]);
+        assert!(last.contains("[else] told") && last.matches(super::DATE_NOTICE).count() == 1, "{last}");
+        for (prompt, days) in [(dated, [DAYS[0]; 3]), ("system".to_string(), DAYS)] {
+            let (requests, _) = third_turn(prompt, days, super::sync_date_notice);
+            let sent = format!("{requests:?}");
+            assert!(sent.contains("go") && !sent.contains(super::DATE_NOTICE), "{sent}");
+        }
+    }
+
+    /// ...and so are rule files changed: taken away and written again, or cut
+    /// short at their end.
+    #[test]
+    fn changed_rule_files_are_told_once_from_the_turns_first_request() {
+        let _env = crate::test_env_lock();
+        let _stores = super::super::task_continuity::tests::Stores::new();
+        let prompt = format!("# Project context\n - {}2026-12-24.", runtime::DATE_LINE);
+        let one = format!("{}\n\n## AGENTS.md (scope: /w)\n\nRule one.", runtime::PROJECT_INSTRUCTIONS_HEADING);
+        let two = format!("{one}\nRule two.");
+        let told = |rules: &str| format!("{}These replace all given before.\n\n{rules}", super::RULES_NOTICE);
+        let gone = format!("{}None of those given before apply any more.", super::RULES_NOTICE);
+        for (first, second) in [(one.as_str(), ""), ("", two.as_str())] {
+            let (requests, began) = third_turn(prompt.clone(), [first, second, one.as_str()], super::sync_rules_notice);
+            heard_once_and_last(&requests, began, &told(&one), &[told(&one).as_str(), told(&two).as_str(), gone.as_str()]);
+        }
     }
 
     /// ...and so is a helper set, taken out and set again (t-166598).

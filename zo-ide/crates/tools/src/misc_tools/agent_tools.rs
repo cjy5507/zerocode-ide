@@ -3264,10 +3264,9 @@ mod subagent_image_tests {
     ];
 
     #[test]
-    fn subagent_read_image_stages_and_drains_its_image() {
-        // A sub-agent granted read_image must SEE the image: the executor stages
-        // it into its own sink and `take_pending_images` (the override) drains it
-        // — otherwise the agent_tools image-attach converter is dead code.
+    fn a_helper_sees_the_picture_its_call_opened() {
+        // A sub-agent granted read_image must SEE the image: it comes back in
+        // the result of the call that opened it, and of no other.
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
@@ -3280,18 +3279,12 @@ mod subagent_image_tests {
         let mut exec = crate::tests::subagent_executor_outside_cwd_windows(allowed);
 
         let input = serde_json::json!({ "path": path.to_string_lossy() }).to_string();
-        let summary = exec.execute("read_image", &input).expect("read_image runs");
-        assert!(summary.contains("image/png"), "summary: {summary}");
-
-        let images = exec.take_pending_images();
-        assert_eq!(
-            images.len(),
-            1,
-            "sub-agent read_image must surface its image"
-        );
-        assert_eq!(images[0].0, "image/png");
-        // Idempotent drain: a second call is empty (no stale leak).
-        assert!(exec.take_pending_images().is_empty());
+        for _ in 0..2 {
+            let opened = exec.execute_result("read_image", &input).expect("read_image runs");
+            assert!(opened.text.contains("image/png"), "summary: {}", opened.text);
+            let kinds: Vec<&str> = opened.images.iter().map(|(kind, _)| kind.as_str()).collect();
+            assert_eq!(kinds, ["image/png"]);
+        }
 
         let _ = std::fs::remove_file(&path);
     }

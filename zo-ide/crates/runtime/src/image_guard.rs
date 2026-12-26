@@ -70,9 +70,12 @@ pub const MANY_IMAGE_MAX_DIMENSION: u32 = 2000;
 /// count-independent cap keeps the lowered bytes stable for the life of the
 /// session.
 ///
-/// Nothing is lost by the tighter box: the provider downsamples to roughly
-/// 1568px on the long edge for token accounting regardless, so pixels above
-/// that are paid for in upload bytes and redeemed for nothing.
+/// The tighter box costs detail on Claude 4.7 and later, which read up to
+/// 2,576px on the long edge (all others 1,568px), and it saves the tokens of
+/// that detail on every later request. A picture that is made smaller says so
+/// where it comes in, so the model can ask for a part of it. The documents
+/// allow 3,000px in a many-image request as of December 2026; an endpoint that
+/// still holds 2,000 would refuse the whole conversation.
 pub const IMAGE_CLAMP_DIMENSION: u32 = MANY_IMAGE_MAX_DIMENSION;
 
 /// Maximum **base64** payload size Anthropic accepts for a single image.
@@ -426,9 +429,35 @@ pub fn oversized_placeholder(width: u32, height: u32) -> String {
     )
 }
 
+/// Detect a supported image media type from magic bytes. `None` for anything
+/// the Anthropic image API does not accept.
+#[must_use]
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some("image/png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [0x47, 0x49, 0x46, 0x38, ..] => Some("image/gif"),
+        [0x52, 0x49, 0x46, 0x46, _, _, _, _, 0x57, 0x45, 0x42, 0x50, ..] => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// [`sniff_image_mime`] of a stored base64 picture. The first twelve bytes
+/// name every kind.
+pub(crate) fn sniff_base64_image_mime(data_b64: &str) -> Option<&'static str> {
+    let head = &data_b64.as_bytes()[..data_b64.len().min(16)];
+    sniff_image_mime(&base64::engine::general_purpose::STANDARD.decode(head).ok()?)
+}
+
+/// What the model reads in place of a picture of a kind zo does not send.
+pub(crate) fn unknown_kind_placeholder(media_type: &str) -> String {
+    format!("[image left out: labelled {media_type}, but its bytes are not PNG, JPEG, GIF or WebP]")
+}
+
 /// Read an image's dimensions from its header only (no full pixel decode).
 /// Returns `None` when the format is unrecognized or the header is malformed.
-fn read_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+#[must_use]
+pub fn read_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?

@@ -481,8 +481,8 @@ fn stop_answer(
 
 /// `mcp.call` — a pane child's MCP tool call, answered by this session's MCP
 /// runtime (t-2513 §2.1). `params.name` is the tool, `params.input` its JSON
-/// input; the result is the tool's rendered text, exactly what the inline
-/// passthrough hands a thread child.
+/// input; the result is the tool's rendered text and its pictures, exactly
+/// what the inline passthrough hands a thread child.
 fn mcp_call(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
     let Some(name) = params.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty()) else {
         return RpcResponse::err(id, CODE_INVALID_PARAMS, "mcp.call needs name");
@@ -496,7 +496,10 @@ fn mcp_call(state: &ChannelState, params: &Value, id: u64) -> RpcResponse {
         );
     };
     match bridge(name, &input) {
-        Ok(text) => RpcResponse::ok(id, json!({ "name": name, "content": text, "is_error": false })),
+        Ok(result) => RpcResponse::ok(
+            id,
+            json!({ "name": name, "content": result.text, "images": result.images, "is_error": false }),
+        ),
         Err(error) => RpcResponse::ok(id, json!({ "name": name, "content": error, "is_error": true })),
     }
 }
@@ -1207,7 +1210,11 @@ mod tests {
         assert_eq!(code_of(&none), Some(CODE_METHOD_NOT_FOUND));
         state.set_mcp_bridge(Some(Arc::new(|name: &str, input: &Value| {
             if name == "mcp__ctx7__query" {
-                Ok(format!("docs for {}", input["q"].as_str().unwrap_or("")))
+                Ok(runtime::ToolExecutionResult {
+                    text: format!("docs for {}", input["q"].as_str().unwrap_or("")),
+                    surface: None,
+                    images: vec![("image/png".to_string(), "QUJD".to_string())],
+                })
             } else {
                 Err(format!("unknown MCP tool `{name}`"))
             }
@@ -1219,6 +1226,7 @@ mod tests {
         );
         let result = answered.result.expect("result");
         assert_eq!(result["content"], "docs for tokio");
+        assert_eq!(result["images"], json!([["image/png", "QUJD"]]));
         assert_eq!(result["is_error"], false);
         let failed = dispatch(
             &state,

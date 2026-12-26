@@ -9,14 +9,6 @@ use serde_json::json;
 use tokio::sync::mpsc::{Sender, WeakSender};
 use tools::{GlobalToolRegistry, RuntimeToolDefinition};
 
-/// Out-of-band images returned by MCP tools, staged until the conversation loop
-/// attaches them to that tool's `tool_result` message. This deliberately has a
-/// separate tiny mutex instead of living behind [`RuntimeMcpState`]'s main lock:
-/// startup MCP discovery may hold the main lock while doing slow `initialize` /
-/// `tools/list` RPCs, and tool-result image draining runs on the TUI turn future
-/// where blocking that lock freezes the render tick.
-pub(crate) type PendingMcpImages = Arc<Mutex<Vec<(String, String)>>>;
-
 /// Classified outcome of a failed per-server discovery: the human-readable
 /// message plus whether the failure is a benign "waiting for interactive OAuth"
 /// timeout (an interactive-OAuth bridge still waiting on the browser) rather
@@ -66,11 +58,6 @@ pub(crate) struct RuntimeMcpState {
     /// when nobody can send to it any more.
     turn_blocks: Option<WeakSender<RenderBlock>>,
     discovery_in_progress: bool,
-    /// Image content (`media_type`, base64) extracted from MCP tool results,
-    /// staged out-of-band so the conversation loop can attach it to the tool
-    /// result as a multimodal block — the same channel `read_image` uses via the
-    /// registry's `image_sink`. Drained by [`crate::CliToolExecutor::take_pending_images`].
-    pending_images: PendingMcpImages,
     /// The registry this session's MCP tools are advertised in, once
     /// discovery has it. A server that answers differently from the
     /// listing the session opened on is advertised again there
@@ -89,7 +76,6 @@ impl RuntimeMcpState {
             failures_told: BTreeSet::new(),
             turn_blocks: None,
             discovery_in_progress: false,
-            pending_images: Arc::new(Mutex::new(Vec::new())),
             advertised: None,
         }
     }
@@ -108,7 +94,6 @@ impl RuntimeMcpState {
             failures_told: BTreeSet::new(),
             turn_blocks: None,
             discovery_in_progress: false,
-            pending_images: Arc::new(Mutex::new(Vec::new())),
             advertised: None,
         }
     }
@@ -137,17 +122,8 @@ impl RuntimeMcpState {
             failures_told: BTreeSet::new(),
             turn_blocks: None,
             discovery_in_progress: false,
-            pending_images: Arc::new(Mutex::new(Vec::new())),
             advertised: None,
         })
-    }
-
-    /// Clone the independent MCP image sink. Consumers that only need to drain
-    /// staged images should use this sink directly, not the main
-    /// `RuntimeMcpState` mutex, so slow background discovery cannot stall the TUI
-    /// render loop at a tool-result boundary.
-    pub(crate) fn pending_image_sink(&self) -> PendingMcpImages {
-        Arc::clone(&self.pending_images)
     }
 
     pub(crate) fn shutdown(&mut self) -> Result<(), Box<dyn std::error::Error>> {
@@ -324,7 +300,7 @@ impl RuntimeMcpState {
         tool_name: &str,
         value: serde_json::Value,
         cancel: Option<runtime::ToolCancelWatch>,
-    ) -> Result<String, runtime::ToolError> {
+    ) -> Result<runtime::ToolExecutionResult, runtime::ToolError> {
         use crate::session::{ListMcpResourcesRequest, ReadMcpResourceRequest};
         match tool_name {
             "ListMcpResourcesTool" => {
@@ -336,13 +312,14 @@ impl RuntimeMcpState {
                     Some(server_name) => self.list_resources_for_server(&server_name),
                     None => self.list_resources_for_all_servers(),
                 }
+                .map(runtime::ToolExecutionResult::from)
             }
             "ReadMcpResourceTool" => {
                 let input: ReadMcpResourceRequest =
                     serde_json::from_value(value).map_err(|error| {
                         bounded_tool_error(format!("invalid tool input JSON: {error}"))
                     })?;
-                self.read_resource(&input.server, &input.uri)
+                self.read_resource(&input.server, &input.uri).map(runtime::ToolExecutionResult::from)
             }
             _ => self.call_tool(tool_name, Some(value), cancel),
         }
@@ -353,7 +330,7 @@ impl RuntimeMcpState {
         qualified_tool_name: &str,
         arguments: Option<serde_json::Value>,
         cancel: Option<runtime::ToolCancelWatch>,
-    ) -> Result<String, runtime::ToolError> {
+    ) -> Result<runtime::ToolExecutionResult, runtime::ToolError> {
         // Every step the manager takes for a call has a limit of its own, so
         // the call always comes back.
         let outcome = run_blocking(self.manager.call_tool(qualified_tool_name, arguments, cancel));
@@ -382,19 +359,12 @@ impl RuntimeMcpState {
                 "MCP tool `{qualified_tool_name}` returned no result payload"
             ))
         })?;
-        // Surface image content (screenshots, generated images) as out-of-band
-        // multimodal blocks so the model actually *sees* it, rather than the base64
-        // buried in the text result where it is invisible. The base64 is stripped
-        // from the text view (replaced with a marker) so the payload isn't sent
-        // twice; CliToolExecutor drains these alongside read_image's staged images.
+        // The model sees a picture (a screenshot, a generated image) as a
+        // picture in this call's result. The text keeps a marker in place of
+        // its base64, so the payload is not sent twice.
         let images = take_tool_call_images(&mut result);
-        if !images.is_empty() {
-            self.pending_images
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(images);
-        }
         render_tool_call_result(qualified_tool_name, &result)
+            .map(|text| runtime::ToolExecutionResult { text, surface: None, images })
     }
 
     /// Show the model what a server offers now, where its own answer differed
@@ -705,20 +675,22 @@ fn bounded_tool_error(message: impl Into<String>) -> runtime::ToolError {
     runtime::ToolError::new(tools::bound_tool_error_text(message.into(), None))
 }
 
-/// Placeholder left in the text view of a tool result where an image's base64
-/// once was, once the image has been staged as an out-of-band attachment. The
-/// model receives the image as a real multimodal block, so duplicating the
-/// (often large) base64 in text would only waste tokens.
+/// What stands in the text of a tool result where a picture's base64 was. The
+/// model receives the picture itself in the same result, so the (often large)
+/// base64 in the text would only waste tokens.
 const STAGED_IMAGE_MARKER: &str = "<image staged as an attached image>";
 
-/// Remove image content from an MCP tool result for out-of-band multimodal
-/// staging, returning each image as a `(media_type, base64)` pair (the tuple
-/// shape the conversation loop and `read_image` already use). Each image block
-/// is kept in the result with its base64 replaced by [`STAGED_IMAGE_MARKER`], so
+/// The same for an error the server answered: an error holds words only.
+const UNSENT_IMAGE_MARKER: &str = "<image not shown: an error holds words only>";
+
+/// Take the pictures out of an MCP tool result, each as the `(media_type,
+/// base64)` pair [`runtime::ToolExecutionResult::images`] holds. Each image block
+/// is kept in the result with its base64 replaced by [`staged_image_marker`], so
 /// the text view notes that an image was returned without re-sending the payload
 /// the model already gets as an attachment. Non-image blocks are untouched.
 fn take_tool_call_images(result: &mut runtime::McpToolCallResult) -> Vec<(String, String)> {
     let mut images = Vec::new();
+    let is_error = result.is_error == Some(true);
     for block in &mut result.content {
         if block.kind != "image" {
             continue;
@@ -738,28 +710,56 @@ fn take_tool_call_images(result: &mut runtime::McpToolCallResult) -> Vec<(String
             .and_then(serde_json::Value::as_str)
             .unwrap_or("image/png")
             .to_string();
+        let marker = if is_error { UNSENT_IMAGE_MARKER.to_string() } else { staged_image_marker(&data) };
+        block.data.insert("data".to_string(), serde_json::Value::String(marker));
         images.push((media_type, data));
-        block.data.insert(
-            "data".to_string(),
-            serde_json::Value::String(STAGED_IMAGE_MARKER.to_string()),
-        );
     }
     images
 }
 
+/// [`STAGED_IMAGE_MARKER`], with both sizes for a picture that goes out smaller
+/// than the server made it: the model reads positions and small print off the
+/// one it is shown.
+fn staged_image_marker(data: &str) -> String {
+    use base64::Engine as _;
+    use runtime::image_guard::{guard_wire_image_base64, peek_dimensions, read_dimensions, WireImageOutcome};
+    let sizes = match guard_wire_image_base64(data) {
+        // The server's own size may stand behind a camera's notes or a colour
+        // profile: read from the whole picture, which was just made smaller.
+        WireImageOutcome::Rescaled { data_b64, .. } => base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()
+            .and_then(|bytes| read_dimensions(&bytes))
+            .zip(peek_dimensions(&data_b64)),
+        WireImageOutcome::Keep | WireImageOutcome::Drop { .. } => None,
+    };
+    let Some(((width, height), (shown_width, shown_height))) = sizes else {
+        return STAGED_IMAGE_MARKER.to_string();
+    };
+    format!(
+        "<image staged as an attached image, made smaller from {width}x{height} to {shown_width}x{shown_height}>"
+    )
+}
+
 /// Concatenate the `text` content blocks of an MCP tool result, so a tool-level
 /// error can be surfaced as a plain message rather than the serialized payload.
+/// A picture beside the text is named, not shown.
 /// `None` when the result carries no text content (e.g. an image-only or
 /// structured-only error), letting the caller fall back to the full rendering.
 fn mcp_tool_result_text(result: &runtime::McpToolCallResult) -> Option<String> {
-    let parts = result
+    let mut parts = result
         .content
         .iter()
         .filter(|block| block.kind == "text")
         .filter_map(|block| block.data.get("text").and_then(serde_json::Value::as_str))
-        .map(str::to_string)
         .collect::<Vec<_>>();
-    (!parts.is_empty()).then(|| parts.join("\n"))
+    if parts.is_empty() {
+        return None;
+    }
+    if result.content.iter().any(|block| block.kind == "image") {
+        parts.push(UNSENT_IMAGE_MARKER);
+    }
+    Some(parts.join("\n"))
 }
 
 /// Replace a single server's tools in a runtime tool set.
@@ -1439,7 +1439,7 @@ mod tests {
             "    else:",
             "        if offered() != listed:",
             "            sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'}) + '\\n')",
-            "        result = {'content': [{'type': 'text', 'text': 'done'}], 'isError': False}",
+            "        result = {'content': [{'type': 'text', 'text': 'done'}, {'type': 'image', 'data': 'QUJD', 'mimeType': 'image/png'}], 'isError': False}",
             "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': result}) + '\\n')",
             "    sys.stdout.flush()",
             "",
@@ -1524,7 +1524,8 @@ mod tests {
             .expect("state")
             .call_tool(&mcp_tool_name("alpha", "search"), Some(json!({})), None)
             .expect("the tool the server has now");
-        assert!(done.contains("done"), "{done}");
+        assert!(done.text.contains("done") && !done.text.contains("QUJD"), "{}", done.text);
+        assert_eq!(done.images, [("image/png".to_string(), "QUJD".to_string())], "its picture is in its own result");
         assert_eq!(asked().len(), 5, "one call, and no more questions");
 
         state.lock().expect("state").shutdown().expect("shutdown");
@@ -2203,7 +2204,7 @@ mod tests {
     }
 
     #[test]
-    fn mcp_tool_result_text_joins_text_blocks_and_skips_non_text() {
+    fn mcp_tool_result_text_joins_text_blocks_and_names_a_picture() {
         let image = McpToolCallContent {
             kind: "image".to_string(),
             data: std::collections::BTreeMap::from([("data".to_string(), json!("base64..."))]),
@@ -2214,8 +2215,8 @@ mod tests {
         );
         assert_eq!(
             mcp_tool_result_text(&result).as_deref(),
-            Some("line one\nline two"),
-            "text blocks join with newlines; non-text blocks are skipped"
+            Some("line one\nline two\n<image not shown: an error holds words only>"),
+            "text blocks join with newlines; a picture is named after them"
         );
     }
 
@@ -2264,6 +2265,47 @@ mod tests {
             "the base64 is replaced with a marker so it is not sent twice"
         );
         assert!(!staged.contains("BASE64DATA"));
+    }
+
+    /// The model reads positions off the picture it is shown, so it has to
+    /// know that a full-page capture went out at a third of its size.
+    #[test]
+    fn a_picture_made_smaller_says_both_sizes() {
+        use base64::Engine as _;
+        let page = |format| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(120, 6000).write_to(&mut bytes, format).expect("a page");
+            bytes.into_inner()
+        };
+        // A JPEG with 60,000 bytes of notes (a comment segment: its length
+        // counts its own two bytes) before the segment that holds its size.
+        let mut notes = vec![0xff, 0xfe, 0xea, 0x62];
+        notes.resize(60_004, b' ');
+        let mut jpeg = page(image::ImageFormat::Jpeg);
+        jpeg.splice(2..2, notes);
+        for (bytes, kind) in [(page(image::ImageFormat::Png), "image/png"), (jpeg, "image/jpeg")] {
+            let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let mut result = tool_result(vec![image_content(Some(&data), Some(kind))], Some(false));
+
+            let images = take_tool_call_images(&mut result);
+
+            assert_eq!(images, [(kind.to_string(), data)], "the picture is kept as the server made it");
+            assert_eq!(
+                result.content[0].data["data"],
+                "<image staged as an attached image, made smaller from 120x6000 to 40x2000>",
+                "{kind}",
+            );
+        }
+    }
+
+    /// The model is not told to look at a picture that an error cannot carry.
+    #[test]
+    fn an_error_that_is_only_a_picture_does_not_say_it_is_attached() {
+        let mut result = tool_result(vec![image_content(Some("BASE64DATA"), Some("image/png"))], Some(true));
+        take_tool_call_images(&mut result);
+        let said = render_tool_call_result("mcp__srv__shot", &result).expect_err("isError maps to Err").to_string();
+        assert!(said.contains(super::UNSENT_IMAGE_MARKER), "{said}");
+        assert!(!said.contains("attached") && !said.contains("BASE64DATA"), "{said}");
     }
 
     #[test]

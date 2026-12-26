@@ -126,7 +126,10 @@ pub(super) fn read_optional_json_object(
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(ConfigError::Io(error)),
+        Err(error) => {
+            let named = format!("{}: {error}", path.display());
+            return Err(ConfigError::Io(std::io::Error::new(error.kind(), named)));
+        }
     };
     parse_json_object_contents(path, &contents).map(Some)
 }

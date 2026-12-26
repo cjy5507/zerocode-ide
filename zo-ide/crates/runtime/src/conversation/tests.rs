@@ -2807,7 +2807,7 @@ fn runs_user_to_tool_to_result_loop_end_to_end_and_tracks_usage() {
             git_status: None,
             git_diff: None,
             instruction_files: Vec::new(),
-            memory_index: None,
+            memory_indexes: Vec::new(),
             skills_index: Vec::new(),
             skills_index_road: crate::SkillsIndexRoad::Index,
         })
@@ -10195,6 +10195,58 @@ fn a_hook_that_fails_after_the_tool_leaves_the_result_good() {
             streaming,
             "{warnings:?}"
         );
+    }
+}
+
+/// A hook after the call that refuses its result makes it an error, and an
+/// error holds no picture: Claude refuses the request that carries one. A
+/// result the hook lets stand keeps it. On both roads.
+#[test]
+fn a_result_a_hook_refuses_holds_no_picture() {
+    struct Camera;
+    impl ToolExecutor for Camera {
+        fn execute(&mut self, _tool: &str, _input: &str) -> Result<String, ToolError> {
+            Ok("a picture".to_string())
+        }
+        fn execute_result(&mut self, tool: &str, input: &str) -> Result<crate::ToolExecutionResult, ToolError> {
+            let images = vec![("image/png".to_string(), "QUJD".to_string())];
+            self.execute(tool, input).map(|text| crate::ToolExecutionResult { text, surface: None, images })
+        }
+    }
+
+    for (streaming, refused) in [(false, false), (false, true), (true, false), (true, true)] {
+        let hook = if refused { "printf 'not this one'; exit 2" } else { "printf 'seen'" };
+        let mut runtime = ConversationRuntime::new_with_features(
+            Session::new(),
+            OneCall { name: "camera", input: "{}".to_string(), called: false },
+            Camera,
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            Vec::new(),
+            &RuntimeFeatureConfig::default().with_hooks(RuntimeHookConfig::new(
+                Vec::new(),
+                vec![shell_snippet(hook)],
+                Vec::new(),
+            )),
+        );
+        if streaming {
+            let tokio_runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+            tokio_runtime.block_on(async {
+                let (tx, _rx) = tokio::sync::mpsc::channel(256);
+                runtime
+                    .run_turn_streaming_with_images("look", Vec::new(), tx, Arc::new(AllowAsyncPrompterForOverflow))
+                    .await
+                    .expect("the turn");
+            });
+        } else {
+            runtime.run_turn("look", None).expect("the turn");
+        }
+        let held = runtime.session().messages.iter().flat_map(|message| &message.blocks).find_map(|block| match block {
+            ContentBlock::ToolResult { output, is_error, images, .. } => {
+                Some((*is_error, images.len(), output.contains(super::PICTURE_NOT_SHOWN)))
+            }
+            _ => None,
+        });
+        assert_eq!(held, Some((refused, usize::from(!refused), refused)), "streaming={streaming}");
     }
 }
 

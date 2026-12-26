@@ -57,7 +57,6 @@ mod workspace_scope_guard;
 mod workspace_checkpoint;
 mod worktree_tools;
 pub use worktree_tools::prepare_start_worktree;
-pub use file_tools::sniff_image_mime;
 
 // Public API.
 pub use tool_digest::{configure_tool_digest, ToolDigestMode, TOOL_DIGEST_ENV};
@@ -194,7 +193,7 @@ pub fn inspection_shell_for_subagent(subagent_type: &str) -> bool {
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use aliases::permission_mode_from_plugin;
 pub(crate) use dispatch::{
-    epoch_seconds_now, execute_tool_with_context, from_value, maybe_enforce_permission_check,
+    epoch_seconds_now, from_value, maybe_enforce_permission_check,
     to_pretty_json,
 };
 pub(crate) use file_write_lease::{

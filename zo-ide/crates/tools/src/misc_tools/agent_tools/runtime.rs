@@ -2,11 +2,11 @@ use std::collections::BTreeSet;
 
 use runtime::{
     permission_enforcer::PermissionEnforcer, ConversationRuntime, PermissionMode, PermissionPolicy,
-    RuntimeFeatureConfig, Session, ToolError as RuntimeToolError, ToolExecutor,
+    RuntimeFeatureConfig, Session, ToolError as RuntimeToolError, ToolExecutionResult, ToolExecutor,
 };
 use serde_json::json;
 
-use super::super::{execute_tool_with_context, ToolContext};
+use super::super::ToolContext;
 use super::custom::CustomAgent;
 use super::manifest::{record_current_tool, record_tool_finished};
 use super::provider_client::ProviderRuntimeClient;
@@ -201,6 +201,10 @@ impl ToolExecutor for SubagentToolExecutor {
     }
 
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, RuntimeToolError> {
+        self.execute_result(tool_name, input).map(|result| result.text)
+    }
+
+    fn execute_result(&mut self, tool_name: &str, input: &str) -> Result<ToolExecutionResult, RuntimeToolError> {
         // Same contract as the main executor: unwrap the indirection first and
         // re-enter, so the sub-agent's own allow-list is checked against the
         // INNER tool. Skipping this would hand a sub-agent every tool its
@@ -212,7 +216,7 @@ impl ToolExecutor for SubagentToolExecutor {
             })?;
             let call = crate::capability::unwrap_capability_invoke(&value)
                 .map_err(RuntimeToolError::new)?;
-            return self.execute(&call.name, &call.input);
+            return self.execute_result(&call.name, &call.input);
         }
         // Accept PascalCase aliases on the sub-agent boundary as well; the
         // allow-list stores canonical handler names, so resolve first.
@@ -238,9 +242,9 @@ impl ToolExecutor for SubagentToolExecutor {
             record_current_tool(path, &canonical, input);
         }
         // Parent-session MCP tools are installed into this executor's
-        // ToolContext. Let execute_tool_with_context route them so permission,
-        // audit, truncation, and artifact handling stay identical to builtins.
-        let result = execute_tool_with_context(
+        // ToolContext. Let the one dispatch route them so permission, audit,
+        // truncation, and artifact handling stay identical to builtins.
+        let result = crate::dispatch::execute_tool_result_with_context(
             &self.context,
             self.enforcer.as_ref(),
             canonical.as_str(),
@@ -250,18 +254,6 @@ impl ToolExecutor for SubagentToolExecutor {
             record_tool_finished(path);
         }
         result.map_err(RuntimeToolError::from)
-    }
-
-    fn take_pending_images(&mut self) -> Vec<(String, String)> {
-        // Drain images a sub-agent tool (e.g. read_image) staged into this
-        // executor's own context sink, so the sub-agent's model sees them too.
-        std::mem::take(
-            &mut *self
-                .context
-                .image_sink
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
     }
 }
 
@@ -612,7 +604,8 @@ mod tests {
                 Ok(format!(
                     "mcp:{name}:{}",
                     input.get("q").and_then(serde_json::Value::as_str).unwrap_or("")
-                ))
+                )
+                .into())
             }),
         )
     }
@@ -704,7 +697,7 @@ mod tests {
                     required_permission: PermissionMode::DangerFullAccess,
                 },
             ],
-            std::sync::Arc::new(|name, _input| Ok(format!("mcp:{name}"))),
+            std::sync::Arc::new(|name, _input| Ok(format!("mcp:{name}").into())),
         );
         let mut allowed = BTreeSet::new();
         allowed.insert("ToolSearch".to_string());
@@ -764,7 +757,7 @@ mod tests {
                 required_permission: PermissionMode::Prompt,
             }],
             std::sync::Arc::new(|_name, _input| Ok("mcp-line detail detail detail
-".repeat(2_000))),
+".repeat(2_000).into())),
         );
         let mut allowed = allowed_tools_for_subagent("Explore");
         allowed.insert("mcp__ctx7__query".to_string());
@@ -796,6 +789,31 @@ mod tests {
         let middle = json!({"sha256": &id[..64], "offset": 1_000, "limit": 1}).to_string();
         let line = executor.execute("retrieve_tool_output", &middle).expect("the role has the tool");
         assert!(line.ends_with("lines 1000-1000 of 2000\nmcp-line detail detail detail"), "{line}");
+    }
+
+    /// A picture an MCP tool answers a helper with is the helper's: it comes
+    /// back in the result of that call, and the next call's holds none.
+    #[test]
+    fn a_picture_an_mcp_tool_answers_a_helper_with_is_in_the_result_of_that_call() {
+        let picture = || vec![("image/png".to_string(), "QUJD".to_string())];
+        let passthrough = McpPassthrough::for_tests(
+            vec![RuntimeToolDefinition {
+                name: "mcp__ctx7__query".to_string(),
+                description: None,
+                input_schema: json!({"type": "object"}),
+                required_permission: PermissionMode::Prompt,
+            }],
+            std::sync::Arc::new(move |_name, input| {
+                let images = if input["shot"] == true { picture() } else { Vec::new() };
+                Ok(ToolExecutionResult { text: "answered".to_string(), surface: None, images })
+            }),
+        );
+        let allowed = BTreeSet::from(["mcp__ctx7__query".to_string()]);
+        let mut executor = crate::tests::subagent_executor_outside_cwd_windows(allowed).with_mcp_passthrough(Some(passthrough));
+
+        let mut images = |input: &str| executor.execute_result("mcp__ctx7__query", input).expect("the tool answers").images;
+        assert_eq!(images(r#"{"shot": true}"#), picture());
+        assert!(images("{}").is_empty());
     }
 
     #[test]

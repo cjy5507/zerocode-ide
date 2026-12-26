@@ -98,7 +98,7 @@ pub use bash::{
     BashCommandOutput, CommandEnding, BASH_TRANSPORT_MAX_BYTES,
 };
 #[cfg(unix)]
-pub use bash::{end_terminal_background_groups, track_terminal_background_groups};
+pub use bash::{end_foreground_commands, end_terminal_background_groups, track_terminal_background_groups};
 #[cfg(windows)]
 pub use bash::end_process_tree_command;
 pub use bash::TOOL_CHILD_ENV;
@@ -311,7 +311,8 @@ pub use prompt::{
     SystemPromptBuilder, SKILLS_INDEX_HEADING, SKILL_INDEX_BUDGET_TOKENS,
     PROJECT_INSTRUCTIONS_HEADING, SCOPED_INSTRUCTIONS_HEADING,
     frontier_model_name, retarget_prompt_model, CLAUDE_CODE_IDENTITY,
-    SYSTEM_PROMPT_DYNAMIC_BOUNDARY, delegation_first_line, DELEGATION_HEADING,
+    SYSTEM_PROMPT_DYNAMIC_BOUNDARY, DATE_LINE, delegation_first_line, DELEGATION_HEADING,
+    project_instructions, prompt_holds_instructions,
 };
 pub use skills::SKILL_RECOMMENDATION_REMINDER_PREFIX;
 pub use skill_sources::{SkillCandidate, SkillCatalog, SkillSource};

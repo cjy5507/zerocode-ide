@@ -1223,12 +1223,15 @@ where
     /// What a turn that only repeats the request a decline stood on
     /// ([`Self::repeats_a_standing_decline`]) answers with: no round-trip, and
     /// the one line that says nothing was sent, which the session never holds.
+    /// It bears the mark of the decline it repeats, so that nobody takes the
+    /// line for an answer.
     pub(super) fn standing_repeat_summary(&self) -> super::TurnSummary {
         let output_tokens = self.usage_tracker.cumulative_usage().output_tokens;
         self.build_turn_summary(
             vec![ConversationMessage::assistant(vec![ContentBlock::Text {
                 text: core_types::retry_signal::REFUSAL_STANDING_REPEAT_NOTICE.to_string(),
-            }])],
+            }])
+            .with_decline(DeclineKind::Standing)],
             Vec::new(),
             Vec::new(),
             0,

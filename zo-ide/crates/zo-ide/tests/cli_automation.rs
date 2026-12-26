@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 use core_types::{ContentBlock, ConversationMessage, MessageRole, Session};
+#[cfg(unix)]
+use nix::sys::signal::Signal;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -80,6 +82,7 @@ async fn ordinary_exits_are_quiet_and_a_bad_option_is_explained_once() {
     failed(&bad, "--unknown-option-for-test");
     let error = String::from_utf8_lossy(&bad.stderr);
     assert_eq!(error.matches("--unknown-option-for-test").count(), 1, "{error}");
+    assert_eq!(error.lines().count(), 1, "{error}");
     assert!(!error.contains("process exit reason="), "{error}");
 }
 
@@ -316,6 +319,71 @@ async fn a_skill_that_names_an_effort_is_worked_at_it_until_its_turn_ends() {
     drop(lines);
     success(&ended.await.unwrap().unwrap());
     assert_eq!(efforts(&folded).await[..2], [of("low", &[]), of("low", &["max"])]);
+}
+
+/// Files asked for in one message are read side by side. A picture stands in
+/// the result of the call that opened it: beside a text file, beside another
+/// picture, and never in the result of a call that failed, where Claude
+/// refuses it.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_picture_stands_in_the_result_of_the_call_that_opened_it() {
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    let f = Fixture::new();
+    fs::write(f.cwd.join("notes.txt"), "a line of text\n").unwrap();
+    fs::write(f.cwd.join("first.gif"), GIF).unwrap();
+    fs::write(f.cwd.join("second.png"), PNG).unwrap();
+    let read = |name: &str| ("Read", json!({"file_path": f.cwd.join(name)}));
+    let calls = [read("missing.txt"), read("notes.txt"), read("first.gif"), read("second.png")];
+    let service = ScriptedAnthropicService::calls_at_once(&calls, "fixture answer").await.unwrap();
+    success(&f.run(&[OPTIONS, &["look at them"]].concat(), "", Some(&service)).await);
+
+    let request: Value = serde_json::from_str(&service.request_bodies().await[1]).unwrap();
+    let shown: Vec<(bool, Vec<Value>)> = request["messages"].as_array().unwrap().iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| {
+            let pictures = block["content"].as_array().into_iter().flatten().filter(|part| part["type"] == "image");
+            (block["is_error"] == true, pictures.map(|part| part["source"]["media_type"].clone()).collect())
+        })
+        .collect();
+    assert_eq!(shown, [
+        (true, vec![]),
+        (false, vec![]),
+        (false, vec![json!("image/gif")]),
+        (false, vec![json!("image/png")]),
+    ]);
+}
+
+/// A conversation keeps the prompt it was opened with: the day it names and
+/// the project's rules as they read then. Taken up on another day, after the
+/// rules changed, it hears both as they are now once: in the turn that takes
+/// it up, and not again in the next.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_conversation_taken_up_on_another_day_hears_the_date_and_the_changed_rules_once() {
+    let f = Fixture::new();
+    let stored = f.seed("old", "hello").with_extension("system-prompt.json");
+    let prompt = ["Today's date is 2026-01-02.", "# Project instructions\n\n## AGENTS.md (scope: /w)\n\nThe first rule."];
+    fs::write(&stored, json!(prompt).to_string()).unwrap();
+    fs::write(f.cwd.join("AGENTS.md"), "The second rule.\n").unwrap();
+    let date = format!("Today's date is now {}.", core_types::date::current_local_date());
+    for line in ["and now?", "and once more"] {
+        let service = ScriptedAnthropicService::text("fixture answer").await.unwrap();
+        success(&f.run(&[OPTIONS, &["--resume", "old", line]].concat(), "", Some(&service)).await);
+        let bodies = service.request_bodies().await;
+        assert_eq!(bodies.len(), 1, "one question, one request");
+        for said in [date.as_str(), "The project instructions have changed.", "The second rule."] {
+            assert_eq!(bodies[0].matches(said).count(), 1, "{line}, {said}: {}", bodies[0]);
+        }
+        assert!(bodies[0].contains(prompt[0]) && bodies[0].contains("The first rule."), "the prompt stays as it was stored");
+    }
 }
 
 /// `cat log | zo -p`: a pipe with no prompt beside it is one prompt, however
@@ -617,6 +685,74 @@ async fn provider_failure_is_a_failed_result_and_nonzero_exit() {
     let result=tokio::time::timeout(Duration::from_secs(90),command.output()).await.unwrap().unwrap(); server.abort();
     failed(&result,"scripted invalid provider request");
     assert!(events(&result).iter().any(|event|event["type"]=="result" && event["status"]=="failed"));
+}
+
+/// A model that says nothing, however often it is asked, has given no answer:
+/// the run fails with the sentence zo puts in its place, and leaves the file
+/// the answer was to go to as it was.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_run_that_gets_no_answer_is_a_failed_run() {
+    let f = Fixture::new();
+    let service = ScriptedAnthropicService::text("").await.unwrap();
+    let answer = f.cwd.join("answer.txt");
+    fs::write(&answer, "prior").unwrap();
+    let args = ["--json", "--model", "claude-sonnet-4-6", "--last-message", answer.to_str().unwrap(), "plain question"];
+    let run = f.run(&args, "", Some(&service)).await;
+    let sentence = "The model returned no assistant content after retries.";
+    failed(&run, sentence);
+    let result = events(&run).pop().unwrap();
+    assert_eq!((&result["type"], &result["status"]), (&json!("result"), &json!("failed")), "{result}");
+    assert!(result["error"].as_str().unwrap().starts_with(sentence), "{result}");
+    assert_eq!(fs::read_to_string(&answer).unwrap(), "prior");
+}
+
+/// The last turn decides: a loop that answers after a question that got no
+/// answer leaves a run that has one.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_loop_that_answers_after_a_question_without_an_answer_ends_the_run_well() {
+    use tokio::io::AsyncBufReadExt;
+
+    let f = Fixture::new();
+    let model = ["--json", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only"];
+    let silent = ScriptedAnthropicService::text("").await.unwrap();
+    failed(&f.run(&[&model[..], &["plain question"]].concat(), "", Some(&silent)).await, "no assistant content");
+    // As many empty answers as one question is asked for, and then the loop's.
+    let mut answers = vec![plain_text_sse("msg_silent", ""); silent.request_bodies().await.len()];
+    answers.push(plain_text_sse("msg_loop", "loop answer"));
+    let (address, _requests, server) = spawn_cancel_sse_server(answers).await;
+
+    let answer = f.cwd.join("answer.txt");
+    let mut command = f.command(&[&model[..], &["--stdin-lines", "--last-message", answer.to_str().unwrap()]].concat(), None);
+    command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+    let mut child = command.spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output_lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut seen = Vec::new();
+    for (line, told) in [("plain question\n", "no assistant content"), ("/loop 1 look again\n", "loop answer")] {
+        input.write_all(line.as_bytes()).await.unwrap();
+        input.flush().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !output_lines.next_line().await.unwrap().expect("the session goes on").contains(told) {}
+        })
+        .await
+        .expect(told);
+        wait_for_idle_model_reply(&mut input, &mut output_lines, &mut seen).await;
+    }
+    drop(input);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(line) = output_lines.next_line().await.unwrap() {
+            seen.push(serde_json::from_str(&line).unwrap());
+        }
+    })
+    .await
+    .expect("the session ends with its input");
+    let status = child.wait().await.unwrap();
+    server.abort();
+
+    let result = seen.last().unwrap();
+    assert_eq!((&result["type"], &result["status"]), (&json!("result"), &json!("succeeded")), "{seen:#?}");
+    assert!(status.success());
+    assert_eq!(fs::read_to_string(&answer).unwrap(), "loop answer");
 }
 
 #[cfg(unix)]
@@ -1028,11 +1164,15 @@ fn preamble_and_read_file_sse(preamble: &str, path: &str) -> String {
 #[cfg(unix)]
 fn preamble_and_held_bash_sse(preamble: &str, started: &Path, release: &Path) -> String {
     let command = format!(
-        "touch '{}' && i=0; while [ ! -e '{}' ] && [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done; printf 'held done'",
+        "echo $$ > '{0}.new' && mv '{0}.new' '{0}' && i=0; while [ ! -e '{1}' ] && [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done; printf 'held done'",
         started.display(),
         release.display()
     );
-    let input = json!({"command": command, "timeout": 120_000}).to_string();
+    preamble_and_call_sse(preamble, "toolu_cancel_bash", "bash", &json!({"command": command, "timeout": 120_000}))
+}
+
+#[cfg(unix)]
+fn preamble_and_call_sse(preamble: &str, id: &str, tool: &str, input: &Value) -> String {
     let mut body = String::new();
     append_sse_event(
         &mut body,
@@ -1069,12 +1209,12 @@ fn preamble_and_held_bash_sse(preamble: &str, started: &Path, release: &Path) ->
     append_sse_event(
         &mut body,
         "content_block_start",
-        &json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_cancel_bash", "name": "bash", "input": {}}}),
+        &json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": id, "name": tool, "input": {}}}),
     );
     append_sse_event(
         &mut body,
         "content_block_delta",
-        &json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": input}}),
+        &json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
     );
     append_sse_event(
         &mut body,
@@ -1296,9 +1436,26 @@ async fn wait_for_marker(path: &Path) {
 
 #[cfg(unix)]
 fn send_sigint(child: &tokio::process::Child) {
+    send_signal(child, Signal::SIGINT);
+}
+
+#[cfg(unix)]
+fn send_signal(child: &tokio::process::Child, signal: Signal) {
     let raw = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), nix::sys::signal::Signal::SIGINT)
-        .expect("send SIGINT to child");
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), signal).expect("send a signal to the child");
+}
+
+/// Waits for the end of the command that wrote its pid into `started`.
+#[cfg(unix)]
+async fn wait_until_ended(started: &Path) {
+    let pid = nix::unistd::Pid::from_raw(fs::read_to_string(started).unwrap().trim().parse().unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while nix::sys::signal::kill(pid, None).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the command goes on without its zo");
 }
 
 #[cfg(unix)]
@@ -1316,6 +1473,18 @@ fn spawn_drain<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_one_shot_cancel_after_preamble_fails_and_preserves_last_message() {
+    end_a_one_shot_run_in_its_command(&[Signal::SIGINT]).await;
+}
+
+/// `timeout` sends its signal twice: to the process, and to its group.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_ends_a_one_shot_run_with_the_command_it_waits_for() {
+    end_a_one_shot_run_in_its_command(&[Signal::SIGTERM, Signal::SIGTERM]).await;
+}
+
+#[cfg(unix)]
+async fn end_a_one_shot_run_in_its_command(signals: &[Signal]) {
     let f = Fixture::new();
     let schema = f.cwd.join("schema.json");
     let output = f.cwd.join("answer.json");
@@ -1347,12 +1516,15 @@ async fn json_one_shot_cancel_after_preamble_fails_and_preserves_last_message() 
     let stderr_task = spawn_drain(child.stderr.take().unwrap());
 
     wait_for_marker(&started).await;
-    send_sigint(&child);
+    for signal in signals {
+        send_signal(&child, *signal);
+    }
 
     let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
         .await
-        .expect("CLI did not exit after SIGINT")
+        .expect("CLI did not exit after the signal")
         .unwrap();
+    wait_until_ended(&started).await;
     let _ = fs::write(&release, b"");
     server.abort();
     let stdout_text = String::from_utf8_lossy(&stdout_task.await.unwrap()).into_owned();
@@ -1372,6 +1544,121 @@ async fn json_one_shot_cancel_after_preamble_fails_and_preserves_last_message() 
         "cancelled one-shot must never emit succeeded: {parsed:#?}"
     );
     assert_eq!(requests.lock().await.len(), 1);
+}
+
+/// A helper goes on after the turn that waits for it has ended: the command it
+/// opens then ends with the process too.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_leaves_no_command_of_a_helper_behind() {
+    let f = Fixture::new();
+    let [first, next, release] = ["first", "next", "release"].map(|name| f.root.path().join(name));
+    let work = json!({"description": "two commands", "subagent_type": "general-purpose", "prompt": "run both commands"});
+    let (address, _requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_call_sse("맡깁니다", "toolu_helper", "Agent", &work),
+        preamble_and_held_bash_sse("첫 명령", &first, &release),
+        preamble_and_held_bash_sse("다음 명령", &next, &release).replace("toolu_cancel_bash", "toolu_next_bash"),
+    ])
+    .await;
+    let args = ["--json", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access", "delegate it and wait"];
+    let mut command = f.command(&args, None);
+    command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+    let mut child = command.spawn().unwrap();
+    drop(child.stdin.take());
+
+    wait_for_marker(&first).await;
+    send_signal(&child, Signal::SIGTERM);
+    wait_for_marker(&next).await;
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("the helper holds the run")
+        .unwrap();
+    wait_until_ended(&first).await;
+    wait_until_ended(&next).await;
+    let _ = fs::write(&release, b"");
+    server.abort();
+    assert!(!status.success());
+}
+
+/// One SIGTERM ends a session whose input stays open, in a turn and between two.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_ends_a_session_whose_input_stays_open() {
+    use tokio::io::AsyncBufReadExt;
+
+    for in_a_turn in [true, false] {
+        let f = Fixture::new();
+        let started = f.root.path().join("bash-started");
+        let release = f.root.path().join("bash-release");
+        let (address, requests, server) = spawn_cancel_sse_server(vec![
+            preamble_and_held_bash_sse("작업 안내", &started, &release),
+            plain_text_sse("msg_unreachable", "unreachable"),
+        ])
+        .await;
+        let args = ["--json", "--stdin-lines", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access"];
+        let mut command = f.command(&args, None);
+        command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+        let mut child = command.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output_lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut seen = Vec::new();
+        if in_a_turn {
+            input.write_all(b"run bash\n").await.unwrap();
+            input.flush().await.unwrap();
+            wait_for_marker(&started).await;
+        } else {
+            let opened = tokio::time::timeout(Duration::from_secs(30), output_lines.next_line()).await;
+            seen.push(serde_json::from_str(&opened.expect("the session opens").unwrap().unwrap()).unwrap());
+            wait_for_idle_model_reply(&mut input, &mut output_lines, &mut seen).await;
+        }
+
+        send_signal(&child, Signal::SIGTERM);
+        let status = tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(line) = output_lines.next_line().await.unwrap() {
+                seen.push(serde_json::from_str(&line).unwrap());
+            }
+            child.wait().await.unwrap()
+        })
+        .await
+        .expect("the session waits for more input after a SIGTERM");
+        let _ = fs::write(&release, b"");
+        server.abort();
+        drop(input);
+
+        assert_eq!(status.code(), Some(1), "in a turn: {in_a_turn}: {seen:#?}");
+        let result = seen.last().unwrap();
+        assert_eq!((&result["type"], &result["status"]), (&json!("result"), &json!("failed")), "{seen:#?}");
+        assert_eq!(requests.lock().await.len(), usize::from(in_a_turn));
+    }
+}
+
+/// A `SessionEnd` hook that does not end holds a run no longer than the grace
+/// a SIGTERM leaves it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_ends_a_run_whose_end_hook_hangs() {
+    let f = Fixture::new();
+    let hook_runs = f.root.path().join("hook-runs");
+    let release = f.root.path().join("hook-release");
+    let hook = format!(
+        "touch '{}'; i=0; while [ ! -e '{}' ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done",
+        hook_runs.display(),
+        release.display()
+    );
+    fs::write(f.home.join("settings.json"), json!({"hooks": {"SessionEnd": [hook]}}).to_string()).unwrap();
+    let service = ScriptedAnthropicService::text("done").await.unwrap();
+    let args = ["--json", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only", "plain question"];
+    let mut child = f.command(&args, Some(&service)).spawn().unwrap();
+    drop(child.stdin.take());
+
+    wait_for_marker(&hook_runs).await;
+    send_signal(&child, Signal::SIGTERM);
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("the hook holds the run")
+        .unwrap();
+    let _ = fs::write(&release, b"");
+    assert_eq!(status.code(), Some(143));
 }
 
 async fn wait_for_idle_model_reply(

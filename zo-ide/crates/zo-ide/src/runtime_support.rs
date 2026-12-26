@@ -104,7 +104,7 @@ fn dispatch_concurrent_tool_result(
         // A pane child's parent answers first (t-2513 §2.1): its MCP tools
         // are the parent's, and the parent's runtime is where they live.
         if let Some(remote) = remote_mcp {
-            return remote.dispatch(tool_name, value).map(runtime::ToolExecutionResult::from);
+            return remote.dispatch(tool_name, value);
         }
         let Some(mcp_state) = mcp_state else {
             return Err(runtime::ToolError::new(format!(
@@ -119,7 +119,7 @@ fn dispatch_concurrent_tool_result(
         // Same meta-tool handling as the serial CliToolExecutor path, so
         // `ListMcpResourcesTool` & friends don't hit `call_tool` and fail as
         // "unknown MCP tool" when dispatched concurrently.
-        state.dispatch_runtime_tool(tool_name, value, cancel).map(runtime::ToolExecutionResult::from)
+        state.dispatch_runtime_tool(tool_name, value, cancel)
     } else {
         tool_registry
             .execute_result(tool_name, &value)
@@ -211,7 +211,7 @@ pub(crate) fn load_and_publish_runtime_config(
         RuntimeConfigLoad::Session => loader.load_for_session(),
         RuntimeConfigLoad::ReadOnly => loader.load(),
     }
-    .map_err(|error| format!("startup stage config-load: {error:?}"))?;
+    .map_err(|error| format!("startup stage config-load: {error}"))?;
     log_boot_stage("config-load", config_started);
     apply_custom_providers_env(&runtime_config);
     Ok(LoadedRuntimeConfig { loader, runtime_config, config_load })
@@ -286,7 +286,7 @@ pub(crate) fn build_runtime_with_loaded_config(
         Some(&model),
         config_load,
     )
-    .map_err(|error| format!("startup stage plugin-state: {error:?}"))?;
+    .map_err(|error| format!("startup stage plugin-state: {error}"))?;
     log_boot_stage("plugin-state", plugin_state_started);
     let built = build_runtime_with_plugin_state(
         session,
@@ -355,12 +355,12 @@ pub(crate) fn build_runtime_with_plugin_state(
         let plugin_initialize_started = std::time::Instant::now();
         plugin_registry
             .initialize()
-            .map_err(|error| format!("startup stage plugin-initialize: {error:?}"))?;
+            .map_err(|error| format!("startup stage plugin-initialize: {error}"))?;
         log_boot_stage("plugin-initialize", plugin_initialize_started);
     }
     let permission_started = std::time::Instant::now();
     let policy = permission_policy(permission_mode, &feature_config, &tool_registry)
-        .map_err(|error| format!("startup stage permission-policy: {error:?}"))?;
+        .map_err(|error| format!("startup stage permission-policy: {error}"))?;
     // What `ToolSearch` finds and a "did you mean" offers leave out the tools
     // this very policy refuses every call of — before the registry is cloned
     // into the executor and the client below.
@@ -392,8 +392,7 @@ pub(crate) fn build_runtime_with_plugin_state(
             enable_tools,
             tool_registry.clone(),
             permission_mode,
-            )
-    .map_err(|error| format!("startup stage claude-runtime-client: {error:?}"))?;
+            )?;
     log_boot_stage("  client-only", client_started);
     let runtime_started = std::time::Instant::now();
     let mut runtime = ConversationRuntime::new_with_context_window(
@@ -2108,7 +2107,7 @@ impl AnthropicRuntimeClient {
             None
         };
         let (client, built) = build_provider_client(session_id, &model, auth_route, auth)
-            .map_err(|error| format!("startup stage build-provider-client: {error:?}"))?;
+            .map_err(|error| format!("startup stage build-provider-client: {error}"))?;
         // This process's session runs on this client from here: the judgments
         // about "the session's provider" are held to where it sends, not to
         // what the catalog file says when they ask (see `put_in`).

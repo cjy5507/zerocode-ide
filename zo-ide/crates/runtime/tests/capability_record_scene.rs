@@ -194,6 +194,11 @@ fn request(messages: Vec<InputMessage>) -> MessageRequest {
     }
 }
 
+/// The base64 of a picture, `chars` characters of it.
+fn picture(chars: usize) -> String {
+    format!("{:A<chars$}", "iVBORw0KGgo")
+}
+
 fn picture_session(mode: &str) -> Session {
     let mut session = Session::new();
     if mode == "tool" {
@@ -204,12 +209,12 @@ fn picture_session(mode: &str) -> Session {
                 id:id.clone(), name:"read_image".to_string(), input:"{}".to_string(),
             }])).unwrap();
             session.push_message(runtime::ConversationMessage::tool_result_with_images(id, "read_image", "picture", false,
-                vec![("image/png".to_string(), "A".repeat(4_000))])).unwrap();
+                vec![("image/png".to_string(), picture(4_000))])).unwrap();
         }
     } else {
         let (picture_count, bytes) = match mode { "body" | "warm" => (10, 4_000), "pair" => (2, 16_000), "flood" => (22, 5_500), _ => (3, 4_000) };
         session.push_message(runtime::ConversationMessage::user_with_images("pictures", (0..picture_count)
-            .map(|_| ("image/png".to_string(), "A".repeat(bytes))).collect())).unwrap();
+            .map(|_| ("image/png".to_string(), picture(bytes))).collect())).unwrap();
     }
     session
 }

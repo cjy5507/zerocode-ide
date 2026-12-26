@@ -8685,6 +8685,50 @@ async fn e2e_sigterm_ends_the_session_and_hands_the_terminal_back() {
     );
 }
 
+/// A plain session at a terminal leaves on a SIGTERM with the code of an
+/// interrupted run, not with the one `/exit` leaves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_sigterm_ends_a_plain_session_as_an_interrupted_run() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("unused\n")
+        .await
+        .expect("start provider");
+    // Without a mode zo asks whether to trust the folder first, and a signal
+    // at that question ends it at once: no session is open yet.
+    let mut run = pty(&layout, service.base_url(), &["--plain", "--permission-mode", "danger-full-access"]);
+    run.wait_for("❯ ", TEST_TIMEOUT);
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(run.pid()).expect("pid fits"));
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("send SIGTERM");
+    assert_eq!(run.exit_code(TEST_TIMEOUT), Some(3));
+}
+
+/// A helper's command ends with zo: nobody is left to read what it says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_exit_ends_the_command_a_helper_waits_for() {
+    let plan = e2e::measure::Plan { child_steps: 1, child_sleep_secs: 30, ..e2e::measure::Plan::default() };
+    let layout = Layout::new();
+    let service = e2e::measure::MeasureService::start(plan)
+        .await
+        .expect("start the talk provider");
+    let (mut run, _promised) = talk_session(&layout, &service);
+    let zo = run.pid().to_string();
+    let asked = Instant::now();
+    let command = loop {
+        let found = std::process::Command::new("pgrep")
+            .args(["-P", &zo, "-f", "talk child step"])
+            .output()
+            .expect("run pgrep");
+        if let Ok(pid) = String::from_utf8_lossy(&found.stdout).trim().parse() {
+            break nix::unistd::Pid::from_raw(pid);
+        }
+        assert!(asked.elapsed() < TEST_TIMEOUT, "the helper's command never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    run.send(b"/exit\r").expect("send /exit");
+    assert_eq!(run.exit_code(TEST_TIMEOUT), Some(0));
+    assert!(!outlives(command, CHILD_GONE), "the helper's command goes on without zo");
+}
+
 /// (e) t-148834 (the person, 12-04: 「비활성화 오래된 모델은 아애 표시
 /// 안되게」): a model its provider's list stopped naming is not offered in
 /// `/model` — not even dimmed — though the session still has it selected;
@@ -12028,6 +12072,43 @@ async fn e2e_a_teammate_carried_an_empty_tool_list_is_offered_no_tool() {
         request["tool_choice"]
     );
     let _ = run.finish();
+}
+
+/// A helper works by the rules in the prompt its parent wrote. Those of its
+/// own folder, a worktree with an older `AGENTS.md`, are no change of them:
+/// it hears of the new day, and of no new rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_teammate_in_another_folder_keeps_the_rules_of_its_prompt() {
+    use runtime::subagent_panes::Exit;
+
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::text("quick answer\n").await.expect("start script");
+    let directory = layout.root.path().join("agent-rules-1");
+    let worktree = layout.root.path().join("its-worktree");
+    fs::create_dir_all(&directory).expect("teammate directory");
+    fs::create_dir_all(&worktree).expect("worktree");
+    fs::write(worktree.join("AGENTS.md"), "The rule of the worktree.\n").expect("rule file");
+    let mut brief = teammate_brief_v2("agent-rules-1", "Answer quickly.", "Explore", "read-only", None, Some(60_000));
+    brief.cwd = Some(worktree);
+    brief.harness.as_mut().expect("harness").system_prompt.extend([
+        "Today's date is 2026-01-02.".to_string(),
+        "# Project instructions\n\n## AGENTS.md (scope: /w)\n\nThe rule of the parent.".to_string(),
+    ]);
+    brief.write(&directory).expect("write brief");
+    let dir_arg = directory.to_string_lossy().into_owned();
+    let run = pty(&layout, service.base_url(), &["--teammate", &dir_arg]);
+    let first = wait_for_turn_result(&directory, 1, Duration::from_secs(20));
+    assert_eq!(first.exit, Exit::Ok, "{first:?}");
+    let bodies = service.request_bodies().await;
+    let _ = run.finish();
+    for (said, expected) in [
+        ("The rule of the parent.", true),
+        ("Today's date is now ", true),
+        ("The rule of the worktree.", false),
+        ("The project instructions have changed.", false),
+    ] {
+        assert_eq!(bodies[0].contains(said), expected, "{said}: {}", bodies[0]);
+    }
 }
 
 /// The parent closes an idle teammate over its channel — the polite road a
