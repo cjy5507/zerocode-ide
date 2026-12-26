@@ -298,7 +298,7 @@ pub(crate) fn dispatch(
                         inp,
                         parent.as_deref(),
                         Some(&ctx.handed_on()),
-                        ctx.turn_stop().as_ref(),
+                        ctx.lets_go_at().as_ref(),
                     )
                 })
             }),
@@ -378,7 +378,7 @@ pub(crate) fn dispatch(
                         &inp,
                         parent.as_deref(),
                         Some(&ctx.handed_on()),
-                        ctx.turn_stop().as_ref(),
+                        ctx.lets_go_at().as_ref(),
                         ctx.turn_agent_policy().and_then(|policy| policy.user_named_model),
                     )
                 })

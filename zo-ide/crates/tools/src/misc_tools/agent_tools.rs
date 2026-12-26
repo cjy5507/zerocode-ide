@@ -3864,7 +3864,8 @@ mod agent_manifest_tests {
     /// Where no host brings a helper's result back, the turn's stop is the
     /// helper's cancel too, and a turn that has stopped starts nobody. Where one
     /// does, the stop leaves the helper alone. No stop ends a helper the person
-    /// continues themselves. Helpers of every kind start or go on here.
+    /// continues themselves, or one whose work somebody else takes. Helpers of
+    /// every kind start or go on here.
     #[test]
     fn a_helper_ends_with_its_turn_only_where_nobody_would_hear_it() {
         let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3904,11 +3905,13 @@ mod agent_manifest_tests {
                 let stop = runtime::HookAbortSignal::new();
                 context.set_turn_stop(Some(stop.clone()));
                 let cancel = helper(goes_on, &context.handed_on()).expect(&case);
+                let member = helper(goes_on, &context.handed_on().without_a_stop()).expect(&case);
                 assert!(!cancel.is_aborted(), "{case}");
 
                 stop.abort();
 
                 assert_eq!(cancel.is_aborted(), !results_come_back, "{case}");
+                assert!(!member.is_aborted(), "{case}");
                 match helper(goes_on, &context.handed_on()) {
                     Ok(late) => assert!(results_come_back && !late.is_aborted(), "{case}"),
                     Err(refused) => {

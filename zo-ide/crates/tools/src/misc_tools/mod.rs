@@ -1229,7 +1229,7 @@ pub(crate) fn run_spawn_multi_agent(
                     continue;
                 }
             }
-            if collect.stopped() {
+            if collect.stopped() || handed_on.is_some_and(HandedOn::turn_stopped) {
                 errors.push(json!({"index": idx, "error": agent_tools::TURN_STOPPED_FIRST}));
                 continue;
             }
@@ -1454,10 +1454,11 @@ pub(crate) fn run_spawn_multi_agent(
                     all_guards.push((String::new(), guard));
                     all_guards.len() - 1
                 });
+            let to_be_merged = guard_slot.and(handed_on).cloned().map(HandedOn::without_a_stop);
             match agent_tools::execute_agent_with_parent_model_and_hooks(
                 agent_input,
                 parent_model,
-                handed_on,
+                to_be_merged.as_ref().or(handed_on),
             ) {
                 Ok(output) => {
                     let display_name = output.label.as_deref().unwrap_or(&output.name).to_string();
@@ -1771,7 +1772,7 @@ struct CollectWindow {
     /// How far a look that finds a member working pushes the next look.
     step: Duration,
     /// The stop of the turn that waits, where the host brings a background
-    /// member's result back (`ToolContext::turn_stop`).
+    /// member's result back (`ToolContext::lets_go_at`).
     stop: Option<runtime::HookAbortSignal>,
     /// How many looks found a member working — what a test reads; nothing in
     /// the collection depends on it, because nothing caps it (t-12076).
