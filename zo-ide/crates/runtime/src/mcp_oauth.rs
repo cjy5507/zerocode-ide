@@ -761,6 +761,7 @@ async fn refresh_mcp_token(server_name: &str, server_url: &str, spent: &str) -> 
         scopes: token.scopes.clone(),
         client_secret: issuer.client_secret,
     };
+    let _renewal = api::oauth_store::Renewal::begin();
     let response = api::sync_bridge::http_client()
         .map_err(io::Error::other)?
         .post(&issuer.token_url)
@@ -2013,6 +2014,38 @@ mod tests {
         assert_eq!(one.expect("a token"), "token-2");
         assert_eq!(other.expect("a token"), "token-2");
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// The server takes the refresh token with its answer, so a refresh is not
+    /// over, and zo does not end, before the next one is in its file.
+    #[test]
+    fn a_refresh_runs_until_its_token_is_in_its_file() {
+        use api::oauth_store::{let_renewals_finish, try_lock_file};
+        use std::time::{Duration, Instant};
+
+        let home = OwnHome::new();
+        let (base, seen) = a_server_that_renews();
+        home.hold(&a_renewable_entry(&base, "/mcp"));
+        // Another zo writes the file just now, so the answer waits to be saved.
+        let lock = home.home.path().join("credentials.json.lock");
+        let writing = try_lock_file(&lock).expect("its lock").expect("a free lock");
+
+        let url = format!("{base}/mcp");
+        let refresh = std::thread::spawn(move || run_http(refreshed_mcp_token("srv", &url, "token-1")));
+        let until = Instant::now() + Duration::from_secs(10);
+        while seen.lock().unwrap().is_empty() {
+            assert!(Instant::now() < until, "the server was not asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(writing);
+        });
+
+        let_renewals_finish(Duration::from_secs(30));
+
+        assert_eq!(home.held()["refreshToken"], "refresh-2");
+        assert_eq!(refresh.join().expect("the refresh ran").expect("a token"), "token-2");
     }
 
     /// The secret of a registered client is sent to the token endpoint, so a

@@ -335,6 +335,7 @@ fn build_subagent_tool_executor(
                 .unwrap_or_else(|| job.manifest.name.clone()),
         );
     tool_executor.context.set_inspection_shell(job.harness().inspection_shell);
+    tool_executor.context.set_turn_stop(Some(job.cancel_signal.clone()));
     // Worktree isolation: confine this agent's bash/file tools to its own
     // directory, and refuse shell git redirects (`git -C`, `--git-dir`,
     // `GIT_DIR=`) that would reach the shared checkout. Absent a cwd the
@@ -941,6 +942,21 @@ mod tests {
             transcript_path: None,
             resume: false,
         }
+    }
+
+    /// The helpers a helper starts end with it: its tools read its own cancel
+    /// where the conversation's read the stop of the turn.
+    #[test]
+    fn a_helpers_tools_hear_its_own_cancel() {
+        let job = job_with_parent_session(None);
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
+        let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &policy);
+        let ends_with = executor.context.handed_on().ends_with.expect("a stop");
+        assert!(!ends_with.is_aborted());
+
+        job.cancel_signal.abort();
+
+        assert!(ends_with.is_aborted());
     }
 
     #[test]

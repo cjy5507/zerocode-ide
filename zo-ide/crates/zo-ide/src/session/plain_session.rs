@@ -1458,25 +1458,17 @@ impl PlainSession {
         pump
     }
 
-    /// Whether a pump brings this session's background results back as
-    /// messages: an interactive session whose front end took the completion
-    /// receiver into one.
-    fn completions_come_back(&self) -> bool {
-        !self.headless && self.agent_completion_receiver.is_none()
-    }
-
-    /// Hand the turn about to run its stop, so a blocking `Agent` or
-    /// `SpawnMultiAgent` call lets its helpers go on in the background when the
-    /// turn stops (t-11460) — only where a pump brings their results back; elsewhere the call
-    /// waits as it did. Every turn, because a model or permission switch
-    /// rebuilds the runtime with a fresh tool context.
+    /// Hand the turn about to run its stop, so that what it started ends with it,
+    /// or is let go where a pump brings its result back (t-11460). Every turn,
+    /// because a model or permission switch rebuilds the runtime with a fresh tool
+    /// context.
     fn install_turn_stop(&self, stop: &HookAbortSignal) {
         if let Some(inner) = self.runtime.runtime.as_ref() {
             inner
                 .tool_executor()
                 .tool_registry()
                 .context()
-                .set_turn_stop(self.completions_come_back().then(|| stop.clone()));
+                .set_turn_stop(Some(stop.clone()));
         }
     }
 

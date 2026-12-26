@@ -271,9 +271,32 @@ pub struct HandedOn {
     /// and keeps it, and hands on what its own skills name. A worker of the
     /// window's ledger starts at the ledger's level.
     pub skill_effort: Option<api::EffortLevel>,
+    /// The stop of the turn a helper ends with. `None` for one that goes on when
+    /// the turn stops: its result comes back as a message of its own, or whoever
+    /// takes its work ends it. [`ToolContext::handed_on`] reads it anew for every
+    /// helper.
+    pub ends_with: Option<runtime::HookAbortSignal>,
 }
 
 impl HandedOn {
+    /// Whether the turn a helper would end with has stopped.
+    pub(crate) fn turn_stopped(&self) -> bool {
+        self.ends_with.as_ref().is_some_and(runtime::HookAbortSignal::is_aborted)
+    }
+
+    /// The same for a helper that whoever takes its work ends, and no turn's stop:
+    /// a member of a workflow, or a member of a fan-out that has a worktree of its
+    /// own. Work that a stop had cut in half would be taken for finished there.
+    pub(crate) fn without_a_stop(self) -> Self {
+        Self { ends_with: None, ..self }
+    }
+
+    /// The cancel of a helper that starts or goes on with this: it is stopped
+    /// alone, or in the same call as the turn it ends with.
+    pub(crate) fn helper_cancel(&self) -> runtime::HookAbortSignal {
+        self.ends_with.as_ref().map_or_else(runtime::HookAbortSignal::new, runtime::HookAbortSignal::child)
+    }
+
     /// What a helper runs under: all of it, without the hooks that are the
     /// main conversation's alone ([`runtime::RuntimeHookConfig::for_subagent`])
     /// and without the effort of the turn's skill, which the start itself reads.
@@ -495,17 +518,16 @@ pub struct ToolContext {
     /// `Arc<Mutex<…>>` like the other cells so every registry clone (including
     /// the concurrent-dispatch closure) sees the value the CLI set at boot.
     pub background_agent_default: Arc<Mutex<bool>>,
-    /// The running turn's stop, installed by a host whose completion pump
-    /// brings a background agent's result back as its own message (t-11460).
-    /// A blocking `Agent` or `SpawnMultiAgent` call takes the one in place when
-    /// it starts, and when that turn stops — Esc, Stop — it hands its helpers to
-    /// the background road instead of holding a wait whose result the runtime drops.
+    /// The running turn's stop: Esc, Ctrl-C. A helper ends with it
+    /// ([`HandedOn::ends_with`]) unless its result comes back as a message of its
+    /// own. It goes on in the background then, and the blocking `Agent` or
+    /// `SpawnMultiAgent` call lets go of it ([`Self::lets_go_at`]) instead of
+    /// holding a wait whose result the runtime drops (t-11460). The Computer tool
+    /// asks it before each act or batch it hands the window.
     ///
     /// `Arc<Mutex<…>>` so every registry clone (the concurrent-dispatch
-    /// closure included) sees the turn's; a sub-agent's fresh
-    /// [`ToolContext::new`] has none, so a helper's own blocking call is never
-    /// let go by its parent's Esc. `None` elsewhere: headless hosts keep the
-    /// wait as it was.
+    /// closure included) sees the turn's. A sub-agent's context holds the
+    /// sub-agent's own cancel.
     turn_stop: Arc<Mutex<Option<runtime::HookAbortSignal>>>,
     /// 대화(세션) 스코프 read-before-edit 레지스트리 (CC 패리티).
     ///
@@ -993,13 +1015,25 @@ impl ToolContext {
         self
     }
 
-    /// What a helper started now is handed.
+    /// What a helper started now is handed. It ends with the running turn where
+    /// no host brings its result back ([`Self::background_agent_default`]).
     #[must_use]
     pub fn handed_on(&self) -> HandedOn {
-        self.handed_on
+        let ends_with = if self.background_agent_default() { None } else { self.turn_stop() };
+        let handed_on = self
+            .handed_on
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        HandedOn { ends_with, ..handed_on }
+    }
+
+    /// The stop at which a call that waits for helpers lets go of them: the
+    /// running turn's, where they go on in the background. Elsewhere it is their
+    /// stop too, and the call waits until they have ended.
+    #[must_use]
+    pub(crate) fn lets_go_at(&self) -> Option<runtime::HookAbortSignal> {
+        self.turn_stop().filter(|_| self.background_agent_default())
     }
 
     /// Replace the active foreground model at runtime (e.g. after `/model`),
@@ -1285,8 +1319,7 @@ impl ToolContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Install the stop of the turn about to run — `None` for a host with no
-    /// pump to bring a let-go helper's result back. See the field.
+    /// Install the stop of the turn about to run. See the field.
     pub fn set_turn_stop(&self, stop: Option<runtime::HookAbortSignal>) {
         *self
             .turn_stop

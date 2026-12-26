@@ -3291,6 +3291,24 @@ fn a_blocking_wait_lets_go_when_the_turn_waiting_on_it_stops() {
     );
 }
 
+/// A lone `Agent` call that no stop lets go of, as in a run without a screen, holds on
+/// for its limit and no longer. Its helper goes on by itself.
+#[test]
+fn a_blocking_wait_no_stop_reaches_lets_go_after_its_limit() {
+    let limit = std::time::Duration::from_millis(200);
+    let (done, waited) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let waited = super::agent_tools::wait_for_blocking_agent("agent-past-its-limit-never-ends", limit, None);
+        let _ = done.send(waited.map(|completion| completion.status));
+    });
+
+    let status = waited.recv_timeout(std::time::Duration::from_secs(20)).expect("the wait holds on past its limit");
+
+    assert!(started.elapsed() >= limit, "the wait let go before its limit");
+    assert_eq!(status.as_deref(), Some("still_running"));
+}
+
 /// The race inside Esc (t-11460): the helper of a blocking call finished while
 /// the call was being let go, so its end went by on the channel before it had
 /// a background mark, and the pump passed it by. Handing it to the background
@@ -3374,13 +3392,15 @@ fn a_helper_that_ended_while_its_stopped_call_let_go_comes_back_once() {
     assert!(again[0].result.is_none(), "the same compact event the first publish sent");
 }
 
-/// Esc on a `SpawnMultiAgent` call: it lets go at once, starts nobody who was
-/// still waiting for a slot, and hands every member it had started to the
-/// background road. With one slot the call stands in the wait for a slot, with
-/// two in the wait for the last members. The provider is a local port that takes
-/// a request and never answers, so the members are still at work.
+/// Esc or Ctrl-C on a call that waits for helpers: nobody who was still waiting
+/// for a slot is started. Where results come back as messages, the call lets go
+/// at once and hands every helper it had started to the background road.
+/// Elsewhere the helpers end with the turn, and the call when they have. With one
+/// slot a fan-out stands in the wait for a slot, with two in the wait for the last
+/// members. The provider is a local port that takes a request and never answers,
+/// so the helpers are still at work.
 #[test]
-fn a_fan_out_lets_go_when_the_turn_waiting_on_it_stops() {
+fn a_stopped_turn_is_not_held_by_the_helpers_it_waits_for() {
     use crate::tests::Var;
     let env = env_lock();
     let _store = super::agent_tools::lock_completion_store_for_tests();
@@ -3396,60 +3416,74 @@ fn a_fan_out_lets_go_when_the_turn_waiting_on_it_stops() {
         Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
         Var::set(&env, runtime::subagent_panes::MODE_ENV, "inline"),
     ];
-    for (slots, started) in [(1, 1), (2, 2)] {
-        let root = home.path().join(format!("agents-{slots}"));
-        let _agents = Var::set(&env, "ZO_AGENT_STORE", &root);
-        let registry = crate::AgentRegistry::unowned_from_cwd();
-        let context = ToolContext::new();
-        let stop = runtime::HookAbortSignal::new();
-        context.set_turn_stop(Some(stop.clone()));
-        let (done, answer) = std::sync::mpsc::channel();
-        let call = std::thread::spawn(move || {
-            let answer = super::dispatch::dispatch(
-                &context,
-                None,
-                "SpawnMultiAgent",
-                &serde_json::json!({
-                    "concurrency": slots,
-                    "agents": [{"prompt": "look at a.rs"}, {"prompt": "look at b.rs"}],
-                }),
-            );
-            let _ = done.send(answer.expect("the arm").map_err(|error| error.to_string()));
-        });
-        let members = || -> Vec<String> {
-            registry
-                .manifest_paths()
+    let fan_out = |slots: usize| {
+        serde_json::json!({
+            "concurrency": slots,
+            "agents": [{"prompt": "look at a.rs"}, {"prompt": "look at b.rs"}],
+        })
+    };
+    let one = serde_json::json!({"description": "a", "prompt": "look at a.rs", "background": false});
+    for (tool, input, started) in
+        [("SpawnMultiAgent", fan_out(1), 1), ("SpawnMultiAgent", fan_out(2), 2), ("Agent", one, 1)]
+    {
+        for results_come_back in [true, false] {
+            let case = format!("{tool}, {started} at work, results come back: {results_come_back}");
+            let root = home.path().join(format!("{tool}-{started}-{results_come_back}"));
+            let _agents = Var::set(&env, "ZO_AGENT_STORE", &root);
+            let registry = crate::AgentRegistry::unowned_from_cwd();
+            let context = ToolContext::new();
+            context.set_background_agent_default(results_come_back);
+            let stop = runtime::HookAbortSignal::new();
+            context.set_turn_stop(Some(stop.clone()));
+            let (done, answer) = std::sync::mpsc::channel();
+            let input = input.clone();
+            let call = std::thread::spawn(move || {
+                let answer = super::dispatch::dispatch(&context, None, tool, &input);
+                let _ = done.send(answer.expect("the arm").map_err(|error| error.to_string()));
+            });
+            let members = || -> Vec<String> {
+                registry
+                    .manifest_paths()
+                    .iter()
+                    .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()).map(str::to_string))
+                    .collect()
+            };
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while members().len() < started && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            stop.abort();
+            let answer = answer.recv_timeout(std::time::Duration::from_secs(20));
+            let left: Vec<(bool, String)> = members()
                 .iter()
-                .filter_map(|path| path.file_stem().and_then(|stem| stem.to_str()).map(str::to_string))
-                .collect()
-        };
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while members().len() < started && std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        stop.abort();
-        let answer = answer.recv_timeout(std::time::Duration::from_secs(20));
-        let ids = members();
-        let handed: Vec<bool> = ids.iter().map(|id| super::is_background_agent(id)).collect();
-        // Ends the members, and with them a call that is still waiting.
-        loop {
-            for id in members() {
-                let _ = super::cancel_and_salvage_agent(&registry, &id, "the test is over");
-                super::clear_background_agent(&id);
+                .map(|id| {
+                    let manifest = super::agent_tools::agent_manifest_by_id(&registry, id).expect("its record");
+                    (super::is_background_agent(id), manifest.status)
+                })
+                .collect();
+            // Ends the members, and with them a call that is still waiting.
+            loop {
+                for id in members() {
+                    let _ = super::cancel_and_salvage_agent(&registry, &id, "the test is over");
+                    super::clear_background_agent(&id);
+                }
+                if call.is_finished() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            if call.is_finished() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
 
-        let answer = answer.unwrap_or_else(|_| panic!("{slots} slots: the call held on after its turn stopped"));
-        let answer: serde_json::Value =
-            serde_json::from_str(&answer.expect("the call answers")).expect("json");
-        assert_eq!(answer["status"], "running", "{slots} slots: {answer}");
-        assert_eq!(ids.len(), started, "{slots} slots: {answer}");
-        assert_eq!(answer["errors"].as_array().map(Vec::len), Some(2 - started), "{answer}");
-        assert!(handed.iter().all(|handed| *handed), "{slots} slots: {handed:?}");
+            let answer = answer.unwrap_or_else(|_| panic!("{case}: the call held on after its turn stopped"));
+            let answer: serde_json::Value = serde_json::from_str(&answer.expect(&case)).expect("json");
+            let (status, in_background) = if results_come_back { ("running", true) } else { ("stopped", false) };
+            assert_eq!(left, vec![(in_background, status.to_string()); started], "{case}: {answer}");
+            if tool == "Agent" {
+                assert_eq!(answer["status"], status, "{case}: {answer}");
+            } else {
+                assert_eq!(answer["status"], if results_come_back { "running" } else { "completed" }, "{case}: {answer}");
+                assert_eq!(answer["errors"].as_array().map(Vec::len), Some(2 - started), "{case}: {answer}");
+            }
+        }
     }
 }
 

@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use core_types::paths::restrict_permissions_owner_only;
 use core_types::{OAuthTokenSet, OpenAiOAuthTokens};
@@ -15,6 +17,8 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use core_types::PkceCodePair;
+
+use crate::sync_bridge::lock_recovered;
 
 const OAUTH_KEY: &str = "oauth";
 
@@ -1015,6 +1019,71 @@ pub fn try_lock_file(lock_path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+/// The logins this process is renewing: how many, and when the last one began.
+struct Renewals {
+    running: usize,
+    last_began: Option<Instant>,
+}
+
+static RENEWALS: Mutex<Renewals> = Mutex::new(Renewals { running: 0, last_began: None });
+static RENEWAL_ENDED: Condvar = Condvar::new();
+
+/// A login that is being renewed, held from before its endpoint is asked until
+/// the answer is in its file. The endpoint may take the refresh token for good,
+/// and then only its answer holds the next one.
+#[must_use]
+pub struct Renewal(());
+
+impl Renewal {
+    pub fn begin() -> Self {
+        let mut renewals = lock_recovered(&RENEWALS);
+        renewals.running += 1;
+        renewals.last_began = Some(Instant::now());
+        Self(())
+    }
+}
+
+impl Drop for Renewal {
+    fn drop(&mut self) {
+        lock_recovered(&RENEWALS).running -= 1;
+        RENEWAL_ENDED.notify_all();
+    }
+}
+
+/// Wait until no login is being renewed. The end of the process comes next, and
+/// one that cuts a renewal signs the person out. The wait is over `within` after the
+/// last renewal began: most likely its endpoint cannot be reached, as when a VPN is
+/// off, and then no token is spent.
+pub fn let_renewals_finish(within: Duration) {
+    let renewals = lock_recovered(&RENEWALS);
+    let left = renewals.last_began.map_or(Duration::ZERO, |began| within.saturating_sub(began.elapsed()));
+    drop(RENEWAL_ENDED.wait_timeout_while(renewals, left, |renewals| renewals.running > 0));
+}
+
+/// The credentials file as the end of zo leaves it, which comes while `renew` renews
+/// a login: the endpoint has answered, and another zo still writes the file.
+#[cfg(test)]
+pub(crate) fn file_after_a_renewal(renew: impl FnOnce(&dyn Fn()) -> bool + Send + 'static) -> String {
+    let path = credentials_path().expect("its file");
+    let writing = try_lock_file(&path.with_extension("json.lock")).expect("its lock").expect("a free lock");
+    let (answers, answered) = std::sync::mpsc::channel();
+    let renewing = std::thread::spawn(move || {
+        renew(&|| {
+            let _ = answers.send(());
+        })
+    });
+    answered.recv().expect("the endpoint answers");
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(writing);
+    });
+    let_renewals_finish(Duration::from_secs(30));
+    // Read before the renewal is joined: the end of zo does not wait for a thread.
+    let left = fs::read_to_string(&path).unwrap_or_default();
+    assert!(renewing.join().expect("the renewal ran"));
+    left
+}
+
 fn open_credentials_lock(lock_path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
@@ -1124,6 +1193,36 @@ mod tests {
         }
         assert_ne!(first, second, "two states differ");
         assert_eq!(pair.challenge, super::code_challenge_s256(&pair.verifier));
+    }
+
+    /// A server that does not answer holds the end of zo for what is left of the
+    /// time a renewal has, and one that began long ago for no time. The renewal of
+    /// this test ends by itself, so that an end which waits for it fails and does
+    /// not hang.
+    #[test]
+    fn a_renewal_nobody_answers_does_not_hold_the_end() {
+        use std::time::{Duration, Instant};
+
+        let _env = crate::test_env_lock();
+        let (begins, begun) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _renewal = super::Renewal::begin();
+            let _ = begins.send(());
+            let _ = held.recv_timeout(Duration::from_secs(30));
+        });
+        begun.recv().expect("the renewal runs");
+        let held_for = |within| {
+            let asked = Instant::now();
+            super::let_renewals_finish(within);
+            asked.elapsed()
+        };
+
+        assert!(held_for(Duration::from_millis(50)) < Duration::from_secs(10));
+        super::lock_recovered(&super::RENEWALS).last_began =
+            Instant::now().checked_sub(Duration::from_secs(60));
+        assert!(held_for(Duration::from_secs(20)) < Duration::from_secs(10));
+        drop(release);
     }
     #[cfg(unix)]
     use std::time::Duration;

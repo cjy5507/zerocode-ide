@@ -1534,6 +1534,29 @@ fn the_cancel_signal_and_the_time_budget_still_stop_the_worker_while_the_ledger_
     }
 }
 
+/// A worker that has reported when its parent stops is done: its report is taken, and it is not told to stop. The
+/// report lies with the run's mail, or in the record of the attempt alone (`observed_done`).
+#[cfg(unix)]
+#[test]
+fn a_report_that_is_there_when_the_parent_stops_is_taken() {
+    let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for kind in ["worker_done", "observed_done"] {
+        let root = tempfile::tempdir().unwrap();
+        let client = fake_door(root.path(), kind, true);
+        std::fs::write(root.path().join("started"), "yes").unwrap();
+        let (manifest, job) = held_job(root.path());
+        job.cancel_signal.abort();
+
+        watch(&client, &seat(), &job);
+
+        let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
+        assert_eq!(results.len(), 1, "{kind}: {results:?}");
+        assert_eq!(results[0].status, "completed", "{kind}: {results:?}");
+        assert!(results[0].result.as_deref().is_some_and(|report| report.contains("ledger final answer")), "{kind}: {results:?}");
+        assert!(!root.path().join("stopped").exists(), "{kind}: a worker that was done was told to stop");
+    }
+}
+
 /// The wait after failed reads starts above the watch's usual pause, doubles, and stops at its cap.
 #[test]
 fn the_wait_after_failed_reads_doubles_from_the_pause_up_to_its_cap() {

@@ -1163,16 +1163,27 @@ fn preamble_and_read_file_sse(preamble: &str, path: &str) -> String {
 
 #[cfg(unix)]
 fn preamble_and_held_bash_sse(preamble: &str, started: &Path, release: &Path) -> String {
+    preamble_and_call_sse(preamble, "toolu_cancel_bash", "bash", &held_bash(started, release))
+}
+
+/// A command that writes its pid into `started` and ends once `release` is there.
+#[cfg(unix)]
+fn held_bash(started: &Path, release: &Path) -> Value {
     let command = format!(
         "echo $$ > '{0}.new' && mv '{0}.new' '{0}' && i=0; while [ ! -e '{1}' ] && [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done; printf 'held done'",
         started.display(),
         release.display()
     );
-    preamble_and_call_sse(preamble, "toolu_cancel_bash", "bash", &json!({"command": command, "timeout": 120_000}))
+    json!({"command": command, "timeout": 120_000})
 }
 
 #[cfg(unix)]
 fn preamble_and_call_sse(preamble: &str, id: &str, tool: &str, input: &Value) -> String {
+    preamble_and_calls_sse(preamble, &[(id, tool, input)])
+}
+
+#[cfg(unix)]
+fn preamble_and_calls_sse(preamble: &str, calls: &[(&str, &str, &Value)]) -> String {
     let mut body = String::new();
     append_sse_event(
         &mut body,
@@ -1206,21 +1217,23 @@ fn preamble_and_call_sse(preamble: &str, id: &str, tool: &str, input: &Value) ->
         "content_block_stop",
         &json!({"type": "content_block_stop", "index": 0}),
     );
-    append_sse_event(
-        &mut body,
-        "content_block_start",
-        &json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": id, "name": tool, "input": {}}}),
-    );
-    append_sse_event(
-        &mut body,
-        "content_block_delta",
-        &json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
-    );
-    append_sse_event(
-        &mut body,
-        "content_block_stop",
-        &json!({"type": "content_block_stop", "index": 1}),
-    );
+    for (index, (id, tool, input)) in (1..).zip(calls) {
+        append_sse_event(
+            &mut body,
+            "content_block_start",
+            &json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": tool, "input": {}}}),
+        );
+        append_sse_event(
+            &mut body,
+            "content_block_delta",
+            &json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": input.to_string()}}),
+        );
+        append_sse_event(
+            &mut body,
+            "content_block_stop",
+            &json!({"type": "content_block_stop", "index": index}),
+        );
+    }
     append_sse_event(
         &mut body,
         "message_delta",
@@ -1546,38 +1559,276 @@ async fn end_a_one_shot_run_in_its_command(signals: &[Signal]) {
     assert_eq!(requests.lock().await.len(), 1);
 }
 
-/// A helper goes on after the turn that waits for it has ended: the command it
-/// opens then ends with the process too.
+/// A turn that is stopped takes its helper along where nobody would hear it: the
+/// helper's command ends, and it begins no other and asks the model no more,
+/// whether its answer held one command or both. A run then leaves at once, and a
+/// session answers the next line.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sigterm_leaves_no_command_of_a_helper_behind() {
+async fn a_stopped_turn_takes_its_helper_along() {
+    for (signal, session) in [(Signal::SIGINT, true), (Signal::SIGINT, false), (Signal::SIGTERM, false)] {
+        for in_one_answer in [1, 2] {
+            stop_a_turn_that_waits_for_a_helper(signal, session, in_one_answer).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn stop_a_turn_that_waits_for_a_helper(signal: Signal, session: bool, in_one_answer: usize) {
+    use tokio::io::AsyncBufReadExt;
+
+    let case = format!("{signal}, a session: {session}, commands in one answer: {in_one_answer}");
     let f = Fixture::new();
     let [first, next, release] = ["first", "next", "release"].map(|name| f.root.path().join(name));
+    let [run_first, run_next] = [&first, &next].map(|started| held_bash(started, &release));
+    let commands = [("toolu_first", "bash", &run_first), ("toolu_next", "bash", &run_next)];
     let work = json!({"description": "two commands", "subagent_type": "general-purpose", "prompt": "run both commands"});
-    let (address, _requests, server) = spawn_cancel_sse_server(vec![
+    let (address, requests, server) = spawn_cancel_sse_server(vec![
         preamble_and_call_sse("맡깁니다", "toolu_helper", "Agent", &work),
-        preamble_and_held_bash_sse("첫 명령", &first, &release),
-        preamble_and_held_bash_sse("다음 명령", &next, &release).replace("toolu_cancel_bash", "toolu_next_bash"),
+        preamble_and_calls_sse("명령을 돌립니다", &commands[..in_one_answer]),
+        plain_text_sse("msg_after_stop", "새 답"),
     ])
     .await;
-    let args = ["--json", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access", "delegate it and wait"];
+    let mut args = vec!["--json", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access"];
+    args.push(if session { "--stdin-lines" } else { "delegate it and wait" });
     let mut command = f.command(&args, None);
     command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
     let mut child = command.spawn().unwrap();
-    drop(child.stdin.take());
+    // The input of a session stays open; that of a run ends beside its prompt.
+    let mut input = child.stdin.take().filter(|_| session);
+    let mut output_lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    if let Some(input) = input.as_mut() {
+        input.write_all(b"delegate it and wait\n").await.unwrap();
+    }
 
     wait_for_marker(&first).await;
-    send_signal(&child, Signal::SIGTERM);
-    wait_for_marker(&next).await;
-    let status = tokio::time::timeout(Duration::from_secs(20), child.wait())
-        .await
-        .expect("the helper holds the run")
-        .unwrap();
+    send_signal(&child, signal);
+    let mut seen = Vec::new();
+    if let Some(mut input) = input {
+        wait_for_idle_model_reply(&mut input, &mut output_lines, &mut seen).await;
+        input.write_all(b"go on\n").await.unwrap();
+    }
+    let status = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(line) = output_lines.next_line().await.unwrap() {
+            seen.push(serde_json::from_str(&line).unwrap());
+        }
+        child.wait().await.unwrap()
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{case}: the helper holds the end"));
     wait_until_ended(&first).await;
-    wait_until_ended(&next).await;
     let _ = fs::write(&release, b"");
     server.abort();
-    assert!(!status.success());
+
+    assert_eq!(status.code(), Some(i32::from(!session)), "{case}: {seen:#?}");
+    assert!(!next.exists(), "{case}: the helper began its next command");
+    assert_eq!(requests.lock().await.len(), 2 + usize::from(session), "{case}: the helper asked again");
+    assert_eq!(seen.iter().any(|event| event["text"] == "새 답"), session, "{case}: {seen:#?}");
+}
+
+/// A program that a tool started has nobody but its zo to keep its limit, so a
+/// stopped run ends after the one its helper waits for, also when that takes longer
+/// than a run has after a SIGTERM. The helper begins nothing more.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_run_ends_after_the_program_its_helper_waits_for() {
+    let work = json!({"description": "one program", "subagent_type": "general-purpose", "prompt": "run the program"});
+    let members = json!({"agents": [work]});
+    tokio::join!(
+        stop_a_run_whose_helper_waits_for_a_program("Agent", &work),
+        stop_a_run_whose_helper_waits_for_a_program("SpawnMultiAgent", &members),
+    );
+}
+
+#[cfg(unix)]
+async fn stop_a_run_whose_helper_waits_for_a_program(tool: &str, work: &Value) {
+    let f = Fixture::new();
+    let [started, ended] = ["started", "ended"].map(|name| f.root.path().join(name));
+    let program = format!(": > '{}'; sleep 7; : > '{}'", started.display(), ended.display());
+    let (address, requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_call_sse("맡깁니다", "toolu_helper", tool, work),
+        preamble_and_call_sse("프로그램을 돌립니다", "toolu_program", "REPL", &json!({"language": "sh", "code": program})),
+        plain_text_sse("msg_after_stop", "새 답"),
+    ])
+    .await;
+    let mut command = one_shot_with_full_access(&f, address);
+
+    let output = stop_it_once(&mut command, || started.exists()).await;
+    server.abort();
+
+    assert!(ended.exists(), "{tool}: the program goes on without its zo\n{}", diagnostic(&output));
+    assert_eq!(output.status.code(), Some(1), "{tool}: {}", diagnostic(&output));
+    assert_eq!(requests.lock().await.len(), 2, "{tool}: the helper asked again");
+}
+
+/// The members of a fan-out that have worktrees of their own finish their work when
+/// the run that waits for them is stopped, and it is merged. What a stop had cut in
+/// half would be merged for finished.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_run_merges_what_its_fan_out_finished_in_worktrees() {
+    let named = |folder: &Path, start: &str| -> Vec<PathBuf> {
+        let files = fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path());
+        files.filter(|file| file.file_name().unwrap().to_string_lossy().starts_with(start)).collect()
+    };
+    let f = Fixture::new();
+    git(&f.cwd, &["init", "-q"]);
+    git(&f.cwd, &["-c", "user.name=dev", "-c", "user.email=dev@example.test", "commit", "-q", "--allow-empty", "-m", "start"]);
+    let program = format!("pwd > '{}'/started-$$; sleep 2; : > made-$$", f.root.path().display());
+    let member = json!({"subagent_type": "general-purpose", "prompt": "run the program"});
+    let in_a_worktree = preamble_and_call_sse("돌립니다", "toolu_program", "REPL", &json!({"language": "sh", "code": program}));
+    let (address, requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_call_sse("나눕니다", "toolu_members", "SpawnMultiAgent", &json!({"agents": [member, member]})),
+        in_a_worktree.clone(),
+        in_a_worktree,
+        plain_text_sse("msg_done", "끝"),
+    ])
+    .await;
+    let mut command = one_shot_with_full_access(&f, address);
+    command.env("ZO_WORKSPACE_GUARD", "1").env("TMPDIR", f.root.path());
+
+    let output = stop_it_once(&mut command, || named(f.root.path(), "started-").len() == 2).await;
+    server.abort();
+
+    assert_eq!(output.status.code(), Some(1), "{}", diagnostic(&output));
+    for started in named(f.root.path(), "started-") {
+        let folder = fs::read_to_string(started).unwrap();
+        assert!(!Path::new(folder.trim()).starts_with(&f.cwd), "a member without a worktree of its own: {folder}");
+    }
+    assert_eq!(named(&f.cwd, "made-").len(), 2, "the members' work is not in the checkout\n{}", diagnostic(&output));
+    // The run asks once, each member before its program and after it.
+    assert!(requests.lock().await.len() >= 5, "a member was stopped with the run\n{}", diagnostic(&output));
+}
+
+/// A member of such a fan-out that still waits for a slot when the run is stopped is not
+/// started.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_run_starts_no_waiting_member_in_a_worktree() {
+    let f = Fixture::new();
+    git(&f.cwd, &["init", "-q"]);
+    git(&f.cwd, &["-c", "user.name=dev", "-c", "user.email=dev@example.test", "commit", "-q", "--allow-empty", "-m", "start"]);
+    let began = f.root.path().join("began");
+    let program = format!("pwd >> '{}'; sleep 2", began.display());
+    let member = json!({"subagent_type": "general-purpose", "prompt": "run the program"});
+    let members = json!({"concurrency": 1, "agents": [member, member]});
+    let in_a_worktree = preamble_and_call_sse("돌립니다", "toolu_program", "REPL", &json!({"language": "sh", "code": program}));
+    let (address, _requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_call_sse("나눕니다", "toolu_members", "SpawnMultiAgent", &members),
+        in_a_worktree.clone(),
+        plain_text_sse("msg_first_done", "끝"),
+        in_a_worktree,
+        plain_text_sse("msg_done", "끝"),
+    ])
+    .await;
+    let mut command = one_shot_with_full_access(&f, address);
+    // A finished member would be checked by a helper, and that one would take the next answer.
+    command.env("ZO_WORKSPACE_GUARD", "1").env("ZO_AUTO_VERIFY", "0").env("TMPDIR", f.root.path());
+
+    let output = stop_it_once(&mut command, || began.exists()).await;
+    server.abort();
+
+    assert_eq!(output.status.code(), Some(1), "{}", diagnostic(&output));
+    let began_in = fs::read_to_string(&began).unwrap();
+    let folders: std::collections::BTreeSet<&str> = began_in.lines().collect();
+    assert_eq!(folders.len(), 1, "a member began after the stop: {began_in}\n{}", diagnostic(&output));
+}
+
+/// A stop does not reach the check command of a workflow: the run ends after it, what it
+/// said is kept, and the workflow goes on under the same id.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_workflow_keeps_its_check_and_goes_on_under_its_id() {
+    let f = Fixture::new();
+    let [started, said] = ["started", "said"].map(|name| f.cwd.join(name));
+    let first = format!(": > '{}'; sleep 2; echo first >> '{}'", started.display(), said.display());
+    let second = format!("echo second >> '{}'", said.display());
+    let spec = json!({"name": "two checks", "mode": "graph", "graph": {"entry": "first", "max_steps": 6, "nodes": [
+        {"kind": "check", "id": "first", "command": first, "on_pass": "second", "on_fail": "failed"},
+        {"kind": "check", "id": "second", "command": second, "on_pass": "done", "on_fail": "failed"},
+        {"kind": "end", "id": "done", "status": "completed"},
+        {"kind": "end", "id": "failed", "status": "failed"}
+    ]}});
+    let start = json!({"spec": spec, "runId": "stopped-one"});
+    let go_on = json!({"spec": spec, "resumeFromRunId": "stopped-one"});
+    let (address, _requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_call_sse("돌립니다", "toolu_workflow", "Workflow", &start),
+        preamble_and_call_sse("이어서 돌립니다", "toolu_workflow", "Workflow", &go_on),
+        plain_text_sse("msg_done", "끝"),
+    ])
+    .await;
+    let run = || {
+        let mut command = one_shot_with_full_access(&f, address);
+        command.env("ZO_WORKFLOW_STORE", f.store.join("workflows"));
+        command
+    };
+
+    let stopped = stop_it_once(&mut run(), || started.exists()).await;
+    assert_eq!(stopped.status.code(), Some(1), "{}", diagnostic(&stopped));
+    assert_eq!(fs::read_to_string(&said).unwrap_or_default(), "first\n", "{}", diagnostic(&stopped));
+
+    let resumed = Fixture::run_command(run(), "").await;
+    server.abort();
+    success(&resumed);
+    assert_eq!(fs::read_to_string(&said).unwrap(), "first\nsecond\n", "{}", diagnostic(&resumed));
+}
+
+/// A helper that ends by itself runs the person's `SubagentStop` hook. One that was
+/// stopped with its turn does not.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_helper_stopped_with_its_turn_runs_no_stop_hook() {
+    for stopped in [false, true] {
+        let f = Fixture::new();
+        let [started, release, hook_ran] = ["started", "release", "hook-ran"].map(|name| f.root.path().join(name));
+        let hook = format!("touch '{}'", hook_ran.display());
+        fs::write(f.home.join("settings.json"), json!({"hooks": {"SubagentStop": [hook]}}).to_string()).unwrap();
+        let work = json!({"description": "one command", "subagent_type": "general-purpose", "prompt": "run the command"});
+        let (address, _requests, server) = spawn_cancel_sse_server(vec![
+            preamble_and_call_sse("맡깁니다", "toolu_helper", "Agent", &work),
+            preamble_and_held_bash_sse("명령을 돌립니다", &started, &release),
+            plain_text_sse("msg_done", "끝"),
+        ])
+        .await;
+        let mut command = one_shot_with_full_access(&f, address);
+        // A finished helper would be checked by a second one, whose end runs the hook too.
+        command.env("ZO_AUTO_VERIFY", "0");
+
+        let output = if stopped {
+            stop_it_once(&mut command, || started.exists()).await
+        } else {
+            fs::write(&release, b"").unwrap();
+            Fixture::run_command(command, "").await
+        };
+        server.abort();
+
+        assert_eq!(output.status.code(), Some(i32::from(stopped)), "stopped: {stopped}\n{}", diagnostic(&output));
+        assert_eq!(hook_ran.exists(), !stopped, "stopped: {stopped}\n{}", diagnostic(&output));
+    }
+}
+
+/// A run of one prompt that may do anything, on the server at `address`.
+#[cfg(unix)]
+fn one_shot_with_full_access(f: &Fixture, address: std::net::SocketAddr) -> Command {
+    let args =
+        ["--json", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access", "delegate it and wait"];
+    let mut command = f.command(&args, None);
+    command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
+    command
+}
+
+/// Run `command`, press Ctrl-C once `at_work` says so, and wait for its end.
+#[cfg(unix)]
+async fn stop_it_once(command: &mut Command, at_work: impl Fn() -> bool) -> Output {
+    let mut child = command.spawn().unwrap();
+    drop(child.stdin.take());
+    let began = std::time::Instant::now();
+    while !at_work() {
+        assert!(began.elapsed() < Duration::from_secs(30), "its work never began");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    send_sigint(&child);
+    tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await.expect("the run does not end").unwrap()
 }
 
 /// One SIGTERM ends a session whose input stays open, in a turn and between two.
@@ -1659,6 +1910,80 @@ async fn sigterm_ends_a_run_whose_end_hook_hangs() {
         .unwrap();
     let _ = fs::write(&release, b"");
     assert_eq!(status.code(), Some(143));
+}
+
+/// A command that no stop reaches, a workflow's check, ends with the grace that a SIGTERM
+/// leaves the run.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigterm_ends_a_command_no_stop_reaches_after_its_grace() {
+    let f = Fixture::new();
+    let [started, release] = ["started", "release"].map(|name| f.cwd.join(name));
+    let spec = json!({"name": "one check", "mode": "graph", "graph": {"entry": "held", "max_steps": 4, "nodes": [
+        {"kind": "check", "id": "held", "command": held_bash(&started, &release)["command"], "on_pass": "done", "on_fail": "done"},
+        {"kind": "end", "id": "done", "status": "completed"}
+    ]}});
+    let workflow = preamble_and_call_sse("돌립니다", "toolu_workflow", "Workflow", &json!({"spec": spec}));
+    let (address, _requests, server) = spawn_cancel_sse_server(vec![workflow]).await;
+    let mut command = one_shot_with_full_access(&f, address);
+    let mut child = command.env("ZO_WORKFLOW_STORE", f.store.join("workflows")).spawn().unwrap();
+    drop(child.stdin.take());
+
+    wait_for_marker(&started).await;
+    send_signal(&child, Signal::SIGTERM);
+    let status = tokio::time::timeout(Duration::from_secs(20), child.wait()).await.expect("the check holds the run").unwrap();
+    wait_until_ended(&started).await;
+    let _ = fs::write(&release, b"");
+    server.abort();
+
+    assert!(!status.success());
+}
+
+/// A run that ends while the login of an MCP server is being renewed has the new one in
+/// its file: the server takes the old one back with its answer.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_ends_while_a_login_is_renewed_keeps_the_new_one() {
+    let f = Fixture::new();
+    let [started, asked] = ["started", "asked"].map(|name| f.root.path().join(name));
+    let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", endpoint.local_addr().unwrap());
+    let servers = json!({"mcpServers": {"srv": {"type": "http", "url": format!("{base}/mcp")}}});
+    fs::write(f.home.join("settings.json"), servers.to_string()).unwrap();
+    let spent = json!({
+        "accessToken": "token-1", "refreshToken": "refresh-1", "expiresAt": 1, "clientId": "the-client",
+        "serverUrl": format!("{base}/mcp"), "tokenUrl": format!("{base}/token"),
+    });
+    let credentials = f.home.join("credentials.json");
+    fs::write(&credentials, json!({"mcp_oauth": {"srv": spent}}).to_string()).unwrap();
+    let endpoint_asked = asked.clone();
+    let renewal = tokio::spawn(async move {
+        let (mut stream, _) = endpoint.accept().await.unwrap();
+        let form = read_request_body(&mut stream).await.unwrap();
+        fs::write(endpoint_asked, b"").unwrap();
+        // Longer than the run needs to its end, shorter than its end waits for a login.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let token = json!({"access_token": "token-2", "refresh_token": "refresh-2", "expires_in": 3600}).to_string();
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+        let _ = stream.write_all(format!("{head}\r\nContent-Length: {}\r\n\r\n{token}", token.len()).as_bytes()).await;
+        form
+    });
+    // The run waits until the endpoint is asked. Then it is over at once.
+    let (address, _requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_held_bash_sse("기다립니다", &started, &asked),
+        plain_text_sse("msg_done", "끝"),
+    ])
+    .await;
+
+    let output = Fixture::run_command(one_shot_with_full_access(&f, address), "").await;
+    server.abort();
+
+    success(&output);
+    assert!(asked.exists(), "nothing was renewed\n{}", diagnostic(&output));
+    let form = renewal.await.unwrap();
+    assert!(form.contains("refresh_token=refresh-1"), "{form}");
+    let held: Value = serde_json::from_str(&fs::read_to_string(&credentials).unwrap()).unwrap();
+    assert_eq!(held["mcp_oauth"]["srv"]["refreshToken"], "refresh-2", "{held}\n{}", diagnostic(&output));
 }
 
 async fn wait_for_idle_model_reply(

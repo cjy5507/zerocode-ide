@@ -1794,6 +1794,10 @@ static FOREGROUND_BASH_GROUPS: OnceLock<ForegroundBashGroups> = OnceLock::new();
 #[cfg(unix)]
 static ENDING: AtomicBool = AtomicBool::new(false);
 
+/// The same for a command of a conversation, a helper's included.
+#[cfg(unix)]
+static CONVERSATIONS_ENDING: AtomicBool = AtomicBool::new(false);
+
 #[cfg(unix)]
 fn foreground_bash_groups() -> &'static ForegroundBashGroups {
     FOREGROUND_BASH_GROUPS.get_or_init(|| Mutex::new(Vec::new()))
@@ -1818,7 +1822,9 @@ impl ForegroundBashGroup {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             groups.push((owner.map(ToOwned::to_owned), pid, GroupTermination::Running));
-            if ENDING.load(Ordering::Relaxed) {
+            if ENDING.load(Ordering::Relaxed)
+                || owner.is_some() && CONVERSATIONS_ENDING.load(Ordering::Relaxed)
+            {
                 let _ = end_group(pid, Group::Kill);
             }
         }
@@ -1884,6 +1890,14 @@ pub fn end_foreground_commands() {
     let _ = interrupt_foreground_bash_of(|_| true);
 }
 
+/// The same for the commands of conversations alone, where the end has begun and
+/// zo is still at work: a workflow records what its check command said.
+#[cfg(unix)]
+pub fn end_conversation_commands() {
+    CONVERSATIONS_ENDING.store(true, Ordering::Relaxed);
+    let _ = interrupt_foreground_bash_of(|owner| owner.is_some());
+}
+
 #[cfg(unix)]
 fn interrupt_foreground_bash_of(whose: impl Fn(Option<&str>) -> bool) -> usize {
     let owned: Vec<u32> = {
@@ -1896,11 +1910,17 @@ fn interrupt_foreground_bash_of(whose: impl Fn(Option<&str>) -> bool) -> usize {
             .map(|(_, pid, _)| *pid)
             .collect()
     };
-    for pid in &owned {
-        if let Some(end) = terminate_registered(*pid) {
-            std::thread::sleep(BASH_GROUP_GRACE);
-            finish_registered(*pid, &end);
-        }
+    // One grace for all of them: a window that closes a tab may end this process
+    // by force 200 ms after it has told it.
+    let told: Vec<(u32, GroupEnd)> = owned
+        .iter()
+        .filter_map(|pid| terminate_registered(*pid).map(|end| (*pid, end)))
+        .collect();
+    if !told.is_empty() {
+        std::thread::sleep(BASH_GROUP_GRACE);
+    }
+    for (pid, end) in &told {
+        finish_registered(*pid, end);
     }
     owned.len()
 }
@@ -3175,18 +3195,67 @@ mod tests {
         wait_for(Duration::from_secs(20), || (live.load() == 0).then_some(()));
     }
 
+    /// The commands of several helpers are told to end at once and share one
+    /// grace. Run in a process of its own: from then on every command in it ends
+    /// as it starts.
+    #[cfg(unix)]
+    #[test]
+    fn commands_that_end_together_share_one_grace() {
+        const COMMANDS: u32 = 10;
+        if !alone_in_its_process("commands_that_end_together_share_one_grace") {
+            return;
+        }
+        let cwd = tempfile::tempdir().unwrap();
+        let runs: Vec<_> = (0..COMMANDS)
+            .map(|index| {
+                // Deaf to SIGTERM, so each one lasts to the end of its grace.
+                let command = format!("trap '' TERM; : > ready-{index}; while :; do sleep 0.2; done");
+                let mut request = unsandboxed(&command, SPAWN_TEST_TIMEOUT_MS);
+                request.cwd = Some(cwd.path().to_path_buf());
+                std::thread::spawn(move || super::execute_bash_with_tasks(request, None, Some("a-conversation")))
+            })
+            .collect();
+        let ready = |index: u32| cwd.path().join(format!("ready-{index}")).exists();
+        wait_for(Duration::from_secs(20), || (0..COMMANDS).all(ready).then_some(()));
+
+        let began = Instant::now();
+        super::end_conversation_commands();
+        let took = began.elapsed();
+
+        for run in runs {
+            let output = run.join().unwrap().expect("bash runs");
+            assert!(output.interrupted, "{output:?}");
+        }
+        assert!(took < super::BASH_GROUP_GRACE * COMMANDS, "a grace for each command: {took:?}");
+    }
+
     /// A helper whose command ends with the process goes on to its next one,
-    /// and nobody is left to end that. Run in a process of its own: from then
-    /// on every command in it ends as it starts.
+    /// and nobody is left to end that. The check command of a workflow goes on
+    /// until zo itself leaves. Run in a process of its own: from then on every
+    /// command in it ends as it starts.
     #[cfg(unix)]
     #[test]
     fn a_command_that_starts_while_the_process_ends_is_ended_too() {
         if !alone_in_its_process("a_command_that_starts_while_the_process_ends_is_ended_too") {
             return;
         }
+        let ending_of = |command: &str, owner: Option<&str>| {
+            let request = unsandboxed(command, SPAWN_TEST_TIMEOUT_MS);
+            super::execute_bash_with_tasks(request, None, owner).expect("bash runs").return_code_interpretation
+        };
+        let cwd = tempfile::tempdir().unwrap();
+        let started = cwd.path().join("started");
+        let check = format!(": > '{}'; sleep 2", started.display());
+        let running = std::thread::spawn(move || ending_of(&check, None));
+        wait_for(Duration::from_secs(20), || started.exists().then_some(()));
+        // The file can be there a moment before the command is on the list.
+        std::thread::sleep(Duration::from_millis(200));
+        super::end_conversation_commands();
+        assert_eq!(running.join().unwrap(), None, "a check that runs goes on");
+        assert_eq!(ending_of("sleep 60", Some("a-conversation")).as_deref(), Some("signal"));
+        assert_eq!(ending_of("sleep 0.3", None), None, "a check runs to its end");
         super::end_foreground_commands();
-        let output = execute_bash(unsandboxed("sleep 60", SPAWN_TEST_TIMEOUT_MS)).expect("bash runs");
-        assert_eq!(output.return_code_interpretation.as_deref(), Some("signal"), "{output:?}");
+        assert_eq!(ending_of("sleep 60", None).as_deref(), Some("signal"));
     }
 
     /// Run `test` once more in a process of its own and hold it to that run;

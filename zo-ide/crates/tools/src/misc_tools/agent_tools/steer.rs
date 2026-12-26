@@ -260,6 +260,28 @@ mod tests {
         super::super::unregister_agent_steering(&manifest.agent_id, manifest.run_generation);
     }
 
+    /// A helper that was told to stop and is still in its last tool has a queue
+    /// that it will not read again. A message to it says so instead of counting as
+    /// delivered.
+    #[test]
+    fn a_message_to_a_helper_that_is_being_stopped_is_turned_away() {
+        let isolated = crate::misc_tools::agent_tools::tests::IsolatedStore::new("steer-stopping");
+        let manifest = isolated.running_manifest("agent-steer-stopping");
+        let (id, generation) = (manifest.agent_id.as_str(), manifest.run_generation);
+        let queue = runtime::SteeringQueue::default();
+        super::super::register_agent_steering(id.to_string(), generation, queue.clone());
+        super::super::register_agent_cancel_signal_for_tests(id, generation);
+        let before = steer_agent_with_receipt(&manifest, "look again".to_string());
+
+        assert!(super::super::abort_agent_cancel_signal(id, generation));
+        let after = steer_agent_with_receipt(&manifest, "and again".to_string());
+
+        super::super::unregister_agent_cancel_signal_for_tests(id, generation);
+        super::super::unregister_agent_steering(id, generation);
+        assert_eq!((before.receipt, after.receipt), (SteerReceipt::Queued, SteerReceipt::Rejected), "{after:?}");
+        assert_eq!(queue.lock().unwrap().as_slice(), ["look again".to_string()]);
+    }
+
     /// A pane child is reached through its channel file, and the receipt is
     /// whatever the child answered — including nobody answering.
     #[test]

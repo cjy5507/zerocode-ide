@@ -776,7 +776,7 @@ fn dispatch_workflow_family(
         ctx.active_model_pinned(),
         ctx.helper_model(),
         ctx.turn_agent_policy().and_then(|policy| policy.user_named_model),
-        &ctx.handed_on(),
+        &ctx.handed_on().without_a_stop(),
         ctx.session_id().as_deref(),
         ctx.registry_handle(),
         ctx.mcp_passthrough(),

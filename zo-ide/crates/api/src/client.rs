@@ -729,6 +729,15 @@ fn load_fresh_openai_oauth() -> Option<OpenAiOAuthTokens> {
 }
 
 fn load_openai_login() -> Result<OpenAiLogin, CredentialMiss> {
+    load_openai_login_with(|refresh_token| {
+        run_blocking(crate::providers::openai_oauth::refresh_openai_tokens(refresh_token))
+    })
+}
+
+/// [`load_openai_login`] with the request that renews an expired login given.
+fn load_openai_login_with(
+    refresh: impl FnOnce(&str) -> Result<OpenAiOAuthTokens, ApiError>,
+) -> Result<OpenAiLogin, CredentialMiss> {
     let (tokens, source) = match crate::oauth_store::load_openai_oauth_with_source() {
         Ok(Some(found)) => found,
         Ok(None) => return Err(CredentialMiss::Absent),
@@ -764,9 +773,8 @@ fn load_openai_login() -> Result<OpenAiLogin, CredentialMiss> {
             ),
         ));
     }
-    match run_blocking(crate::providers::openai_oauth::refresh_openai_tokens(
-        &refresh_token,
-    )) {
+    let _renewal = crate::oauth_store::Renewal::begin();
+    match refresh(&refresh_token) {
         Ok(mut refreshed) => {
             crate::providers::refresh_gate::record_success(&refresh_token);
             if refreshed.account_id.is_none() {
@@ -919,6 +927,37 @@ mod tests {
             Some("stale-openai-access"),
             "the request path keeps its stale token"
         );
+        drop(isolation);
+    }
+
+    /// The endpoint takes the refresh token with its answer, so a renewal is not
+    /// over, and zo does not end, before the next one is in its file.
+    #[test]
+    fn a_chatgpt_login_is_being_renewed_until_it_is_in_its_file() {
+        let _lock = crate::test_env_lock();
+        let isolation = crate::test_env::CredentialEnvIsolation::empty();
+        let _codex_home = EnvVarGuard::set("CODEX_HOME", None);
+        crate::managed_account::clear();
+        let login = |access: &str, refresh: &str, expires_at| core_types::OpenAiOAuthTokens {
+            access_token: access.to_string(),
+            refresh_token: Some(refresh.to_string()),
+            expires_at,
+            account_id: Some("acct".to_string()),
+            scopes: Vec::new(),
+        };
+        crate::oauth_store::save_openai_oauth(&login("old", "works-once", Some(1)))
+            .expect("an expired login");
+        let renewed = login("new", "the-next", None);
+
+        let left = crate::oauth_store::file_after_a_renewal(move |answered| {
+            super::load_openai_login_with(|_| {
+                answered();
+                Ok(renewed)
+            })
+            .is_ok()
+        });
+
+        assert!(left.contains("the-next"), "{left}");
         drop(isolation);
     }
 

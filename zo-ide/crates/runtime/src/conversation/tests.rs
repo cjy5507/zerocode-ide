@@ -17536,6 +17536,71 @@ fn run_turn_exits_when_abort_signal_is_set_before_next_iteration() {
     assert_eq!(error.to_string(), "agent cancelled");
 }
 
+/// A helper stopped in the middle of an answer begins no further call of it,
+/// neither one by one nor side by side. Each call still has a result, as the
+/// conversation could not go on without one.
+#[test]
+fn a_stopped_turn_begins_no_further_call_of_its_answer() {
+    const CALLS: usize = MAX_PARALLEL_SAFE_TOOL_DISPATCHES + 1;
+
+    struct ManyCalls(bool);
+    impl ApiClient for ManyCalls {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            assert!(!std::mem::replace(&mut self.0, true), "a stopped turn asked again");
+            let call = |i| AssistantEvent::ToolUse {
+                id: format!("call-{i}"),
+                name: "read_file".to_string(),
+                input: format!(r#"{{"path":"f{i}.rs"}}"#),
+            };
+            Ok((0..CALLS).map(call).chain([AssistantEvent::MessageStop]).collect())
+        }
+    }
+
+    for side_by_side in [false, true] {
+        let stop = crate::hooks::HookAbortSignal::new();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let read = {
+            let (stop, ran) = (stop.clone(), Arc::clone(&ran));
+            move || {
+                ran.fetch_add(1, Ordering::SeqCst);
+                stop.abort();
+                Ok::<_, ToolError>("read".to_string())
+            }
+        };
+        let one_by_one = read.clone();
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ManyCalls(false),
+            StaticToolExecutor::new().register("read_file", move |_| one_by_one()),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_hook_abort_signal(stop);
+        if side_by_side {
+            runtime.set_concurrent_dispatch(Arc::new(move |_, _| read()));
+        }
+
+        let error = runtime.run_turn("read them all", None).expect_err("the turn was stopped");
+
+        assert_eq!(error.to_string(), "agent cancelled");
+        let ran = ran.load(Ordering::SeqCst);
+        let at_once = if side_by_side { MAX_PARALLEL_SAFE_TOOL_DISPATCHES } else { 1 };
+        assert!((1..=at_once).contains(&ran), "{ran} calls ran, side by side: {side_by_side}");
+        let results: Vec<&String> = runtime
+            .session()
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { output, .. } => Some(output),
+                _ => None,
+            })
+            .collect();
+        let kept_back = results.iter().filter(|output| output.contains("stopped before this call ran")).count();
+        assert_eq!((results.len(), kept_back), (CALLS, CALLS - ran), "side by side: {side_by_side}");
+    }
+}
+
 #[test]
 fn run_turn_preserves_work_when_max_tool_calls_is_exceeded() {
     // The tool-call budget stops the turn before the over-budget batch is

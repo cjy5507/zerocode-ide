@@ -10887,8 +10887,10 @@ impl TerminationSignals {
                     _ = signals.terminate.recv() => {}
                     _ = signals.hangup.recv() => {}
                 }
-                // The turn and session hooks may still take time to finish.
+                // The turn and session hooks may still take time to finish, and
+                // the window ends the tab by force before that.
                 runtime::end_terminal_background_groups();
+                runtime::end_conversation_commands();
             }
             _ => std::future::pending::<()>().await,
         }

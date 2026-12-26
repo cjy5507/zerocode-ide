@@ -74,8 +74,8 @@ pub enum ToolTextKind {
     Failure,
     Declined,
     /// The call was refused before it ran: a permission rule or mode, a
-    /// hook, a refused or expired approval, a repetition stop, or input that
-    /// was not a JSON object.
+    /// hook, a refused or expired approval, a repetition stop, the turn's
+    /// stop, or input that was not a JSON object.
     NotRun,
 }
 

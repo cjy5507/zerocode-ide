@@ -3058,6 +3058,7 @@ where
                         let next = std::sync::atomic::AtomicUsize::new(0);
                         let epoch = self.tool_cancel_signal.epoch();
                         let signal = self.tool_cancel_signal.clone();
+                        let stop = self.hook_abort_signal.clone();
                         let (sender, receiver) = std::sync::mpsc::sync_channel(MAX_PARALLEL_SAFE_TOOL_DISPATCHES);
                         std::thread::scope(|scope| {
                             for _ in 0..wave.len().min(MAX_PARALLEL_SAFE_TOOL_DISPATCHES) {
@@ -3067,7 +3068,10 @@ where
                                 let sender = sender.clone();
                                 let dispatch = Arc::clone(&dispatch);
                                 let signal = signal.clone();
+                                let stop = &stop;
                                 let _ = scope.spawn(move || loop {
+                                    // The serial pass below answers the calls a stop kept back.
+                                    if stop.is_aborted() { break; }
                                     let position = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                     let Some(&idx) = wave.get(position) else { break; };
                                     let prepared = &prepared[idx];
@@ -3091,11 +3095,18 @@ where
                 }
                 let mut result_message = match &p.permission_outcome {
                     PermissionOutcome::Allow => {
-                        let synthetic_output = self.tool_repetition_preflight(
-                            &p.tool_name,
-                            p.effective_input.as_ref(),
-                            &mut batch_hard_stops,
-                        );
+                        // A turn stopped in the middle of its answer begins no
+                        // further call of it. The next look ends the turn.
+                        let stopped = self.hook_abort_signal.is_aborted() && !precomputed.contains_key(&idx);
+                        let synthetic_output = if stopped {
+                            Some(("the turn stopped before this call ran".to_string(), false))
+                        } else {
+                            self.tool_repetition_preflight(
+                                &p.tool_name,
+                                p.effective_input.as_ref(),
+                                &mut batch_hard_stops,
+                            )
+                        };
                         if let Some((output, terminates)) = synthetic_output {
                             if terminates {
                                 self.tool_loop_break_requested = true;

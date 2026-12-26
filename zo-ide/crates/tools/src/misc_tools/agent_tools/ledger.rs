@@ -924,6 +924,12 @@ fn watch_within(client: &Client, seat: &Seat, job: &AgentJob, unreadable_bound: 
         let ended = if job.cancel_signal.is_aborted() { Some(("stopped", "parent cancelled the ledger worker")) }
             else if job.time_budget.is_some_and(|budget| began.elapsed() >= budget) { Some(("failed", "ledger worker timed out")) } else { None };
         if let Some((status, reason)) = ended {
+            // What the worker reported before this look is taken: then it is done, and nobody stopped it.
+            next_probe = began;
+            if let Ok((Some(completion), _)) = collect_report(client, seat, job, acted_lock, &mut next_probe) {
+                notify(job, completion);
+                return;
+            }
             let failure = stop(client, seat, reason).err().map_or_else(|| reason.to_owned(), |e| format!("{reason}; worker-stop failed: {e}"));
             fail(job, status, &failure);
             return;

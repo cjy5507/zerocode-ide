@@ -1096,11 +1096,11 @@ impl ApiClient for ProviderRuntimeClient {
 }
 
 impl ProviderRuntimeClient {
-    /// One request, given up at `deadline` when it has one (`Ok(None)` then).
-    /// The deadline spans the whole request — the rate-limit cool-downs, the
-    /// retries and the stream — and is checked whenever the request awaits; a
-    /// wait for an API slot blocks its thread, so it is cut only once the slot
-    /// comes (t-69472).
+    /// One request, given up at `deadline` when it has one (`Ok(None)` then),
+    /// and when the helper is stopped. Both span the whole request — the
+    /// rate-limit cool-downs, the retries and the stream — and are checked
+    /// whenever the request awaits; a wait for an API slot blocks its thread, so
+    /// it is cut only once the slot comes (t-69472).
     // A cohesive async streaming + rate-limit-retry state machine: the
     // `'retry` loop shares `rl_attempts`/`permit` across three failure points
     // (stream open, mid-stream, non-stream fallback), so splitting it would
@@ -1235,6 +1235,7 @@ impl ProviderRuntimeClient {
         // Cloned out so the async block below can borrow `self` mutably (the
         // 401 recovery swaps the client's auth in place).
         let handle = self.handle.clone();
+        let cancel = self.cancel_signal.clone();
         // Owned clone so the live-activity stamps below never borrow `self`.
         let manifest_path = self.manifest_path.clone();
         let mut tail = TailFlusher::new(manifest_path.clone());
@@ -1373,6 +1374,10 @@ impl ProviderRuntimeClient {
                 // released (Drop) before any cool-down re-wait so a parked agent
                 // never holds a slot hostage.
                 let permit = self.governor().acquire(self.api_concurrency);
+                // The wait for a slot hears no stop, so it is asked here.
+                if self.is_cancelled() {
+                    return Err(RuntimeError::new("agent cancelled"));
+                }
                 // Request is about to open: the model is now genuinely working.
                 // The first streamed-text flush (or tool start) clears this.
                 stamp_phase(manifest_path.as_deref(), Some("thinking"));
@@ -1868,15 +1873,31 @@ impl ProviderRuntimeClient {
                 return Ok(events);
             }
         };
+        // Dropping the request at its deadline or at the helper's stop closes its
+        // connection; the guards it holds settle as on any other early end. A
+        // provider that answers nothing would hold a stopped helper otherwise,
+        // and the run that waits for it. Boxed, as the block around it holds it twice.
+        let request_done = Box::pin(request_done);
+        let request_done = async {
+            tokio::select! {
+                biased;
+                done = request_done => done,
+                () = stopped(cancel.as_ref()) => Err(RuntimeError::new("agent cancelled")),
+            }
+        };
         match deadline {
             None => handle.block_on(request_done).map(Some),
-            // Dropping the request at its deadline closes its connection; the
-            // guards it holds settle as on any other early end.
             Some(deadline) => handle
                 .block_on(async { tokio::time::timeout(deadline, request_done).await })
                 .map_or(Ok(None), |done| done.map(Some)),
         }
     }
+}
+
+/// Over once `cancel` is raised; never without one.
+async fn stopped(cancel: Option<&runtime::HookAbortSignal>) {
+    let flag = cancel.map(runtime::HookAbortSignal::flag);
+    while sleep_cancellable(std::time::Duration::from_secs(3_600), flag).await {}
 }
 
 /// Terminal give-up predicate. `true` once the agent sits on a tier with no
@@ -2345,14 +2366,16 @@ mod tests {
     }
 
     /// A helper's client pointed at `base_url` on `driver`, with a synthetic
-    /// key and no tools — nothing of a person's login or network.
+    /// key and no tools — nothing of a person's login or network. It sends a
+    /// request whose connection is lost once, and no second time.
     fn agent_at(base_url: &str, driver: &tokio::runtime::Runtime) -> super::ProviderRuntimeClient {
         super::ProviderRuntimeClient::for_tests(
             api::ProviderClient::Anthropic(
                 api::AnthropicClient::from_auth(api::AuthSource::ApiKey(
                     "synthetic-key".to_string(),
                 ))
-                .with_base_url(base_url),
+                .with_base_url(base_url)
+                .with_retry_policy(0, Duration::ZERO, Duration::ZERO),
             ),
             "claude-opus-5-5",
             std::collections::BTreeSet::new(),
@@ -2468,6 +2491,96 @@ mod tests {
         let error = answer.expect_err("nobody answered").to_string();
         assert!(said, "the helper did not wait for the network: {error}");
         assert!(error.contains("agent cancelled"), "{error}");
+    }
+
+    /// A helper cancelled while it waits for a slot opens no request when the
+    /// slot comes. The provider is a local port that never answers.
+    #[test]
+    fn a_helper_cancelled_in_its_wait_for_a_slot_opens_no_request() {
+        use runtime::ApiClient as _;
+
+        let _env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _quota = crate::tests::isolated_quota();
+        let (dir, manifest_path) = temp_tail_manifest("slot");
+        let provider = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let base_url = format!("http://{}", provider.local_addr().expect("its address"));
+        let driver = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let cancel = runtime::HookAbortSignal::new();
+        let mut agent = agent_at(&base_url, &driver).with_manifest_path(manifest_path.clone());
+        agent.cancel_signal = Some(cancel.clone());
+        agent.api_concurrency = Some(1);
+        let slot = agent.governor().acquire(agent.api_concurrency);
+        let request = std::thread::spawn(move || agent.stream_within(one_question(), Duration::from_secs(5)));
+        let asked = std::time::Instant::now();
+        let mut waits = false;
+        while !waits && asked.elapsed() < Duration::from_secs(20) {
+            waits = std::fs::read_to_string(&manifest_path)
+                .is_ok_and(|record| record.contains("waiting for api slot"));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel.abort();
+        drop(slot);
+        let answer = request.join().expect("the request ends");
+        let record = std::fs::read_to_string(&manifest_path).expect("the helper's record");
+        let _ = std::fs::remove_dir_all(dir);
+
+        assert!(waits, "the helper did not wait for a slot: {answer:?}");
+        let error = answer.expect_err("nobody answered").to_string();
+        assert!(error.contains("agent cancelled"), "{error}");
+        // The record names what comes next before it begins.
+        assert!(record.contains("waiting for api slot"), "a cancelled helper went on to its request: {record}");
+    }
+
+    /// A stopped helper leaves a request that gets no answer, with a deadline and
+    /// without one. The provider is a local port that takes a request and never
+    /// answers.
+    #[test]
+    fn a_stopped_helper_leaves_a_request_that_gets_no_answer() {
+        use runtime::ApiClient as _;
+
+        let _env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _quota = crate::tests::isolated_quota();
+        let provider = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+        provider.set_nonblocking(true).expect("a port that is asked, not waited on");
+        let base_url = format!("http://{}", provider.local_addr().expect("its address"));
+        let driver = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        for deadline in [None, Some(Duration::from_secs(60))] {
+            let cancel = runtime::HookAbortSignal::new();
+            let mut agent = agent_at(&base_url, &driver);
+            agent.cancel_signal = Some(cancel.clone());
+            let request = std::thread::spawn(move || match deadline {
+                None => agent.stream(one_question()).map(Some),
+                Some(deadline) => agent.stream_within(one_question(), deadline),
+            });
+            let connection = loop {
+                if let Ok((connection, _)) = provider.accept() {
+                    break connection;
+                }
+                assert!(!request.is_finished(), "no request was opened");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            cancel.abort();
+            let stopped = std::time::Instant::now();
+            while !request.is_finished() && stopped.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let left = request.is_finished();
+            // Lets a helper that waits on go, so that the test fails and does not hang.
+            drop(connection);
+            let answer = request.join().expect("the request ends");
+
+            assert!(left, "the stopped helper waited on, deadline {deadline:?}: {answer:?}");
+            let error = answer.expect_err("nobody answered").to_string();
+            assert!(error.contains("agent cancelled"), "{error}");
+        }
     }
 
     /// Behind a proxy a helper takes a lost connection as any other failure, as

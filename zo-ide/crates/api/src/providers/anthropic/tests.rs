@@ -373,6 +373,33 @@ fn zo_keeps_the_mark_on_the_login_it_minted() {
     assert!(!minted, "an entry saved without the mark read as zo's own");
 }
 
+/// The endpoint takes the refresh token with its answer, so a renewal is not over,
+/// and zo does not end, before the next one is in its file.
+#[test]
+fn a_claude_login_of_zo_is_being_renewed_until_it_is_in_its_file() {
+    let _guard = env_lock();
+    let _isolation = crate::test_env::CredentialEnvIsolation::empty();
+    let config = sample_oauth_config("https://console.test/oauth/token".to_string());
+    let login = |access: &str, refresh: &str, expires_at| OAuthTokenSet {
+        access_token: access.to_string(),
+        refresh_token: Some(refresh.to_string()),
+        expires_at: Some(expires_at),
+        scopes: vec!["user:inference".to_string()],
+    };
+    let expired = login("old", "works-once", 1);
+    let renewed = login("new", "the-next", now_unix_timestamp() + 3_600);
+
+    let left = crate::oauth_store::file_after_a_renewal(move |answered| {
+        resolve_saved_oauth_token_set_with(&config, expired, true, |_config, _request| {
+            answered();
+            Ok(renewed)
+        })
+        .is_ok()
+    });
+
+    assert!(left.contains("the-next"), "{left}");
+}
+
 /// Every zo process shares the saved-login file, so a refused refresh can be a
 /// race another zo process won a moment ago, saving the next branch. The
 /// loser reads the file again and takes that copy once instead of dropping the

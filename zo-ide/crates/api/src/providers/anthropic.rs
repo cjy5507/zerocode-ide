@@ -2499,6 +2499,7 @@ where
         return Err(saved_refresh_unavailable(block));
     }
     let requested_scopes = std::mem::take(&mut token_set.scopes);
+    let _renewal = crate::oauth_store::Renewal::begin();
     let refreshed = match refresh(
         config,
         OAuthRefreshRequest::from_config(
