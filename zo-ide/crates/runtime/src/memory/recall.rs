@@ -4311,9 +4311,10 @@ mod tests {
     }
 
     /// A linked worktree reads and writes the notes of the checkout it was cut
-    /// from, also when that is opened through a link. What an earlier zo kept
+    /// from, also when either is opened through a link. What an earlier zo kept
     /// under the worktree itself is still read there, and a shared note of the
-    /// same name wins over it.
+    /// same name wins over it. A folder outside git has one place as well, and
+    /// what stands under the name of a link to it is still read there.
     #[test]
     fn a_worktree_shares_the_notes_of_the_checkout_it_was_cut_from() {
         let _lock = crate::test_env_lock();
@@ -4345,12 +4346,45 @@ mod tests {
                 notes.iter().map(|(slug, summary)| ((*slug).to_string(), (*summary).to_string())).collect::<Vec<_>>()
             };
             assert_eq!(read(&repo), told(&[("both", "new"), ("main", "of the checkout")]));
+            assert_eq!(read(&repo.join(".")), read(&repo), "as `--cwd .` spells it");
             assert_eq!(read(&nested), told(&[("both", "new"), ("kept", "of the worktree"), ("main", "of the checkout")]));
             #[cfg(unix)]
             {
-                let link = root.join("link");
-                std::os::unix::fs::symlink(&repo, &link).expect("a link to the checkout");
-                assert_eq!(read(&link), read(&repo));
+                let linked = |folder: &Path, name: &str| {
+                    let link = root.join(name);
+                    std::os::unix::fs::symlink(folder, &link).expect("a link to the folder");
+                    link
+                };
+                assert_eq!(read(&linked(&repo, "to-the-checkout")), read(&repo));
+                assert_eq!(read(&linked(&worktree, "to-the-worktree")), read(&worktree));
+                // A link that stands in the checkout and leads into the
+                // worktree: the checkout is its first place and its last.
+                let inside = linked(&nested, "alpha-repo/to-the-worktree");
+                assert_eq!(read(&inside), read(&nested));
+                let places: Vec<_> = crate::memory::paths::global_memory_read_roots(&inside).into_iter().map(|root| root.dir).collect();
+                assert_eq!(places.iter().collect::<std::collections::BTreeSet<_>>().len(), places.len(), "each is read once: {places:?}");
+                let plain = root.join("plain");
+                fs::create_dir_all(&plain).expect("a folder outside git");
+                let link = linked(&plain, "to-the-folder");
+                note(&plain, "one", "by its own path");
+                note(&link, "two", "through the link");
+                let own = config_home.join("projects").join(crate::project_slug(&link)).join("memory.local");
+                fs::create_dir_all(&own).expect("the link's own store");
+                fs::write(own.join("MEMORY.md"), "- [old](old.md) — of the link\n").expect("own index");
+                assert_eq!(read(&plain), told(&[("one", "by its own path"), ("two", "through the link")]));
+                assert_eq!(read(&link), told(&[("old", "of the link"), ("one", "by its own path"), ("two", "through the link")]));
+                // A link to a folder of a submodule: its root is found from
+                // where the link leads, not from where the link stands.
+                let submodule = root.join("super").join("sub");
+                let inner = submodule.join("inner");
+                fs::create_dir_all(&inner).expect("a folder of a submodule");
+                fs::create_dir_all(root.join("super").join(".git").join("modules").join("sub")).expect("its git folder");
+                fs::write(submodule.join(".git"), "gitdir: ../.git/modules/sub\n").expect("its git file");
+                note(&inner, "part", "of the submodule");
+                let link = linked(&inner, "to-the-part");
+                note(&link, "whole", "through the link");
+                assert_eq!(read(&link), told(&[("part", "of the submodule"), ("whole", "through the link")]));
+                assert_eq!(read(&submodule), read(&link));
             }
         });
     }
