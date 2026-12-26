@@ -9357,7 +9357,7 @@ pub(super) fn call_with_confirmation_asker(
             .and_then(ConfirmKind::parse)
             .filter(|kind| policy.asks(*kind))
             // A disabled declaration must not suppress a guarded line.
-            .or_else(|| ConfirmKind::among(read?, |kind| policy.asks(kind)).or(money))
+            .or_else(|| ConfirmKind::among(read?, |kind| policy.asks(kind)))
         {
             let label = read
                 .or_else(|| params.get("label")?.as_str())

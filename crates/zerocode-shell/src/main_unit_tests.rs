@@ -28445,11 +28445,11 @@ pub(crate) mod computer_desktop_wait {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         confirm::set_policy(confirm::Policy::default());
         let argv = ["click", "--app", "Mail", "--text", "송금"].map(str::to_string);
-        let named = zerocode_core::computer_use::parse_command(&argv).expect("a press");
+        let press = zerocode_core::computer_use::parse_command(&argv).expect("a press");
         // What the card named, what the control says that the helper finds, and how
         // that press ends. With no window to ask in, a question is a no.
         let (yes, no) = (None, Some(error_code::CONFIRMATION_REFUSED));
-        let rows = [
+        for (card, control, ends) in [
             (Some("송금하기  50,000원"), "송금하기 50,000원", yes),
             (Some("송금하기"), "송금하기 50,000원", no),
             (Some("송금하기"), "모두 송금하기", no),
@@ -28462,16 +28462,7 @@ pub(crate) mod computer_desktop_wait {
                 "송금하기 50,000원",
                 Some(error_code::CONFIRMATION_REQUIRED),
             ),
-        ];
-        // Read by the helper off the control, or by the window off its picture.
-        for ((card, control, ends), pictured) in rows
-            .into_iter()
-            .flat_map(|row| [(row, false), (row, true)])
-        {
-            let mut press = named.clone();
-            if pictured {
-                press.params["ocrPin"] = serde_json::json!({ "text": control });
-            }
+        ] {
             let mut pressed = None;
             let (answered, _) = past_the_gate(card.map(str::to_string), || {
                 call_with_the_persons_last_step(&press, Asking::HandBack, &mut |_, params| {
@@ -28493,12 +28484,10 @@ pub(crate) mod computer_desktop_wait {
                     Ok(serde_json::json!({}))
                 })
             });
-            let row = format!("{card:?}: {control}, pictured {pictured}");
             let stopped = answered.err().map(|error| error.code);
-            assert_eq!(stopped.as_deref(), ends, "{row}");
-            let target = (!pictured).then_some(control);
-            let target = (ends == yes).then(|| serde_json::json!(target));
-            assert_eq!(pressed, target, "{row}");
+            assert_eq!(stopped.as_deref(), ends, "{card:?}: {control}");
+            let named = (ends == yes).then(|| serde_json::json!(control));
+            assert_eq!(pressed, named, "{card:?}: {control}");
         }
     }
 

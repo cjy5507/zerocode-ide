@@ -778,12 +778,12 @@ fn bind_money(spec: &mut FlowSpec, text: &str) -> Result<(), String> {
         )
     })?;
     let RecipeLine { tool, argv, .. } = &lines[money.step - 1];
-    let named = argv
-        .iter()
-        .any(|word| word == "--text" || word == "--label");
+    let has = |flag: &str| argv.iter().any(|word| word == flag);
+    // A line read off a picture need not be what the button under it says.
+    let named = (has("--text") || has("--label")) && !has("--ocr");
     if argv.first().is_none_or(|verb| verb != "click") || !(named || *tool == RecipeTool::Browser) {
         return Err(format!(
-            "step {} is marked `{RECIPE_MARK_MONEY}` and is no click on a button it names: the person allows one press on a card that names it, so the money step is a `click` in a page, or a `click` with --text or --label in an app",
+            "step {} is marked `{RECIPE_MARK_MONEY}` and is no click on a button it names: the person allows one press on a card that names it, so the money step is a `click` in a page, or a `click` with --text or --label and without --ocr in an app",
             money.step
         ));
     }
@@ -1820,6 +1820,7 @@ mod tests {
             "zerocode-browser press browser-1 enter",
             "zerocode-browser goto browser-1 https://bank.example/send",
             "zerocode-computer click --app Bank --x 1 --y 1",
+            "zerocode-computer click --app Bank --ocr --text 보내기 --foreground",
             "zerocode-computer press-key --app Bank --key Return",
             "zerocode-computer type-text --app Bank --text 4821",
         ] {
