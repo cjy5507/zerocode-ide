@@ -5041,6 +5041,61 @@ async fn e2e_esc_on_a_blocking_agent_call_keeps_the_helper_working_and_its_resul
     );
 }
 
+/// Esc on the helpers a skill brought. They do what the conversation would have
+/// done itself, so the one key ends all six, and none of their results opens a
+/// turn later. Any other helper goes on: the test above.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_esc_ends_every_helper_a_skill_brought_and_no_result_opens_a_turn() {
+    let plan = e2e::measure::Plan {
+        children: 6,
+        child_kind: "errand",
+        child_sleep_secs: 20,
+        ..e2e::measure::Plan::default()
+    };
+    let layout = Layout::new();
+    let skill = layout.cwd.join(".zo/skills/errands");
+    fs::create_dir_all(&skill).expect("the skill's folder");
+    for (file, text) in [
+        ("SKILL.md", "---\nname: errands\ndescription: Errands\n---\nRun them.\n"),
+        ("errand.agent.md", "---\ndescription: One errand\ntools: Bash\n---\nRun it.\n"),
+    ] {
+        fs::write(skill.join(file), text).expect("the skill");
+    }
+    let service = e2e::measure::MeasureService::start(plan)
+        .await
+        .expect("start the errands' provider");
+    let mut run = pty(&layout, service.base_url(), &interactive_args());
+    let ready = run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"R23_SPAWN delegate the errands\r").expect("send the errands");
+    let asked = Instant::now();
+    while helper_requests(&service.recorded().await, "R23_SLEEP") < plan.children {
+        assert!(asked.elapsed() < TEST_TIMEOUT, "the six helpers never worked at once");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    run.send(b"\x1b").expect("Esc while they work");
+    let stopped = run.wait_for_after("interrupted", ready, TEST_TIMEOUT);
+    // Esc ends the command each was in, so one that went on would ask at once.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    run.send(b"what now?\r").expect("the person's next words");
+    run.wait_for_after(e2e::measure::TURN_SETTLED, stopped, TEST_TIMEOUT);
+    let recorded = service.recorded().await;
+    let _ = run.finish();
+
+    assert_eq!(helper_requests(&recorded, "R23_SLEEP"), plan.children, "a helper went on after Esc");
+    let conversation = recorded
+        .iter()
+        .rev()
+        .find(|row| !row.opens_with("R23_SLEEP"))
+        .map(e2e::measure::Recorded::messages_json)
+        .expect("the conversation asked");
+    assert!(conversation.contains("what now?"), "{conversation}");
+    assert!(
+        !conversation.contains(e2e::measure::HELPER_NOTICE_HEAD),
+        "a helper's result opened a turn of its own: {conversation}"
+    );
+}
+
 /// The channel method the window stops ONE helper by id with (t-16031), as zo's
 /// catalog row spells it (`AgentVoice::helper_stop`).
 const HELPER_STOP: &str = "helper.stop";

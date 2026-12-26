@@ -1172,6 +1172,11 @@ pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<Strin
         })
 }
 
+/// Whether the agent a launch names is a helper a skill brings.
+fn is_of_a_skill(input: &AgentInput) -> bool {
+    input.subagent_type.as_deref().and_then(load_custom_agent).is_some_and(|agent| agent.of_a_skill)
+}
+
 /// Start one sub-agent, in whichever world this launch runs them.
 ///
 /// THE one place the two executors are chosen between. Both build the same
@@ -1192,9 +1197,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
         || input.launch.effort.is_some() || input.launch.worktree.is_some() {
         return Err(ledger::unavailable_launch());
     }
-    let of_a_skill =
-        input.subagent_type.as_deref().and_then(load_custom_agent).is_some_and(|agent| agent.of_a_skill);
-    match runtime::subagent_panes::mode(of_a_skill) {
+    match runtime::subagent_panes::mode(is_of_a_skill(&input)) {
         runtime::subagent_panes::SubagentMode::Panes => {
             execute_agent_with_spawn_and_parent_model_and_hooks(
                 input,
@@ -1222,17 +1225,26 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
 /// polling multiplied foreground provider requests and, sharing the
 /// sub-agent's account quota, tripped the rate limit even though Claude Code
 /// runs the same work fine.
+///
+/// At `turn_stop` the call lets go of its helper, which goes on. The helper of a
+/// skill does what the turn itself would have done: it ends with the turn, and
+/// the call waits for that.
 pub(crate) fn execute_agent_blocking(
     input: AgentInput,
     parent_model: Option<&str>,
     handed_on: Option<&HandedOn>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<(AgentOutput, Option<AgentCompletion>), ToolError> {
-    let manifest = execute_agent_with_parent_model_and_hooks(input, parent_model, handed_on)?;
+    let ends_with = turn_stop.filter(|_| is_of_a_skill(&input));
+    let lets_go_at = turn_stop.filter(|_| ends_with.is_none());
+    let ending = ends_with
+        .map(|stop| HandedOn { ends_with: Some(stop.clone()), ..handed_on.cloned().unwrap_or_default() });
+    let manifest =
+        execute_agent_with_parent_model_and_hooks(input, parent_model, ending.as_ref().or(handed_on))?;
     let completion = wait_for_blocking_agent(
         &manifest.agent_id,
         super::SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
-        turn_stop,
+        lets_go_at,
     );
     Ok((manifest, completion))
 }

@@ -157,6 +157,8 @@ pub struct Plan {
     pub tools: usize,
     /// `Agent` calls emitted in ONE assistant message for an `R23_SPAWN` turn.
     pub children: usize,
+    /// The `subagent_type` those calls name.
+    pub child_kind: &'static str,
     /// Distinct lines a `R23_BIG` tool result carries. Distinct, because the
     /// context compressor collapses repeated runs — an 8k blob of the same
     /// line would arrive as three lines and the session would never grow.
@@ -187,6 +189,7 @@ impl Default for Plan {
         Self {
             tools: 8,
             children: 3,
+            child_kind: "general-purpose",
             payload_lines: 90,
             child_sleep_secs: 3,
             background: false,
@@ -886,6 +889,7 @@ fn tools_sse(tools: usize, input_tokens: u32) -> String {
 fn spawn_sse(plan: Plan, input_tokens: u32) -> String {
     let Plan {
         children,
+        child_kind,
         child_sleep_secs: sleep_secs,
         background,
         ..
@@ -898,7 +902,7 @@ fn spawn_sse(plan: Plan, input_tokens: u32) -> String {
             &format!("toolu_r23_child_{index}"),
             "Agent",
             &format!(
-                r#"{{"description":"r23 child {index}","subagent_type":"general-purpose","background":{background},"prompt":"R23_SLEEP for {sleep_secs} seconds and report"}}"#
+                r#"{{"description":"r23 child {index}","subagent_type":"{child_kind}","background":{background},"prompt":"R23_SLEEP for {sleep_secs} seconds and report"}}"#
             ),
         );
     }
