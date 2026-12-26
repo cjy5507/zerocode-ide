@@ -89,6 +89,20 @@ final class PressCertaintyTests: XCTestCase {
         }
     }
 
+    /// A button may keep its name while what is written on it becomes a payment
+    /// on the way there, or another price than the one the person allowed. What
+    /// changes otherwise, as the hour in a row of a list does, is pressed.
+    func testWordsThatBecameAPaymentOnTheWayAreNotPressed() throws {
+        let guards = ["payment": ["pay"]]
+        try PressCertainty.requireWords("Ann\n3 min ago", read: "Ann\n2 min ago", guards: guards)
+        try PressCertainty.requireWords("$9\nPay", read: "$9\nPay", guards: nil)
+        for (now, read, guards) in [("$9\nPay", "$9\nContinue", guards), ("$99\nPay", "$9\nPay", nil)] as [(String, String, [String: [String]]?)] {
+            XCTAssertThrowsError(try PressCertainty.requireWords(now, read: read, guards: guards), now) {
+                XCTAssertEqual($0 as? PressCertainty.Refusal, .targetChanged)
+            }
+        }
+    }
+
     func testDisappearedApprovedItemCannotSendWindowKey() throws {
         let allowed = target(item: 30)
         let road = MenuShortcut.road(chord: "cmd+t", shortcut: shortcut, behind: { true },

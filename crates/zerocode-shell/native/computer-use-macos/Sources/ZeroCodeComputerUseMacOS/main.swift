@@ -168,6 +168,9 @@ final class RequestContext {
     var sent = false
     var checkedPress: PressCertainty.Target<AXUIElement>?
     var checkedSecondaryAction: String?
+    /// All that the control to press said as it was asked about, and the words it
+    /// is asked about by: nil once the person allowed it (`requireWords`).
+    var pressedWords: String?, guards: [String: [String]]? = [:]
     /// The agent the window says this request is for: whose pointer it draws.
     var agent: String?
     /// Whether the person's setting lets this request borrow the shared desktop
@@ -1084,6 +1087,7 @@ final class Provider {
             return item
         }
         let context = RequestContext.current
+        context.guards = params["pressApproval"] == nil ? confirmGuardWords(params["confirmGuard"]) ?? [:] : nil
         // Read a confirmation label only on the window the OCR read saw.
         if method == "mouseClick", let target = context.ocrWindow {
             try requireOCRWindow(target, params: params, checkContent: true)
@@ -3331,6 +3335,10 @@ final class Provider {
                     app.pressTarget(window: snapshot.axWindow, item: item, defaultButton: face.defaultButton, label: $0)
                 }
                 try PressCertainty.requireTarget(checked, actual: actual, same: { CFEqual($0, $1) })
+                // Its name may leave out the "Pay" that has come to be written on it.
+                if let read = RequestContext.current.pressedWords {
+                    try PressCertainty.requireWords(pressWords(item, shown: face.label), read: read, guards: RequestContext.current.guards)
+                }
             }
             if action != "AXCancel" {
                 try PressCertainty.requireEnabled(
@@ -11641,6 +11649,7 @@ extension Provider {
         }
         func words(_ element: AXUIElement, shown: String?) -> String? {
             let own = pressWords(element, shown: shown)
+            RequestContext.current.pressedWords = own
             return plain || own == shown ? own : [shown, own].compactMap { $0 }.joined(separator: "\n")
         }
         // Where accessibility names neither a word nor a control - a mirrored
@@ -11697,7 +11706,9 @@ extension Provider {
                 RequestContext.current.checkedSecondaryAction = action
             }
             // A press by its action's name is asked about as a click there is.
-            return ["AXPress", "AXOpen"].contains(action) ? pressWords(found.element, shown: face.label) : face.label
+            guard ["AXPress", "AXOpen"].contains(action) else { return face.label }
+            RequestContext.current.pressedWords = pressWords(found.element, shown: face.label)
+            return RequestContext.current.pressedWords
         case "click":
             let snapshot = try loadSnapshot()
             if let index = try optionalInteger(params, "elementIndex") {

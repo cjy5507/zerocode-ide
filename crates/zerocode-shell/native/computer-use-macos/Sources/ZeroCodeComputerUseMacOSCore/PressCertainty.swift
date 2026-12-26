@@ -69,6 +69,15 @@ public enum PressCertainty {
         guard expected.matches(actual, same: same) else { throw Refusal.targetChanged }
     }
 
+    /// All that a control says (`now`) may be another thing than it was as it was
+    /// `read`: a clock, a row that fills as it scrolls in. What the person allowed
+    /// - `guards` is nil - says the same still, and anything else nothing by now
+    /// that they would have been asked about.
+    public static func requireWords(_ now: String?, read: String, guards: [String: [String]]?) throws {
+        if now == read { return }
+        guard let guards, confirmKind(of: now, words: guards) == nil else { throw Refusal.targetChanged }
+    }
+
     public static func requireCompleteSearch(_ finished: Bool) throws {
         guard finished else { throw Refusal.searchUnfinished }
     }
