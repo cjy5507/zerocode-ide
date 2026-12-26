@@ -396,6 +396,14 @@ impl MoneyGate {
                 txn.txn
             ),
         })?;
+        // The document's ledger says what moved. A rehearsal moves nothing: its
+        // ledger is its own, in the folder it leaves.
+        let document = Path::new(run.file);
+        let rehearsed = run.command.params.get("arena").and(run.evidence_dir);
+        let ledger = match rehearsed.zip(document.file_name()) {
+            Some((dir, name)) => Ledger::beside(&dir.join(name)),
+            None => Ledger::beside(document),
+        };
         Ok(Self {
             policy: spec.policy,
             step: money.step,
@@ -408,7 +416,7 @@ impl MoneyGate {
                 .to_string(),
             txn,
             by,
-            ledger: Ledger::beside(Path::new(run.file)),
+            ledger,
             evidence: run.evidence_dir.map(|dir| dir.display().to_string()),
             unread: Vec::new(),
             acting: Cell::new(None),
@@ -4396,6 +4404,40 @@ mod tests {
             ledger.iter().map(|row| row.state).collect::<Vec<_>>(),
             [State::Confirmed, State::Acting, State::Acted]
         );
+    }
+
+    /// What moved stands in the document's ledger, and a rehearsal over a
+    /// recorded folder moves nothing: it keeps a ledger in its own folder, so
+    /// neither spends a transaction of the other.
+    #[test]
+    fn a_rehearsal_spends_no_transaction_of_the_documents() {
+        let recipes = tempfile::tempdir().unwrap();
+        let file = recipes.path().join("pay.md").display().to_string();
+        let text = money_doc(&money_flow(Policy::Guarded, Confirm::Person));
+        let bench = Bench::new().showing(&[("browser-1", "https://stg.example/pay")]);
+        let rehearsed: &[&str] = &["--arena", "/recorded"];
+        for (extra, lines) in [(rehearsed, 0), (&[], 3), (rehearsed, 3)] {
+            let confirmed: &[&str] = &["--params", PARAMS, "--confirm", "TXN-1"];
+            let given = bench::command(&[confirmed, extra].concat());
+            let own = tempfile::tempdir().unwrap();
+            let bank = Bank::new(recipes.path(), true, true);
+            let report = run(
+                &pay(&given, &text, &file, own.path()),
+                |_, argv, _| bank.road(argv),
+                |_, _, _| {},
+                |_| {},
+                bench.desk(false, None),
+                || true,
+            )
+            .expect("walked");
+            assert_eq!(report["money"]["state"], "acted", "{report}");
+            assert_eq!(bank.ledger_lines().len(), lines, "{report}");
+            assert_eq!(
+                own.path().join(bank.ledger.file_name().unwrap()).exists(),
+                !extra.is_empty(),
+                "{report}"
+            );
+        }
     }
 
     /// Whatever stops a walk at its money step or behind it, a transaction

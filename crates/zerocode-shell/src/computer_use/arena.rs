@@ -8,9 +8,10 @@
 //! (`arena_off_script`), so a rehearsal never invents an outcome. The hand,
 //! the pointer and the pages are the recording's: nobody's hand on the
 //! pointer, no pictures, the pages the recorded fingerprint names. What the
-//! walk leaves is its own — lines without frames and a walk record of kind
-//! `arena`, in a folder of its own — so a guarded document's gates, ledger
-//! and stops are rehearsed against a service nobody touches.
+//! walk leaves is its own — lines without frames, a walk record of kind
+//! `arena` and a money step's ledger, in a folder of its own — so a guarded
+//! document's gates, ledger and stops are rehearsed against a service nobody
+//! touches, and no transaction of the document's is spent.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

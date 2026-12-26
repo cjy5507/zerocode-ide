@@ -97,8 +97,27 @@ final class ConfirmationTargetTests: XCTestCase {
         XCTAssertEqual(link.pressed(at: amount), "$49\n$49 Pay")
         XCTAssertEqual(link.pressed(at: link), "$49 Pay", "once")
         // One that says what it is is read by that, not by all that is in it.
-        let named = Shown("AXButton", says: "Order now", presses: true, [Shown("AXStaticText", says: "$49"), Shown("AXStaticText", says: "Free delivery")])
+        let named = Shown("AXLink", says: "Order now", presses: true, [Shown("AXStaticText", says: "$49"), Shown("AXStaticText", says: "Free delivery")])
         XCTAssertEqual(named.pressed(at: named.inside[0]), "$49\nOrder now")
+    }
+
+    /// A button is read by its name and by what is written on it: a page may
+    /// name one for a screen reader and leave the "Pay" out of that name. What
+    /// a control in it says is that one's own; a link is read by its name, for
+    /// a card of goods says "buy" of itself.
+    func testAButtonsNameDoesNotHideWhatIsWrittenOnIt() {
+        for (title, says) in [("$49", nil), (nil, "$49")] as [(String?, String?)] {
+            func holding(_ role: String, _ inside: Shown) -> Shown { Shown(role, title: title, says: says, presses: true, [Shown("AXGroup", [inside])]) }
+            let button = holding("AXButton", Shown("AXStaticText", says: "Pay"))
+            XCTAssertEqual(button.pressed(at: button), "$49\nPay")
+            XCTAssertEqual(button.pressed(at: button, named: true), "$49\nPay")
+            let toolbar = holding("AXButton", Shown("AXButton", says: "Pay", presses: true))
+            XCTAssertEqual(toolbar.pressed(at: toolbar, named: true), "$49")
+            let link = holding("AXLink", Shown("AXStaticText", says: "Pay"))
+            XCTAssertEqual(link.pressed(at: link, named: true), "$49")
+        }
+        let whole = Shown("AXButton", title: "Pay $49", presses: true, [Shown("AXStaticText", says: "Pay"), Shown("AXStaticText", says: "$49")])
+        XCTAssertEqual(whole.pressed(at: whole), "Pay $49", "once")
     }
 
     /// A row that is pressed whole and holds a Delete of its own: a press on

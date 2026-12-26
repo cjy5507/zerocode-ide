@@ -19,7 +19,9 @@ use zerocode_core::computer_recipe::{
     recipe_line_text, recipe_lines, recipe_placeholders, recipe_same_step, recipe_saved_step,
     recipe_saved_words, recipe_step_stop,
 };
-use zerocode_core::computer_use::{COMPUTER_CLI, RECIPE_STEPS, recipe_slug, verb_method};
+use zerocode_core::computer_use::{
+    COMPUTER_CLI, RECIPE_STEPS, WALK_HELD_PRESS_SAID, recipe_slug, verb_method,
+};
 use zerocode_core::computer_use_protocol::error_code;
 
 use super::ComputerUseError;
@@ -72,8 +74,8 @@ fn saved_steps(steps: &[Step]) -> Vec<Saved<'_>> {
             .and_then(|error| zerocode_core::computer_use_protocol::answer_envelope("", error))
             .and_then(|envelope| envelope.get("error").cloned());
         // A browser or emulator line has no flags a walk adds beyond `--json`
-        // (dropped here) and no press the helper hands back: its words are
-        // kept as they were, one line long.
+        // (dropped here): its words are kept as they were, one line long. A
+        // press the page left to the person did not fail: it is theirs.
         let (words, handed_back) = match tool {
             RecipeTool::Computer => recipe_saved_step(&step.argv, refusal.as_ref()),
             RecipeTool::Browser | RecipeTool::Emulator => (
@@ -81,7 +83,11 @@ fn saved_steps(steps: &[Step]) -> Vec<Saved<'_>> {
                     &privacy::normalized(tool.as_str(), &step.argv)
                         .unwrap_or_else(|_| step.argv.iter().take(2).cloned().collect()),
                 ),
-                false,
+                tool == RecipeTool::Browser
+                    && step
+                        .error
+                        .as_deref()
+                        .is_some_and(|error| error.contains(WALK_HELD_PRESS_SAID)),
             ),
         };
         let looks = |saved: &Saved<'_>| {
@@ -1660,6 +1666,29 @@ mod tests {
             zerocode_core::computer_recipe::Plan::Stop(RecipeStop::PersonsLastStep),
             "the replay stops before the person's press"
         );
+    }
+
+    /// A web press a walk left to the person did not fail: the recipe saved
+    /// from that walk keeps it, and the next walk comes to it again. One that
+    /// failed is marked, and passed over.
+    #[test]
+    fn a_web_press_left_to_the_person_is_kept_as_a_step() {
+        for (said, failed) in [
+            (WALK_HELD_PRESS_SAID, false),
+            ("셀렉터와 맞는 요소가 없습니다", true),
+        ] {
+            let press = Step {
+                tool: "browser".into(),
+                error: Some(format!("zerocode-browser: 「결제」 — {said}")),
+                ..step(1, &["click", "browser-1", "#pay"], false)
+            };
+            let text = recipe_markdown("Pay", None, &[press], 1);
+            assert!(
+                text.contains("1. `zerocode-browser click $tab #pay`"),
+                "{text}"
+            );
+            assert_eq!(text.contains(RECIPE_MARK_FAILED), failed, "{text}");
+        }
     }
 
     /// The person's step a walk stopped at is kept whether they did it by

@@ -122,7 +122,8 @@ public enum ConfirmationTarget {
     /// itself (`shown`), and the words of the control the press goes to - the
     /// nearest element from the hit up that takes one. A price beside "Pay" in
     /// one link says nothing of the paying (2026-12-23). A control is read by
-    /// its title and what it says for itself, else by the texts in it; what a
+    /// its title and what it says for itself, else by the texts in it, and a
+    /// button by both: its name may leave out the "Pay" written on it. What a
     /// control inside it is called is that one's own, and is left out. A page,
     /// a window and a larger area are no control. `named`: the press names `hit`
     /// itself, by its number or its words, rather than a point in it: a row's
@@ -180,7 +181,8 @@ public enum ConfirmationTarget {
             let face = read(element)
             if areas.contains(face.role) { return [] }
             if face.presses {
-                if face.title == nil, let says = face.says { return [says] }
+                let isButton = face.role == "AXButton"
+                if !isButton, face.title == nil, let says = face.says { return [says] }
                 let itself = (named && step == 0) || BackgroundInput.pressableRoles.contains(face.role)
                 var title = face.title, texts: [String] = [], left = children(element), seen = 0
                 while let inside = left.popLast() {
@@ -198,7 +200,8 @@ public enum ConfirmationTarget {
                     }
                 }
                 let own = [title?.trimmingCharacters(in: .whitespacesAndNewlines), face.says].compactMap { $0 }.filter { !$0.isEmpty }
-                return own.isEmpty ? texts.reversed() : own
+                if !isButton, !own.isEmpty { return own }
+                return own + texts.reversed().filter { text in !own.contains { $0.contains(text) } }
             }
             next = parent(element)
         }
