@@ -103,6 +103,20 @@ final class PressCertaintyTests: XCTestCase {
         }
     }
 
+    /// A recipe's money step is held by one space, which stands in whatever a
+    /// control says. Allowed, it is pressed only while it says the same; and one
+    /// that said nothing as it was read is not pressed once it says something.
+    func testAMoneyStepsControlIsAskedAboutWhateverItSaysAndPressedOnlyAsItWasRead() throws {
+        let money = ["transfer": [" "]]
+        XCTAssertEqual(confirmKind(of: "확인", words: money), "transfer")
+        try PressCertainty.requireWords("확인", read: "확인", guards: nil)
+        for (now, read, guards) in [("다음", "확인", nil), ("확인", "", money)] as [(String, String, [String: [String]]?)] {
+            XCTAssertThrowsError(try PressCertainty.requireWords(now, read: read, guards: guards), now) {
+                XCTAssertEqual($0 as? PressCertainty.Refusal, .targetChanged)
+            }
+        }
+    }
+
     func testDisappearedApprovedItemCannotSendWindowKey() throws {
         let allowed = target(item: 30)
         let road = MenuShortcut.road(chord: "cmd+t", shortcut: shortcut, behind: { true },

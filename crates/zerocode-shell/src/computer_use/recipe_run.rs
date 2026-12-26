@@ -613,7 +613,7 @@ impl MoneyGate {
             return Err((
                 error_code::FLOW_PAGE_DISAGREES,
                 format!(
-                    "check {} could not be read before the walk, so nobody could say whether {} moved: run the Flow again",
+                    "check {} could not be read before the walk, so nobody could say whether {} moved",
                     self.unread
                         .iter()
                         .map(ToString::to_string)
