@@ -3036,7 +3036,8 @@ pub(super) fn unregister_agent_steering(agent_id: &str, generation: u64) {
     }
 }
 
-/// Push `message` onto the newest in-process run for this agent id.
+/// Push `message` onto the newest in-process run for this agent id, unless that
+/// run was told to stop: it asks its model nothing more and would never read it.
 pub(crate) fn steer_agent(agent_id: &str, message: String) -> bool {
     let Ok(queues) = agent_steering_queues().lock() else {
         return false;
@@ -3044,6 +3045,14 @@ pub(crate) fn steer_agent(agent_id: &str, message: String) -> bool {
     let Some(entry) = queues.get(agent_id) else {
         return false;
     };
+    let told_to_stop = agent_cancel_signals().lock().is_ok_and(|signals| {
+        signals
+            .get(&(agent_id.to_string(), entry.generation))
+            .is_some_and(runtime::HookAbortSignal::is_aborted)
+    });
+    if told_to_stop {
+        return false;
+    }
     if let Ok(mut pending) = entry.queue.lock() {
         pending.push(message);
         return true;
