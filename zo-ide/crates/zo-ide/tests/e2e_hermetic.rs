@@ -5356,6 +5356,48 @@ async fn stop_session(layout: &Layout, base_url: &str) -> StopSession {
     StopSession { run, client, session, frames, watcher }
 }
 
+/// A window may start a worker on its briefing instead of typing it: the words
+/// stand in a file, zo says them as the person's and begins by itself, and a
+/// window that subscribes after that is told that the turn runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_screen_started_on_a_prompt_file_begins_by_itself_and_tells_a_late_window() {
+    const BRIEFING: &str = "Tidy the shelf before noon";
+    let layout = Layout::new();
+    let plan = e2e::measure::Plan { latency_ms: 4_000, ..e2e::measure::Plan::default() };
+    let service = e2e::measure::MeasureService::start(plan).await.expect("start the provider");
+    let briefing = layout.root.path().join("briefing.md");
+    fs::write(&briefing, BRIEFING).expect("write the briefing");
+    let briefing_text = briefing.to_string_lossy().into_owned();
+    let address = layout.root.path().join("late.addr");
+    let address_text = address.to_string_lossy().into_owned();
+    let mut args: Vec<&str> = interactive_args().to_vec();
+    args.extend(["--prompt-file", briefing_text.as_str()]);
+    let mut run = PtyRun::spawn_with_env(
+        &layout.cwd,
+        &layout.home,
+        &layout.sessions,
+        &layout.state,
+        service.base_url(),
+        &args,
+        &[("ZO_EVENTS_ADDR_FILE", &address_text), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
+    )
+    .expect("spawn zo in PTY");
+    let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
+    let info = client.call(method::INFO, serde_json::json!({})).await.expect("session.info");
+    // Nobody types: the words stand on the screen and their turn runs. Only
+    // now does the window subscribe, while the model is still awaited.
+    run.wait_for_screen(BRIEFING, 40, TEST_TIMEOUT);
+    run.wait_for_screen("esc stop", 40, TEST_TIMEOUT);
+    let joined = client.subscribe(info["id"].as_str().expect("a session"), true).await.expect("subscribe");
+    let turn = joined["history"].as_array().into_iter().flatten().find(|frame| frame["type"] == "turn");
+    assert_eq!(turn.map(|frame| &frame["phase"]), Some(&serde_json::json!("start")), "{joined}");
+    run.wait_for(e2e::measure::TURN_SETTLED, TEST_TIMEOUT);
+    let _ = run.finish();
+    let recorded = service.recorded().await;
+    let first = recorded.first().expect("the briefing opened a request").messages_json();
+    assert_eq!(first.matches(BRIEFING).count(), 1, "the model was given the briefing once: {first}");
+}
+
 /// The person stops ONE inline helper by id over the channel (t-16031): the
 /// helper stops and its work so far reaches the main under the words of a
 /// person's stop; the other helper runs on and finishes; the main's own turn
