@@ -731,10 +731,12 @@ impl ToolContext {
         self.computer.observation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// This context with a copy of the model's looks. What a call sees goes
-    /// there, and is the model's once [`Self::take_computer_looks`] has it.
+    /// This context with a copy of the model's looks, for one call. What it
+    /// sees goes there, and is the model's once [`Self::take_computer_looks`]
+    /// has it. It keeps the stop of its turn when the next one brings its own.
     pub(crate) fn with_own_computer_looks(&self) -> Self {
         let mut own = self.clone();
+        own.turn_stop = Arc::new(Mutex::new(self.turn_stop()));
         own.computer = Arc::new(ComputerSight {
             frame: Mutex::new(self.computer_frame()),
             observation: Mutex::new(self.computer_observation()),
