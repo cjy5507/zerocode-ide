@@ -11052,11 +11052,12 @@ fn page_loading(state: &AppState, label: &str) -> bool {
 /// (t-70425).
 pub(crate) const NOT_A_PANE: &str = "zerocode-browser: 이 창이 만든 브라우저 판이 아닙니다 — zerocode-browser tabs로 라벨을 확인하세요\n";
 
-/// A read's words — the page's title and address, then its text, then a
-/// selector read's reduced DOM. The one formatter both read roads print
-/// through, inside the read arm's one fence: the plain read's and the read
-/// seat's, so a page the seat hands back whole is the plain read's bytes.
-fn read_words(report: cmd::browser::BrowserReadReport) -> String {
+/// A read's words — the page's title and address, the fields to write in where
+/// it has any (`fields`), then its text, then a selector read's reduced DOM.
+/// The one formatter both read roads print through, inside the read arm's one
+/// fence: the plain read's and the read seat's, so a page the seat hands back
+/// whole is the plain read's bytes.
+pub(super) fn read_words(report: cmd::browser::BrowserReadReport, fields: &str) -> String {
     let detail = report
         .dom
         .map(|dom| format!("\nDOM:\n{dom}\n"))
@@ -11067,7 +11068,7 @@ fn read_words(report: cmd::browser::BrowserReadReport) -> String {
         ""
     };
     format!(
-        "제목: {}\n주소: {}\n\n{}\n{}{}",
+        "제목: {}\n주소: {}\n{fields}\n{}\n{}{}",
         report.title, report.url, report.text, cut, detail
     )
 }
@@ -11969,17 +11970,17 @@ async fn dispatch_browser_command(
             });
             match answered {
                 Ok(report) => {
-                    let mut aside = String::new();
+                    let (mut fields, mut aside) = (String::new(), String::new());
                     // A page read whole is the raw inbox's input (t-43992):
                     // handed over before its words are answered, written off
                     // this road.
                     if read.selector.is_none() {
                         cmd::second_brain::feed_read_page(app, pane, &report);
-                        aside =
+                        (fields, aside) =
                             cmd::browser::form::read_aside(app, &state, &read.label, &report.text)
                                 .await;
                     }
-                    page_said(&read.label, read_words(report) + &aside)
+                    page_said(&read.label, read_words(report, &fields) + &aside)
                 }
                 Err(refusal) => executor_refused(dispatched, refusal),
             }

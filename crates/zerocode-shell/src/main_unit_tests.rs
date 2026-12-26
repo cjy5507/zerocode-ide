@@ -34653,7 +34653,7 @@ mod browser_look_settle_pin {
     use super::*;
     use cmd::browser::{
         BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_NEW_TAB_WAIT, BROWSER_OBSERVE_HELPERS,
-        BROWSER_REMEASURE_BODY, BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, CLICK_SAID,
+        BROWSER_REMEASURE_BODY, BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, BrowserReadReport, CLICK_SAID,
         CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, PageBox, SettleReport, Unread,
         arrive_with, boxes_heard_no, held_refusal, hold_settle, input_report, input_said, last_act, line_unread,
         look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, note_act,
@@ -34899,6 +34899,27 @@ mod browser_look_settle_pin {
                 && aside.contains("told_of_form(label, &aside)")
                 && !aside.contains("remember_form("),
             "{aside}"
+        );
+    }
+
+    /// The fields a page has stand before its words, where an agent that keeps
+    /// only the front of the answer still has them; a page without any reads as
+    /// it always did.
+    #[test]
+    fn a_read_tells_the_fields_before_the_pages_words() {
+        let page = || BrowserReadReport {
+            title: "Shop".into(),
+            url: "https://shop.test/".into(),
+            text: "Mice\nKeys".into(),
+            dom: None,
+            truncated: false,
+        };
+        let head = "제목: Shop\n주소: https://shop.test/\n";
+        assert_eq!(read_words(page(), ""), format!("{head}\nMice\nKeys\n"));
+        let fields = "\n입력 칸 — type·fill이 받는 손잡이로:\n  #q · search · Search = \"\"\n";
+        assert_eq!(
+            read_words(page(), fields),
+            format!("{head}{fields}\nMice\nKeys\n")
         );
     }
 

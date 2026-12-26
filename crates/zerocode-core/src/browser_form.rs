@@ -1180,8 +1180,8 @@ pub fn fields_lines(read: &FormRead) -> String {
     lines.join("\n") + "\n"
 }
 
-/// The most fields a read of the whole page ends with, the longest line of
-/// one, the most buttons it names and the longest such name: a search, a
+/// The most fields a read of the whole page begins with, the longest line of
+/// one, the most buttons it ends with and the longest such name: a search, a
 /// sign-in and a pager, while a long form stays for `fields`.
 const ASIDE_FIELDS: usize = 8;
 const ASIDE_LINE_CHARS: usize = 160;
@@ -1223,9 +1223,46 @@ pub struct Wordless {
     pub times: usize,
 }
 
-/// The lines a read of the whole page ends with: what its `text` leaves out.
-/// A box and a chip say their words in the text, and so does a button whose
-/// name is a line of it. Of the names the short come first: an arrow's or a
+/// The lines a read of the whole page begins with: the fields to write in, by
+/// the handles `type` and `fill` take. They stand before the page's words, for
+/// an agent keeps the front of a long answer (`read … | head -c 5000`) and
+/// looked once more for the ones that stood behind them. A box to tick and a
+/// chip say their words in the text.
+#[must_use]
+pub fn field_lines(aside: &ReadAside) -> String {
+    let fields: Vec<String> = aside
+        .fields
+        .iter()
+        .filter(|field| !matches!(field.kind.as_str(), "checkbox" | "radio" | "chips"))
+        .take(ASIDE_FIELDS)
+        .map(|field| {
+            let mut line = field_line(field);
+            // The handle is told whole: a cut one names nothing.
+            let handle = field.handle.chars().count();
+            let most = ASIDE_LINE_CHARS.max(handle + ASIDE_LINE_CHARS / 2);
+            if let Some((cut, _)) = line.char_indices().nth(most) {
+                line.truncate(cut);
+                line.push('…');
+            }
+            line + "\n"
+        })
+        .collect();
+    if fields.is_empty() {
+        return String::new();
+    }
+    let rest = match aside.fields.len() + aside.more - fields.len() {
+        0 => String::new(),
+        rest => format!("(+{rest}칸 — fields)\n"),
+    };
+    format!(
+        "\n입력 칸 — type·fill이 받는 손잡이로:\n{}{rest}",
+        fields.concat()
+    )
+}
+
+/// The lines a read of the whole page ends with: what its `text` leaves out,
+/// beside the fields ([`field_lines`]). A button whose name is a line of the
+/// text is said there. Of the names the short come first: an arrow's or a
 /// magnifier's, before those of pictures. The words of a picture come before
 /// them all, for they are the page's answer where it draws one (a formula, a
 /// chart, a result), and only where the text does not say them already.
@@ -1257,31 +1294,6 @@ pub fn aside_lines(aside: &ReadAside, text: &str) -> String {
         }
         if pictured.len() > ASIDE_PICTURES {
             lines.push_str(&format!("(+{}장)\n", pictured.len() - ASIDE_PICTURES));
-        }
-    }
-    let fields: Vec<String> = aside
-        .fields
-        .iter()
-        .filter(|field| !matches!(field.kind.as_str(), "checkbox" | "radio" | "chips"))
-        .take(ASIDE_FIELDS)
-        .map(|field| {
-            let mut line = field_line(field);
-            // The handle is told whole: a cut one names nothing.
-            let handle = field.handle.chars().count();
-            let most = ASIDE_LINE_CHARS.max(handle + ASIDE_LINE_CHARS / 2);
-            if let Some((cut, _)) = line.char_indices().nth(most) {
-                line.truncate(cut);
-                line.push('…');
-            }
-            line + "\n"
-        })
-        .collect();
-    if !fields.is_empty() {
-        lines.push_str("\n입력 칸 — type·fill이 받는 손잡이로:\n");
-        lines.push_str(&fields.concat());
-        let rest = aside.fields.len() + aside.more - fields.len();
-        if rest > 0 {
-            lines.push_str(&format!("(+{rest}칸 — fields)\n"));
         }
     }
     let shown: std::collections::HashSet<String> = text.split(['\n', '\t']).map(fold).collect();

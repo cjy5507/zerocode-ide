@@ -21,7 +21,7 @@ use zerocode_core::browser_form::{
     BROWSER_FORM_NOT_FIELDS, BROWSER_FORM_OPTION_CAP, BROWSER_FORM_OPTIONS,
     BROWSER_FORM_OUTSIDE_CAP, BROWSER_FORM_PIECE_CAP, BROWSER_FORM_PRESSABLES,
     BROWSER_FORM_SCAN_CAP, BROWSER_FORM_SCOPES, FillEntry, FillLedger, FillPass, FillReport,
-    FormAction, FormRead, PressAfter, PressRead, ReadAside, aside_lines,
+    FormAction, FormRead, PressAfter, PressRead, ReadAside, aside_lines, field_lines,
 };
 
 /// What a read of a page's forms is made of, page side — read only, like the
@@ -2599,14 +2599,14 @@ pub(crate) fn told_of_form(label: &str, told: &ReadAside) {
     }
 }
 
-/// What a read of the whole page ends with ([`aside_lines`]); a page that does
-/// not answer in time adds nothing.
+/// What a read of the whole page begins with ([`field_lines`]) and ends with
+/// ([`aside_lines`]); a page that does not answer in time adds nothing.
 pub(crate) async fn read_aside(
     app: &AppHandle,
     state: &AppState,
     label: &str,
     text: &str,
-) -> String {
+) -> (String, String) {
     let asked = async {
         let pane = browser_pane_of(app, state, label)?;
         let mut request = form_request();
@@ -2619,13 +2619,13 @@ pub(crate) async fn read_aside(
         serde_json::from_value::<ReadAside>(page_value(reply)?).map_err(|why| why.to_string())
     };
     let Ok(aside) = asked.await else {
-        return String::new();
+        return Default::default();
     };
     for field in aside.fields.iter().filter(|field| field.masked) {
         remember_masked(label, &field.handle);
     }
     told_of_form(label, &aside);
-    aside_lines(&aside, text)
+    (field_lines(&aside), aside_lines(&aside, text))
 }
 
 /// Fill a bundle into a pane's page, in passes ([`fill_passes`]), held to
