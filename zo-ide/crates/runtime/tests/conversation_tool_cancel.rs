@@ -377,6 +377,74 @@ async fn a_signal_installed_by_the_host_cancels_a_running_tool() {
     );
 }
 
+/// Two helpers asked for in one message. The first is the slow one.
+struct TwoHelpers;
+
+impl ApiClient for TwoHelpers {
+    fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        let helper = |id: &str, prompt: &str| AssistantEvent::ToolUse {
+            id: id.to_string(),
+            name: "Agent".to_string(),
+            input: format!(r#"{{"prompt":"{prompt}"}}"#),
+        };
+        Ok(vec![helper("tool-1", "slow"), helper("tool-2", "quick"), AssistantEvent::MessageStop])
+    }
+}
+
+/// Esc when one of two helpers has answered. Its work is done, so its answer stays
+/// with its call: told that the call was interrupted, the model has a form sent
+/// twice. The other call keeps no result and is told as interrupted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_helper_that_had_answered_when_the_turn_stopped_keeps_its_answer() {
+    crate::trace_root::isolate();
+    let _serial = ATTEST_SERIAL.lock().await;
+    let dispatch: ConcurrentDispatchFn = Arc::new(|_name, input| {
+        if input.contains("slow") {
+            std::thread::sleep(WEDGED_TOOL_RUNTIME);
+        }
+        Ok("the form is sent".to_string())
+    });
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        TwoHelpers,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    runtime.set_concurrent_dispatch(dispatch);
+    let stop = HookAbortSignal::new();
+    runtime.set_hook_abort_signal(stop.clone());
+    let cancel = runtime.tool_cancel_signal();
+
+    // Esc as soon as the quick one's answer stands on the screen.
+    let (tx, mut rx) = mpsc::channel(DEFAULT_STREAMING_CHANNEL_CAPACITY);
+    let person = tokio::spawn(async move {
+        while let Some(block) = rx.recv().await {
+            if matches!(block, RenderBlock::ToolResult { .. }) {
+                stop.abort();
+                cancel.cancel_running_tools();
+            }
+        }
+    });
+    let prompter: Arc<dyn PermissionPrompter> = Arc::new(DenyPrompter);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        runtime.run_turn_streaming("go", tx, prompter),
+    )
+    .await
+    .expect("a stopped turn must not wait on the cancelled tool");
+    person.await.expect("the person's side");
+
+    assert!(matches!(outcome, Err(StreamingTurnError::Cancelled)), "{outcome:?}");
+    let answered = ("tool-2".to_string(), "the form is sent".to_string(), false);
+    assert_eq!(cancelled_tool_results(runtime.session()), std::slice::from_ref(&answered));
+    let mut told = Session::new();
+    told.messages = runtime.session().tool_consistent_messages();
+    let told = cancelled_tool_results(&told);
+    assert_eq!(told[0], answered);
+    assert!(told[1].0 == "tool-1" && told[1].1.starts_with("[Interrupted") && told[1].2, "{told:?}");
+}
+
 /// The person's Esc raises the turn's stop and cancels the running tool in one
 /// act (zo's `TurnScaffold::cancel_turn`, flags first): the tool cancel wakes
 /// the turn at once, while the stop is a flag its host looks at every 25 ms.

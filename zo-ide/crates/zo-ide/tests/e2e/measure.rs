@@ -14,7 +14,7 @@
 //! | mentions `R23_SPAWN` | `children` × `Agent`, run in the foreground |
 //! | mentions `R23_TOOLS` | `tools` × `bash`, in one message |
 //! | mentions `R23_BIG` | one `bash` whose output is `payload_lines` long |
-//! | mentions `R23_SLEEP` | one `bash` that sleeps `child_sleep_secs` |
+//! | mentions `R23_SLEEP` | one `bash` that sleeps `child_sleep_secs`; without that tool, one `REPL` program that hears no stop |
 //! | anything else | the final text |
 //!
 //! And the t-11354 conversation — a person talking to the main while its
@@ -157,6 +157,8 @@ pub struct Plan {
     pub tools: usize,
     /// `Agent` calls emitted in ONE assistant message for an `R23_SPAWN` turn.
     pub children: usize,
+    /// The `subagent_type` those calls name.
+    pub child_kind: &'static str,
     /// Distinct lines a `R23_BIG` tool result carries. Distinct, because the
     /// context compressor collapses repeated runs — an 8k blob of the same
     /// line would arrive as three lines and the session would never grow.
@@ -187,6 +189,7 @@ impl Default for Plan {
         Self {
             tools: 8,
             children: 3,
+            child_kind: "general-purpose",
             payload_lines: 90,
             child_sleep_secs: 3,
             background: false,
@@ -371,6 +374,7 @@ enum Answer {
     Spawn,
     Big,
     Sleep,
+    Program,
     ChildText,
     Text,
     TalkDelegate,
@@ -488,6 +492,7 @@ impl Answer {
             Self::Spawn => spawn_sse(plan, input_tokens),
             Self::Big => big_output_sse(plan.payload_lines, nonce, input_tokens),
             Self::Sleep => sleep_sse(plan.child_sleep_secs, input_tokens),
+            Self::Program => program_sse(plan.child_sleep_secs, input_tokens),
             Self::ChildText => text_sse(
                 "msg_r23_child",
                 &format!("### Done\n\n- {CHILD_SETTLED}\n"),
@@ -564,7 +569,10 @@ fn answer_for(body: &str, plan: Plan) -> Answer {
         return Answer::Big;
     }
     if text.contains("R23_SLEEP") {
-        return Answer::Sleep;
+        let has_bash = value["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "Bash"));
+        return if has_bash { Answer::Sleep } else { Answer::Program };
     }
     Answer::Text
 }
@@ -886,6 +894,7 @@ fn tools_sse(tools: usize, input_tokens: u32) -> String {
 fn spawn_sse(plan: Plan, input_tokens: u32) -> String {
     let Plan {
         children,
+        child_kind,
         child_sleep_secs: sleep_secs,
         background,
         ..
@@ -898,7 +907,7 @@ fn spawn_sse(plan: Plan, input_tokens: u32) -> String {
             &format!("toolu_r23_child_{index}"),
             "Agent",
             &format!(
-                r#"{{"description":"r23 child {index}","subagent_type":"general-purpose","background":{background},"prompt":"R23_SLEEP for {sleep_secs} seconds and report"}}"#
+                r#"{{"description":"r23 child {index}","subagent_type":"{child_kind}","background":{background},"prompt":"R23_SLEEP for {sleep_secs} seconds and report"}}"#
             ),
         );
     }
@@ -920,6 +929,28 @@ fn sleep_sse(seconds: u64, input_tokens: u32) -> String {
         "bash",
         &json!({"command": format!("sleep {seconds} && printf 'r23 child awake'"), "timeout": 60000})
             .to_string(),
+    );
+    finish_tool_message(&mut body, input_tokens);
+    body
+}
+
+/// The file that ends every program of [`program_sse`], in the session's folder.
+pub const PROGRAMS_OVER: &str = "r23-programs-over";
+
+/// One program of a tool that hears no stop, held until [`PROGRAMS_OVER`]
+/// stands and for `seconds` at most.
+fn program_sse(seconds: u64, input_tokens: u32) -> String {
+    let mut body = message_start("msg_r23_program", input_tokens);
+    let code = format!(
+        "left={}; while [ ! -e {PROGRAMS_OVER} ] && [ $left -gt 0 ]; do left=$((left - 1)); sleep 0.1; done",
+        seconds * 10
+    );
+    append_tool_use(
+        &mut body,
+        0,
+        "toolu_r23_program",
+        "REPL",
+        &json!({"language": "sh", "code": code}).to_string(),
     );
     finish_tool_message(&mut body, input_tokens);
     body

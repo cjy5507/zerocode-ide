@@ -4858,12 +4858,12 @@ return zcEncode({ ok: true, value: { method: "dom-point",
 // than trusting or copying a page's own judgment.
 
 use zerocode_core::agent_browser::{
-    AT_MS_KEY, ArriveFacts, BROWSER_ARRIVE_MS, BROWSER_ARRIVE_STIR_MS, BROWSER_BESIDE_CHARS,
-    BROWSER_LISTENING, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS, BROWSER_PLAIN_SCAN_CAP,
-    BROWSER_PLAIN_WORD_CAP, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS, BROWSER_SETTLE_QUIET_MS,
-    BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure, BrowserRemeasureContext, Settle,
-    SettleFacts, SettleWhy, look_still_holds, number_marks, numbered_faces, settle_verdict,
-    settle_wait_ms, still_coming,
+    AT_MS_KEY, ArriveFacts, BROWSER_ARRIVE_MS, BROWSER_ARRIVE_STIR_MS, BROWSER_BARE_MS,
+    BROWSER_BESIDE_CHARS, BROWSER_LISTENING, BROWSER_MARKABLE, BROWSER_PARSE_WAIT_MS,
+    BROWSER_PLAIN_SCAN_CAP, BROWSER_PLAIN_WORD_CAP, BROWSER_SETTLE_BUSY, BROWSER_SETTLE_MS,
+    BROWSER_SETTLE_QUIET_MS, BrowserFace, BrowserLookPin, BrowserMark, BrowserRemeasure,
+    BrowserRemeasureContext, Settle, SettleFacts, SettleWhy, look_still_holds, number_marks,
+    numbered_faces, settle_verdict, settle_wait_ms, still_coming,
 };
 use zerocode_core::computer_use_protocol::{cache, marks::NEAR_KEY};
 
@@ -5253,14 +5253,14 @@ const zcNamed = (request) => {
   const holds = list.some((one) => one.control) ? [] : zcRoots().flatMap((root) => [...root.querySelectorAll(declared)])
     .filter((el) => !outer.has(el) && spells(el) && (el.matches(kinds) || little(el)) && zcInReach(el));
   // Links that lead off this page to one address, with nothing on them that tells them apart, are one. What the
-  // page's own header or footer - the only one of its kind that stands in no piece of the page - keeps on its one
-  // such link is for its counters.
+  // page's own header, footer or nav bar - the only one of its kind that stands in no piece of the page, nor in
+  // another of these - keeps on its one such link is for its counters.
   const pieces = "main, [role=main], article, section, li, tr";
   const leads = ({ key }) => {
     const link = key.closest("a[href]"), [to, here] = link ? [link.href, link.baseURI].map((at) => String(at).split("#")[0]) : [];
     if (!link || !/^https?:/.test(to) || to === here || link.matches(request.listens.join(","))) return null;
     const bar = link.closest("header, footer") || link.closest("nav");
-    const bars = bar ? [...bar.ownerDocument.querySelectorAll(bar.tagName)].filter((one) => !one.closest(pieces)) : [];
+    const bars = bar ? [...bar.ownerDocument.querySelectorAll(bar.tagName)].filter((one) => !one.closest(pieces) && !one.parentElement.closest("header, footer")) : [];
     const counted = bars.length === 1 && bars[0] === bar && those.filter((one) => zcStandsIn(one.key, bar)).length === 1;
     return [link.href, ...(counted ? [] : [...link.attributes].filter((one) => one.name.startsWith("data-")).map((one) => one.value))].join(" ");
   };
@@ -6510,12 +6510,15 @@ return zcEncode({ ok: true, value: zcSettleFacts(zcSettleWatch(request.watch), r
 /// settle's own watch how long its document has stood still and whether a
 /// frame of it is on its way. A page without a ring says it asked for nothing,
 /// and the blank page a tab began with (`leaves`: it was opened for another)
-/// that it is still loading.
+/// that it is still loading. A page is `bare` that `read` would answer with not
+/// a word, and that shows nothing without words either.
 const BROWSER_ARRIVE_BODY: &str = r#"
 const { born, asked } = window.__GUEST_STATE__?.ring?.going?.(request.since) || { born: 0, asked: [] };
-const watch = zcSettleWatch(request.watch);
+const watch = zcSettleWatch(request.watch), blank = location.href === "about:blank";
+const drawn = "img, svg, canvas, video, iframe, frame, object, embed, input, button, select, textarea";
 return zcEncode({ ok: true, value: { now: Date.now(), born, asked,
-  loading: document.readyState === "loading" || (request.leaves && location.href === "about:blank"),
+  loading: document.readyState === "loading" || (request.leaves && blank),
+  bare: !blank && ![...document.querySelectorAll(drawn)].some(zcVisible) && !zcShown(document.body || document.documentElement).length,
   arriving: zcArriving(watch.roots, watch, request.parseWait), still: Math.round(performance.now() - watch.last) } });
 "#;
 
@@ -6965,25 +6968,39 @@ pub(crate) async fn await_last_act(app: &AppHandle, state: &AppState, label: &st
 /// That wait, by what `poll` reads of the page: until nothing the act set off
 /// is still coming ([`still_coming`]) and the page stands still — or, where it
 /// only keeps moving, a little longer ([`BROWSER_ARRIVE_STIR_MS`]) — and never
-/// past [`BROWSER_ARRIVE_MS`]. A page that does not answer, or is gone, is the
-/// look's own to say.
+/// past [`BROWSER_ARRIVE_MS`], or [`BROWSER_BARE_MS`] once it showed nothing at
+/// all. A page that went while it was asked answers `null`: the one that comes
+/// is asked next. One that does not answer, or whose tab is gone, is the look's
+/// own to say.
 pub(crate) async fn arrive_with<P, F>((sent, done): Act, mut poll: P)
 where
     P: FnMut(Duration) -> F,
     F: std::future::Future<Output = Result<serde_json::Value, String>>,
 {
-    let wall = Duration::from_millis(BROWSER_ARRIVE_MS);
+    let mut wall = Duration::from_millis(BROWSER_ARRIVE_MS);
     let began = tokio::time::Instant::now();
-    let left = || wall.saturating_sub(began.elapsed());
     let mut came: Option<tokio::time::Instant> = None;
-    while !left().is_zero() {
-        let facts = poll(left()).await.and_then(page_value);
-        let Some(facts) = facts
+    loop {
+        let left = wall.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            return;
+        }
+        let answer = poll(left).await;
+        if matches!(answer, Ok(serde_json::Value::Null)) {
+            came = None;
+            tokio::time::sleep(Duration::from_millis(BROWSER_SETTLE_QUIET_MS).min(left)).await;
+            continue;
+        }
+        let Some(facts) = answer
+            .and_then(page_value)
             .ok()
             .and_then(|value| serde_json::from_value::<ArriveFacts>(value).ok())
         else {
             return;
         };
+        if facts.bare {
+            wall = Duration::from_millis(BROWSER_BARE_MS);
+        }
         let mut wait = BROWSER_SETTLE_QUIET_MS;
         if still_coming(&facts, sent, done) {
             came = None;
@@ -6994,7 +7011,8 @@ where
                 return;
             }
         }
-        tokio::time::sleep(Duration::from_millis(wait).min(left())).await;
+        let left = wall.saturating_sub(began.elapsed());
+        tokio::time::sleep(Duration::from_millis(wait).min(left)).await;
     }
 }
 

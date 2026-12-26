@@ -3894,8 +3894,8 @@ impl Ui {
 
     /// 트랜스크립트 저장소가 쥘 수 있는 본문 바이트.
     ///
-    /// 도구 출력은 UI 에 닿기 전에 이미 잘려 있다(`TruncationConfig`: bash
-    /// 16 KiB, 나머지 30 KiB). 잘려 있어도 **호출 수만큼** 쌓이는 것은 그대로라,
+    /// 도구 출력은 UI 에 닿기 전에 이미 잘려 있다(`TruncationConfig`: 30,000자).
+    /// 잘려 있어도 **호출 수만큼** 쌓이는 것은 그대로라,
     /// 장시간 자율 실행이면 이 목록이 유일하게 무한히 자라는 것이 된다
     /// (도구 1,000회 × 평균 5 KiB ≈ 5 MiB, 최악 30 MiB, 그리고 멈추지 않는다).
     /// 세션 자신의 메시지는 압축이 묶어 주고, 페인터 캐시는 화면 크기가
@@ -5769,14 +5769,19 @@ impl Ui {
     }
 
     /// How this turn ended, now. What it leaves running is what the running
-    /// list under the composer shows (t-165470).
+    /// list under the composer shows (t-165470), its helpers looked at again.
     fn turn_ended(&self, elapsed_seconds: u64, kind: TurnEndKind) -> TurnEnded {
         let rows = self.live_footer_tasks();
         let shells = rows.iter().filter(|row| matches!(row.kind, view::LiveTaskKind::Shell)).count();
+        let agents = crate::session::subagent_progress::still_working(
+            &self.registry,
+            &self.session_id,
+            &self.subagent_progress,
+        );
         let done_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        TurnEnded { kind, elapsed_seconds, done_at, running: (shells, rows.len() - shells) }
+        TurnEnded { kind, elapsed_seconds, done_at, running: (shells, agents) }
     }
 
     /// The line this turn ends on, carrying `actions` when the conversation
@@ -21595,7 +21600,7 @@ mod tests {
     /// The session's own messages are bounded by compaction and the painter's
     /// cache by the screen; this list grows with the number of tool calls and
     /// never shrank. Tool output reaches the UI already capped
-    /// (`TruncationConfig`: bash 16 KiB, otherwise 30 KiB), which bounds one
+    /// (`TruncationConfig`: 30,000 characters), which bounds one
     /// entry and not the list — 1,000 calls at 5 KiB is 5 MiB and it does not
     /// stop. Measured below against a 64 KiB budget so the arithmetic is
     /// legible; the real one is 4 MiB.

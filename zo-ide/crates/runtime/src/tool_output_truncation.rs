@@ -4,8 +4,8 @@
 //!
 //! This module provides a single truncation pass applied to all tool results
 //! before they are returned to the conversation loop.  Individual tools may
-//! impose tighter limits on their own output (e.g. `bash.rs` caps at 16 KiB),
-//! but this layer enforces the global ceiling of ~30 000 chars that matches the
+//! bound their own output first (`bash.rs` what a run holds in memory), but
+//! this layer enforces the global ceiling of ~30 000 chars that matches the
 //! Python reference implementation.
 
 use std::collections::HashMap;
@@ -18,6 +18,12 @@ use crate::file_ops::{ReadFileOutput, TextFilePayload};
 /// The cap of a result whose tool names none, and of the text a read hands
 /// back: held when the result is stored, and on the wire for a read stored
 /// before reads had a cap (`context_compression`).
+///
+/// A shell run has it too. Held to 16,384 it sent web pages and long diffs to
+/// the small model that shortens, and the conversation stood still meanwhile:
+/// 1,157 answers in the 14 days to 2026-12-27, about 10 s each, one in five
+/// looked up again for what had been left out. 831 of them fit here, for 0.5 %
+/// more of what those days cost.
 pub(crate) const RESULT_MAX_CHARS: usize = 30_000;
 
 /// Configuration for the output-truncation middleware.
@@ -64,7 +70,6 @@ pub const SKILL_RESULT_CHARS: usize = 50_000;
 impl Default for TruncationConfig {
     fn default() -> Self {
         let mut tool_overrides = HashMap::new();
-        tool_overrides.insert(core_types::tool_names::CoreTool::Bash.handler().to_string(), 16_384);
         tool_overrides.insert(SKILL_TOOL.to_string(), SKILL_RESULT_CHARS);
         Self {
             default_max_chars: RESULT_MAX_CHARS,
@@ -196,6 +201,14 @@ pub fn truncate_tool_output(
         content: digest_text_head_tail(output, limit, "output", "full output available via retrieve_tool_output full artifact"),
         was_truncated: true,
     }
+}
+
+/// What a `!` line of a command file or a skill puts into a prompt: what it
+/// printed, held to the ceiling of a tool's result. No copy of it is kept, so
+/// the cut names the command as the way to the rest.
+#[must_use]
+pub fn cut_inline_output(output: &str) -> String {
+    digest_text_head_tail(output, RESULT_MAX_CHARS, "output", "run the command again for the part you need")
 }
 
 
@@ -877,45 +890,19 @@ mod tests {
         assert!(!result.was_truncated);
     }
 
-    // default bash override (hole-006)
-
-    #[test]
-    fn default_config_has_bash_override_at_16384() {
-        let cfg = default_config();
-        assert_eq!(cfg.tool_overrides.get("bash").copied(), Some(16_384));
-    }
-
     #[test]
     fn override_lookup_is_case_insensitive_for_raw_tool_names() {
         // Defence-in-depth: even if a caller passes the raw PascalCase name
         // ("Bash") instead of the canonical lowercase key, the per-tool cap
         // must still apply rather than silently using the global default.
-        let cfg = default_config();
-        let s = "a".repeat(16_385); // one over the bash override (16_384)
-        let result = truncate_tool_output(&s, "Bash", &cfg);
-        // `was_truncated` is the discriminating signal: 16_385 < the 30_000
-        // global default, so it truncates only if the 16_384 bash override
-        // actually applied (case-insensitively) for the raw "Bash" name.
+        let mut cfg = default_config();
+        cfg.tool_overrides.insert("bash".to_string(), 500);
+        let result = truncate_tool_output(&"a".repeat(501), "Bash", &cfg);
+        // `was_truncated` is the discriminating signal: 501 is far under the
+        // global default, so it truncates only if the override actually applied
+        // (case-insensitively) for the raw "Bash" name.
         assert!(result.was_truncated);
-        assert!(result.content.chars().count() <= 16_384);
-    }
-
-    #[test]
-    fn bash_uses_16384_char_limit_by_default() {
-        let cfg = default_config();
-
-        // 16_384 chars -- exactly at the bash limit, should not truncate.
-        let s = "a".repeat(16_384);
-        let result = truncate_tool_output(&s, "bash", &cfg);
-        assert!(!result.was_truncated);
-
-        // 16_385 chars -- one over the bash limit, should truncate. This blob is
-        // not a valid bash JSON envelope, so the envelope digest declines and it
-        // falls through to the generic head+tail digest, still capped at 16_384.
-        let s_over = "a".repeat(16_385);
-        let result_over = truncate_tool_output(&s_over, "bash", &cfg);
-        assert!(result_over.was_truncated);
-        assert!(result_over.content.chars().count() <= 16_384);
+        assert!(result.content.chars().count() <= 500);
     }
 
 
@@ -960,13 +947,13 @@ mod tests {
             let _ = writeln!(stderr, "stderr-line-{n:04} failure detail");
         }
         let envelope = bash_envelope(&stdout, &stderr, Some("exit code 1 (failure)"));
-        assert!(envelope.chars().count() > 16_384);
+        assert!(envelope.chars().count() > cfg.default_max_chars);
 
         let result = truncate_tool_output(&envelope, "bash", &cfg);
 
         assert!(result.was_truncated);
         assert!(result.content.starts_with("[bash] exit: exit code 1 (failure)\n"));
-        assert!(result.content.chars().count() <= 16_384);
+        assert!(result.content.chars().count() <= cfg.default_max_chars);
         assert!(result.content.contains("stdout-line-0000"), "stdout head kept");
         assert!(result.content.contains("stdout-line-1199"), "stdout tail kept");
         assert!(result.content.contains("stderr-line-0000"), "stderr head kept");

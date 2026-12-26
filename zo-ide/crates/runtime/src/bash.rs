@@ -383,7 +383,7 @@ mod transport_tests {
     fn a_complete_transport_larger_than_the_stream_cap_preserves_one_calls_metadata() {
         let _environment = crate::test_env_lock();
         let directory = tempfile::tempdir().unwrap();
-        let expected = envelope("fixture content ".repeat(3_000));
+        let expected = envelope("fixture content ".repeat(MAX_OUTPUT_BYTES / 15));
         let captured = capture_once(directory.path(), &serde_json::to_string(&expected).unwrap());
         assert!(captured.raw_output_path.is_some(), "the transport must actually exceed the in-memory stream cap");
         let (decoded, surface) = replace_bash_transport_output(captured);
@@ -2308,13 +2308,13 @@ mod tests {
     /// every line the capped `stdout` elided.
     #[test]
     fn a_run_past_the_cap_keeps_its_whole_output_in_the_spill() {
-        let output = execute_bash(input("seq 1 5000", Some(20_000))).expect("bash runs");
+        let output = execute_bash(input("seq 1 20000", Some(20_000))).expect("bash runs");
         assert!(output.stdout.contains("[output truncated"), "{}", output.stdout);
         let path = output.raw_output_path.expect("a spill path");
         let raw = std::fs::read_to_string(&path).expect("spill readable");
         let _ = std::fs::remove_file(&path);
-        assert_eq!(raw.lines().count(), 5000);
-        assert!(raw.contains("\n2500\n"), "the middle the cap dropped is in the spill");
+        assert_eq!(raw.lines().count(), 20_000);
+        assert!(!output.stdout.contains("\n18000\n") && raw.contains("\n18000\n"), "the middle the cap dropped is in the spill");
         let short = execute_bash(input("printf 'hi'", Some(20_000))).expect("bash runs");
         assert_eq!(short.raw_output_path, None, "a short run never touches the disk");
     }
@@ -3943,8 +3943,11 @@ mod tests {
     }
 }
 
-/// Maximum output bytes before truncation (16 KiB, matching upstream).
-const MAX_OUTPUT_BYTES: usize = 16_384;
+/// How much of a stream a run holds: as many bytes as the longest result a
+/// model is handed whole takes when all of it is Hangul. What is cut is so
+/// decided in characters, once the run is over. At 16,384 bytes a Korean
+/// answer lost its middle here after 5,461.
+const MAX_OUTPUT_BYTES: usize = crate::tool_output_truncation::RESULT_MAX_CHARS * 3;
 
 /// When output overflows `MAX_OUTPUT_BYTES`, this many bytes from the END are
 /// preserved alongside the head. A command's actual failure — the compiler
@@ -4152,7 +4155,7 @@ impl CappedStream {
 ///
 /// Trade-off: we still pay the kernel-side I/O of reading every byte, but
 /// the heap footprint stays bounded at `cap`. For a `find /` style output
-/// this turns a multi-GB resident-set spike into ~16 KiB.
+/// this turns a multi-GB resident-set spike into ~90 KB.
 async fn read_capped<R>(
     reader: &mut R,
     into: &mut CappedStream,
@@ -4318,7 +4321,7 @@ mod truncation_tests {
     #[test]
     fn a_cut_run_says_so_first_and_names_the_whole_output() {
         let output = execute_bash(BashCommandInput {
-            command: String::from("seq 1 5000"),
+            command: String::from("seq 1 20000"),
             timeout: Some(20_000),
             description: None,
             run_in_background: Some(false),

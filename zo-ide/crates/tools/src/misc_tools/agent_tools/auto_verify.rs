@@ -333,8 +333,10 @@ pub(crate) fn plan_auto_verify(
         return Some(LoopPlan::Stop(LoopStop::RepairDidNotFinish { status: completion.status.clone() }));
     }
     let kind = job.manifest.subagent_type.as_deref().unwrap_or_default();
-    let is_implementation =
-        super::subagent_profile::implementation_task(kind, &job.manifest.description, &job.prompt);
+    // An agent's file can name its tools: without one that edits files it changed
+    // none, whatever its words say.
+    let is_implementation = job.allowed_tools.iter().any(|tool| runtime::is_edit_result_tool(tool))
+        && super::subagent_profile::implementation_task(kind, &job.manifest.description, &job.prompt);
     if !enabled
         || !eligible(
             attendance,

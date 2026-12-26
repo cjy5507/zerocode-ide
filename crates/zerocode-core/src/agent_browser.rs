@@ -2008,32 +2008,40 @@ pub const BROWSER_ARRIVE_STIR_MS: u64 = 200;
 /// to show stood there when the wait ended in 57 of 74 — against 37 with no
 /// wait — for a median of 141 ms.
 pub const BROWSER_ARRIVE_MS: u64 = 3_000;
+/// The most it waits for a page that shows nothing at all: one its script has
+/// yet to draw, or that looks at the browser before it lets it in. Of 1,947
+/// pages read in the 14 days to 2026-12-27, 73 said not a word; 49 of them did
+/// at a later look, half of those within 4.5 s of the first. An `open --read`
+/// opens, waits and reads inside [`BROWSER_DOOR_BUDGET_MS`]: this leaves it
+/// the time to say that there was nothing.
+pub const BROWSER_BARE_MS: u64 = 5_000;
 
 /// What a page says on one poll of that wait, in milliseconds on the
 /// machine's own clock: the time, when its document began (zero where it does
 /// not say), whether that is still being parsed, whether a frame on screen is
-/// still to show its page, how long it has stood still, and what its scripts
-/// asked for since the act, in order — when each was asked for, and when it
-/// came: none while it is on its way.
+/// still to show its page, whether it shows nothing at all, how long it has
+/// stood still, and what its scripts asked for since the act, in order — when
+/// each was asked for, and when it came: none while it is on its way.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ArriveFacts {
     pub now: u64,
     pub born: u64,
     pub loading: bool,
     pub arriving: bool,
+    pub bare: bool,
     pub still: u64,
     pub asked: Vec<(u64, Option<u64>)>,
 }
 
 /// Whether something an act sent at `sent` set off is still on its way: the
 /// page it went to, until that is parsed — one that was loading before the
-/// act is not its doing —, a frame's page, or what the page it was made in
-/// asked for while the act went on, until `done`, and soon after — and a
-/// moment more, for the page to draw it.
+/// act is not its doing —, a frame's page, anything to see where nothing is,
+/// or what the page it was made in asked for while the act went on, until
+/// `done`, and soon after — and a moment more, for the page to draw it.
 #[must_use]
 pub fn still_coming(facts: &ArriveFacts, sent: u64, done: u64) -> bool {
     let another = facts.born > sent;
-    if facts.arriving || facts.loading && (another || facts.born == 0) {
+    if facts.arriving || facts.bare || facts.loading && (another || facts.born == 0) {
         return true;
     }
     if another {
@@ -2423,7 +2431,7 @@ pub fn usage() -> String {
         "  zerocode-browser eval <label> <expr>  게스트 페이지의 동기 식과 JSON 값",
         "  zerocode-browser eval <label> --value-stdin",
         "                                             식은 stdin에서 — 식 안의 zerocode.fields()·zerocode.fill({손잡이: 값})로 한 스크립트에 읽기·채우기·확인",
-        "  zerocode-browser read <label> [css]   보이는 텍스트와 고른 DOM (css 없이 읽으면 끝에 그림에 딸린 글, 입력 칸의 손잡이, 글자 없는 버튼의 이름이 붙음)",
+        "  zerocode-browser read <label> [css]   보이는 텍스트와 고른 DOM (css 없이 읽으면 앞에 입력 칸의 손잡이, 끝에 그림에 딸린 글과 글자 없는 버튼의 이름이 붙음)",
         "  zerocode-browser read <label> --full  페이지 전체 텍스트",
         "  zerocode-browser click <label> <css>  보이는 첫 요소를 클릭",
         "  zerocode-browser click <label> --mark <n> [--settle-later]",
@@ -3376,6 +3384,7 @@ printf 'ok\n200'
             assert!(BROWSER_WAIT_POLL_MS < BROWSER_WAIT_DEFAULT_MS);
             assert!(BROWSER_WAIT_MIN_MS > 0 && BROWSER_WAIT_MIN_MS <= BROWSER_WAIT_DEFAULT_MS);
             assert!(BROWSER_CALLBACK_DEADLINE_MS <= BROWSER_WAIT_MAX_MS);
+            assert!(BROWSER_BARE_MS + 1_500 < BROWSER_DOOR_BUDGET_MS);
         }
         let argv = |line: &[&str]| {
             line.iter()
@@ -4100,6 +4109,7 @@ printf 'ok\n200'
             born: ACT - 5_000,
             loading: false,
             arriving: false,
+            bare: false,
             still: 0,
             asked: asked
                 .iter()
@@ -4132,6 +4142,13 @@ printf 'ok\n200'
         };
         let stands = |facts: ArriveFacts| !still_coming(&facts, ACT, ACT);
         assert!(stands(landed.clone()), "another document stands");
+        assert!(
+            !stands(ArriveFacts {
+                bare: true,
+                ..landed.clone()
+            }),
+            "once it shows anything"
+        );
         let parsing = |facts: ArriveFacts| ArriveFacts {
             loading: true,
             ..facts

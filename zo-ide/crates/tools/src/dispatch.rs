@@ -1534,7 +1534,7 @@ mod auto_format_guard_tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ctx = crate::ToolContext::new();
-        let command = "i=0; while [ $i -lt 1300 ]; do printf '\"row\" %04d\\n' \"$i\"; i=$((i+1)); done";
+        let command = "i=0; while [ $i -lt 2400 ]; do printf '\"row\" %04d\\n' \"$i\"; i=$((i+1)); done";
         let input = serde_json::json!({ "command": command, "timeout": 20000 });
 
         let content = super::execute_tool_with_context_and_artifact_dir(
@@ -1551,10 +1551,40 @@ mod auto_format_guard_tests {
         assert!(content.chars().count() > cap, "the envelope is past the cap: {}", content.len());
         let run: runtime::BashCommandOutput =
             serde_json::from_str(&content).expect("the result is still the run's own");
-        assert_eq!(run.stdout.lines().count(), 1300, "with every line");
+        assert_eq!(run.stdout.lines().count(), 2400, "with every line");
         let shown = wire_tool_output(&content, "bash", false);
         assert!(shown.chars().count() <= cap && shown.contains("\"row\" 0650\n"), "{shown}");
         assert!(!shown.contains("retrieve_tool_output"), "nothing is missing from it");
+    }
+
+    /// The shell has the ceiling of every other tool, counted in characters.
+    #[test]
+    fn a_run_is_cut_where_every_other_result_is() {
+        use runtime::context_compression::wire_tool_output;
+
+        let artifact_dir = unique_temp_path("bash-common-ceiling");
+        // The bash call spawns from the process cwd, which the tests that
+        // move it change only while they hold `env_lock` (t-47231).
+        let _guard = crate::tests::env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ctx = crate::ToolContext::new();
+        let shown = |row: &str, rows: usize| {
+            let command = format!("i=0; while [ $i -lt {rows} ]; do printf '{row} %04d\\n' \"$i\"; i=$((i+1)); done");
+            let input = serde_json::json!({ "command": command, "timeout": 20000 });
+            let content = super::execute_tool_with_context_and_artifact_dir(&ctx, None, "bash", &input, Some(&artifact_dir))
+                .expect("bash dispatch succeeds");
+            wire_tool_output(&content, "bash", false)
+        };
+        let cap = super::global_truncation_config().limit_for("read_file");
+        for row in ["a line of a long web page", "긴 웹 페이지에서 읽은 글 가운데 한 줄 더"] {
+            let rows = (cap - 100) / (row.chars().count() + 6);
+            let (fits, over) = (shown(row, rows), shown(row, rows + 60));
+            assert_eq!(fits.lines().filter(|line| line.starts_with(row)).count(), rows, "{fits}");
+            assert!(!fits.contains("retrieve_tool_output"), "nothing is missing from it: {fits}");
+            assert!(over.chars().count() < cap + 500 && over.contains("retrieve_tool_output"), "{over}");
+        }
+        let _ = std::fs::remove_dir_all(&artifact_dir);
     }
 
     /// A test log whose fold fits is not cut, and the fold still leaves lines
@@ -1571,7 +1601,7 @@ mod auto_format_guard_tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ctx = crate::ToolContext::new();
         // Under the cap as text, over it as JSON.
-        let command = "echo 'running 725 tests'; i=0; while [ $i -lt 725 ]; do printf 'test pass_%04d ... ok\n' \"$i\"; i=$((i+1)); done; echo 'test result: ok. 725 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'";
+        let command = "echo 'running 1330 tests'; i=0; while [ $i -lt 1330 ]; do printf 'test pass_%04d ... ok\n' \"$i\"; i=$((i+1)); done; echo 'test result: ok. 1330 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'";
 
         let content = super::execute_tool_with_context_and_artifact_dir(
             &ctx,
@@ -1584,9 +1614,9 @@ mod auto_format_guard_tests {
 
         let run: runtime::BashCommandOutput =
             serde_json::from_str(&content).expect("the result is still the run's own");
-        assert_eq!(run.stdout.lines().count(), 727);
+        assert_eq!(run.stdout.lines().count(), 1332);
         let shown = wire_tool_output(&content, "bash", false);
-        assert!(shown.contains("725 passed tests collapsed") && !shown.contains("pass_0700"), "{shown}");
+        assert!(shown.contains("1330 passed tests collapsed") && !shown.contains("pass_0700"), "{shown}");
         let log = std::fs::read_to_string(artifact_dir.join(extract_notice_sha(&shown)))
             .expect("the notice resolves");
         let _ = std::fs::remove_dir_all(&artifact_dir);
@@ -1615,11 +1645,11 @@ mod auto_format_guard_tests {
         };
 
         // Each stream fits in memory, so no spill holds them; both pass the cap.
-        let command = "i=0; while [ $i -lt 900 ]; do printf 'out %04d detail\n' \"$i\"; printf 'err %04d detail\n' \"$i\" >&2; i=$((i+1)); done";
+        let command = "i=0; while [ $i -lt 1000 ]; do printf 'out %04d detail\n' \"$i\"; printf 'err %04d detail\n' \"$i\" >&2; i=$((i+1)); done";
         let run = kept(&ask("bash", serde_json::json!({ "command": command, "timeout": 20000 })));
         let lines: Vec<&str> = run.lines().collect();
-        assert_eq!((lines.len(), lines[449]), (1801, "out 0449 detail"));
-        assert_eq!((lines[900], lines[901]), ("── stderr ──", "err 0000 detail"));
+        assert_eq!((lines.len(), lines[449]), (2001, "out 0449 detail"));
+        assert_eq!((lines[1000], lines[1001]), ("── stderr ──", "err 0000 detail"));
 
         // The read starts past the file's first line, where a kept copy of it
         // would count its lines as no one else does.
@@ -1775,7 +1805,7 @@ mod auto_format_guard_tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ctx = crate::ToolContext::new();
-        let command = "echo 'running 901 tests'; i=0; while [ $i -lt 900 ]; do printf 'test pass_%04d ... ok\n' \"$i\"; i=$((i+1)); done; printf 'test fail_case ... FAILED\n\nfailures:\n\n---- fail_case stdout ----\nthread '\''fail_case'\'' panicked at crates/demo.rs:42:9:\nexpected true\n\nfailures:\n    fail_case\n\ntest result: FAILED. 900 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n'; exit 1";
+        let command = "echo 'running 1401 tests'; i=0; while [ $i -lt 1400 ]; do printf 'test pass_%04d ... ok\n' \"$i\"; i=$((i+1)); done; printf 'test fail_case ... FAILED\n\nfailures:\n\n---- fail_case stdout ----\nthread '\''fail_case'\'' panicked at crates/demo.rs:42:9:\nexpected true\n\nfailures:\n    fail_case\n\ntest result: FAILED. 1400 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n'; exit 1";
         let input = serde_json::json!({ "command": command, "timeout": 20 });
 
         let session_content = super::execute_tool_with_context_and_artifact_dir(
@@ -1788,7 +1818,7 @@ mod auto_format_guard_tests {
         .expect("bash dispatch succeeds even with failing tests");
         let model_view = wire_tool_output(&session_content, "bash", false);
 
-        assert!(model_view.contains("test result: FAILED. 900 passed; 1 failed"));
+        assert!(model_view.contains("test result: FAILED. 1400 passed; 1 failed"));
         assert!(model_view.contains("failures:"));
         assert!(model_view.contains("---- fail_case stdout ----"));
         assert!(model_view.contains("retrieve_tool_output"));

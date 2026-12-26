@@ -20,7 +20,7 @@ Do the person's web errand in this window's own browser, quickly and right. You 
 
 B open <url> --read                                        opens a tab; the answer gives its name and the page's words
 B click <tab> --text "<words you read>" && B read <tab>    presses what you read. Words that stand twice: add --nth 2, or --near "<words beside it>"
-B type <tab> <css> "<text>" && B press <tab> enter <css> && B read <tab>    a search box; `read` ends with the names of the page's boxes
+B type <tab> <css> "<text>" && B press <tab> enter <css> && B read <tab>    a search box; `read` names the page's boxes before its words
 B goto <tab> <url the page showed> && B read <tab>
 B read <tab> --full                                        the whole page, when what you need is further down; pipe it through grep or head
 B fields <tab>, then  B fill <tab> --value-stdin <<< '{"<box>":"<value>"}'    a form with several boxes

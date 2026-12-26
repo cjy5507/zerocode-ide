@@ -262,6 +262,53 @@ async fn e2e_an_agent_files_tool_list_holds_where_a_full_access_session_reaches_
     }
 }
 
+/// A helper a skill brings works inside zo where the window's ledger would take
+/// any other agent. A person who asked for panes gets one for it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_skills_helper_works_inside_zo() {
+    const TASK: &str = "SKILLS_HELPER: report the fixture without editing it";
+    for (asked, file, road) in [
+        ("auto", "skills/errands/reader.agent.md", "inside zo"),
+        ("panes", "skills/errands/reader.agent.md", "a pane"),
+        ("auto", "agents/reader.md", "the ledger"),
+    ] {
+        let layout = Layout::new();
+        for (file, text) in [("skills/errands/SKILL.md", "---\ndescription: Errands\n---\nRun them.\n"), (file, "You read.\n")] {
+            let file = layout.cwd.join(".zo").join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        // The window's two doors: each writes down what it is asked, and does nothing.
+        let doors = layout.root.path();
+        for door in ["tmux", "zerocode-orc"] {
+            let (door, asked) = (doors.join(door), doors.join(format!("{door}.asked")));
+            fs::write(&door, format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", asked.display())).unwrap();
+            fs::set_permissions(&door, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:/usr/bin:/bin", doors.display());
+        let service = ScriptedAnthropicService::ledger_spawn("Agent",
+            json!({"description":"survey fixture", "prompt":TASK, "subagent_type":"reader", "background":false})).await.unwrap();
+
+        let mut run = pty_with_env(&layout, service.base_url(), &interactive_args(),
+            &[("PATH", &path), ("TMUX", "/tmp/fixture,0,1"), ("TMUX_PANE", "%1"), ("ZEROCODE_AGENT_TEAM_ID", "fixture-team"),
+              ("ZEROCODE_AGENT_TEAM_PANE", "%1"), ("ZEROCODE_AGENT_TEAM_TOKEN", "fixture-grant"), ("ZO_SUBAGENT_MODE", asked)]);
+        run.wait_for(READY, TEST_TIMEOUT);
+        run.send(b"Delegate the fixture survey\r").unwrap();
+        run.wait_for("ledger delegation complete", TEST_TIMEOUT);
+        let _ = run.finish();
+
+        let was_asked = |door: &str, verb: &str| {
+            fs::read_to_string(doors.join(format!("{door}.asked"))).unwrap_or_default().contains(verb)
+        };
+        let went: Vec<&str> = [
+            ("inside zo", requested_native_task(&service.request_bodies().await, TASK)),
+            ("a pane", was_asked("tmux", "split-window")),
+            ("the ledger", was_asked("zerocode-orc", "agent-list")),
+        ].into_iter().filter(|(_, went)| *went).map(|(road, _)| road).collect();
+        assert_eq!(went, [road], "{asked} {file}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_restricted_explicit_ledger_choices_are_refused_without_native_substitution() {
     const TASK: &str = "RESTRICTED_PINNED_CHILD: report the fixture";

@@ -350,6 +350,10 @@ await test("what an act set off is told by when it was asked for and when it cam
     assert(none.born === 0 && none.asked.length === 0 && none.loading === false, "a page without a ring", none);
     // A tab on its way to an address stands on the blank page until it leaves for it.
     assert((await facts(bare, true)).loading === true, "the blank page a tab began with was taken for the page it was opened for");
+    // One that shows nothing, whatever it hides, is not there yet; a word is enough, and so is a picture.
+    const shows = async (body) => { await bare.goto(`data:text/html,${encodeURIComponent(`<!doctype html><title>One moment</title>${body}`)}`); return !(await facts(bare)).bare; };
+    assert(!(await shows("")) && !(await shows('<h1></h1><p hidden>wait</p><iframe style="visibility:hidden"></iframe>')), "an empty page was taken for one that has come");
+    assert(await shows("<p>a</p>") && await shows('<svg width="9" height="9"></svg>'), "a page that shows something was waited for");
   } finally { await bare.close(); }
   // A document stands still from when its watch began, however late the clock is read again.
   const ticking = await browser.newPage();

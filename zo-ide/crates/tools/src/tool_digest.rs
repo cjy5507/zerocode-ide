@@ -58,10 +58,16 @@ const DIGESTIBLE_TOOLS: &[&str] = &[
     "TaskOutput",
 ];
 
-/// The digest may keep this fraction of the tool's ceiling: half of a 16 KiB
-/// bash cap is 8 KiB of failing tests and summaries, where the blind cut spent
-/// the same 16 KiB on the first and last pages of the log.
+/// The digest may keep this fraction of the tool's ceiling: half of 30,000
+/// characters is 15,000 of matches and passages, where the blind cut spent
+/// 30,000 on the first and last pages of them.
 const DIGEST_BUDGET_DIVISOR: usize = 2;
+
+/// Of a shell run it may keep no more than this. The small model writes every
+/// line it keeps while the conversation waits: of 145 runs it kept this much of
+/// in the 14 days to 2026-12-27 the median wait was 19 s, and at 25 s its
+/// answer is thrown away.
+const SHELL_DIGEST_CHARS: usize = 8_192;
 
 /// Beyond this many bytes the digester is shown the head and tail of the
 /// output with a marker between — a 400,000-char result (r27's maximum) is
@@ -242,7 +248,7 @@ pub(crate) fn digest_with(
     output: &str,
     limit: usize,
 ) -> Option<String> {
-    let budget = limit / DIGEST_BUDGET_DIVISOR;
+    let budget = budget_for(tool, limit);
     let shown = bounded_view(output);
     let user = user_prompt(tool, input, &shown);
     let Ok(reply) = digester.reply(&system_prompt(budget), &user, max_tokens_for_budget(budget))
@@ -275,6 +281,11 @@ pub(crate) fn digest_with(
         content.push_str(&line);
     }
     Some(content)
+}
+
+fn budget_for(tool: &str, limit: usize) -> usize {
+    let half = limit / DIGEST_BUDGET_DIVISOR;
+    if tool == "bash" { half.min(SHELL_DIGEST_CHARS) } else { half }
 }
 
 fn max_tokens_for_budget(budget_chars: usize) -> u32 {
@@ -386,8 +397,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        bounded_view, digest_with, is_digestible, DigestHealth, Digester, ToolDigestMode,
-        DIGEST_INPUT_CAP_BYTES, GIVE_UP_AFTER_FAILURES, OMITTED_MARK,
+        bounded_view, budget_for, digest_with, is_digestible, DigestHealth, Digester,
+        ToolDigestMode, DIGEST_INPUT_CAP_BYTES, GIVE_UP_AFTER_FAILURES, OMITTED_MARK,
     };
 
     struct Scripted(Result<&'static str, &'static str>);
@@ -471,6 +482,13 @@ mod tests {
         assert!(body.last().unwrap().starts_with(&format!("{OMITTED_MARK} digest cut at its 50-character budget")));
         let kept_chars: usize = body[..body.len() - 1].iter().map(|line| line.chars().count() + 1).sum();
         assert!(kept_chars <= 50, "{kept_chars}");
+    }
+
+    /// Under one ceiling the shell's digest stays short and a search's does not.
+    #[test]
+    fn a_shell_run_is_digested_to_less_than_half_the_common_ceiling() {
+        let limit = runtime::TruncationConfig::default().default_max_chars;
+        assert_eq!((budget_for("bash", limit), budget_for("grep_search", limit)), (8_192, limit / 2));
     }
 
     /// Failures count, three in a row give up, and one success resets.

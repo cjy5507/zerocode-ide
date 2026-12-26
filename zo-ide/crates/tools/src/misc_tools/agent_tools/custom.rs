@@ -27,6 +27,11 @@
 //! Without the field the agent gets the general-purpose set. A list that names
 //! no tool gives it none.
 //!
+//! A skill may bring a helper of its own: `<name>.agent.md` beside its
+//! `SKILL.md`, in the same format, looked for after the `agents` folders. It
+//! does a part of the skill's work, so it runs inside zo: never a ledger
+//! worker, and in a pane only where the person asked for panes.
+//!
 //! ## Per-agent permissions (optional)
 //!
 //! `permissionMode` sets the agent's coarse permission floor — one of
@@ -81,6 +86,9 @@ pub(crate) struct CustomAgent {
     /// ([`persons_definitions_folder`]). A workspace's `.zo/agents` is the
     /// repository's, and its `model:` is not the person's selection (152).
     pub persons: bool,
+    /// Whether a skill brings the definition: `<name>.agent.md` beside its
+    /// `SKILL.md`.
+    pub of_a_skill: bool,
 }
 
 /// Built-in subagent types that a file definition must never shadow.
@@ -127,6 +135,22 @@ fn agent_def_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// The folders of the skills a session here can use, for the helpers they
+/// bring. None while `ZO_AGENT_DEFS_DIR` names the one folder to read.
+fn skill_dirs() -> Vec<PathBuf> {
+    if std::env::var("ZO_AGENT_DEFS_DIR").is_ok_and(|dir| !dir.trim().is_empty()) {
+        return Vec::new();
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    runtime::SkillCatalog::discover(&cwd)
+        .candidates()
+        .iter()
+        .filter_map(|skill| skill.skill_md.parent().map(Path::to_path_buf))
+        .collect()
+}
+
 /// Load the custom agent named `name`, or `None` for built-in / missing /
 /// unparseable definitions.
 pub(crate) fn load_custom_agent(name: &str) -> Option<CustomAgent> {
@@ -147,12 +171,14 @@ fn find_definition(name: &str) -> Option<Result<CustomAgent, PathBuf>> {
     if is_builtin(name) {
         return None;
     }
+    let agents = agent_def_dirs().into_iter().map(|dir| (dir, format!("{name}.md"), false));
+    let skills = skill_dirs().into_iter().map(|dir| (dir, format!("{name}.agent.md"), true));
     let mut unreadable = None;
-    for dir in agent_def_dirs() {
+    for (dir, file, of_a_skill) in agents.chain(skills) {
         let Ok(dir) = std::fs::canonicalize(&dir) else {
             continue;
         };
-        let named = dir.join(format!("{name}.md"));
+        let named = dir.join(file);
         if std::fs::symlink_metadata(&named).is_err() {
             continue;
         }
@@ -170,6 +196,7 @@ fn find_definition(name: &str) -> Option<Result<CustomAgent, PathBuf>> {
             std::env::var_os("ZO_AGENT_DEFS_DIR").as_deref(),
             &runtime::zo_global_config_roots(),
         );
+        agent.of_a_skill = of_a_skill;
         return Some(Ok(agent));
     }
     unreadable.map(Err)
@@ -301,6 +328,7 @@ pub(crate) fn parse_custom_agent(name_hint: &str, contents: &str) -> Option<Cust
         permission_mode,
         // The text alone is nobody's; the folder it was read from says.
         persons: false,
+        of_a_skill: false,
     })
 }
 
@@ -639,6 +667,36 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("linked.md")).expect("link");
             assert!(unreadable_definition(Some("linked")).is_some(), "a link that leads nowhere");
         }
+    }
+
+    /// A skill's `<name>.agent.md` defines a helper of that skill, looked for
+    /// after the `agents` folders. No other file of a skill defines one.
+    #[test]
+    fn a_skill_brings_helpers_of_its_own() {
+        let home = tempfile::tempdir().expect("config home");
+        let (agents, skill) = (home.path().join("agents"), home.path().join("skills").join("errands"));
+        std::fs::create_dir_all(&agents).expect("the person's agents");
+        std::fs::create_dir_all(&skill).expect("the skill");
+        for (file, body) in [
+            (skill.join("SKILL.md"), "---\nname: errands\n---\nRun them.\n"),
+            (skill.join("runner.agent.md"), "---\ntools: Read\n---\nThe skill's runner.\n"),
+            (skill.join("reader.agent.md"), "The skill's reader."),
+            (agents.join("reader.md"), "The person's reader."),
+            (skill.join("notes.md"), "Not an agent."),
+        ] {
+            std::fs::write(file, body).expect("write");
+        }
+        let env = env_lock();
+        let _vars = [
+            crate::tests::Var::set(&env, "ZO_CONFIG_HOME", home.path()),
+            crate::tests::Var::unset(&env, "ZO_AGENT_DEFS_DIR"),
+        ];
+
+        let runner = load_custom_agent("runner").expect("the skill's helper");
+        assert!(runner.of_a_skill && !runner.persons, "{runner:?}");
+        let reader = load_custom_agent("reader").expect("the person's agent");
+        assert!(!reader.of_a_skill && reader.persons, "{reader:?}");
+        assert!(load_custom_agent("notes").is_none());
     }
 
     #[test]

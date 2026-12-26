@@ -1122,12 +1122,14 @@ fn refuse_unreadable_definition(subagent_type: Option<&str>) -> Result<(), ToolE
 }
 
 /// Whether the agent's own file holds it to a tool list, permission rules or a
-/// mode below full access, or cannot be read, so that nobody knows.
+/// mode below full access, or cannot be read, so that nobody knows. The helper
+/// of a skill is held to its place inside zo.
 fn limited_by_its_file(input: &AgentInput) -> bool {
     let (_, agent) = resolve_subagent_type_and_custom_agent(input.subagent_type.as_deref());
     custom::unreadable_definition(input.subagent_type.as_deref()).is_some()
         || agent.is_some_and(|agent| {
-            agent.tools.is_some()
+            agent.of_a_skill
+                || agent.tools.is_some()
                 || agent.permission.is_some()
                 || agent.permission_mode.is_some_and(|mode| mode != PermissionMode::DangerFullAccess)
         })
@@ -1170,6 +1172,11 @@ pub(crate) fn custom_agent_route_context(explicit: Option<&str>) -> Option<Strin
         })
 }
 
+/// Whether the agent a launch names is a helper a skill brings.
+fn is_of_a_skill(input: &AgentInput) -> bool {
+    input.subagent_type.as_deref().and_then(load_custom_agent).is_some_and(|agent| agent.of_a_skill)
+}
+
 /// Start one sub-agent, in whichever world this launch runs them.
 ///
 /// THE one place the two executors are chosen between. Both build the same
@@ -1190,7 +1197,7 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
         || input.launch.effort.is_some() || input.launch.worktree.is_some() {
         return Err(ledger::unavailable_launch());
     }
-    match runtime::subagent_panes::mode() {
+    match runtime::subagent_panes::mode(is_of_a_skill(&input)) {
         runtime::subagent_panes::SubagentMode::Panes => {
             execute_agent_with_spawn_and_parent_model_and_hooks(
                 input,
@@ -1218,17 +1225,26 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
 /// polling multiplied foreground provider requests and, sharing the
 /// sub-agent's account quota, tripped the rate limit even though Claude Code
 /// runs the same work fine.
+///
+/// At `turn_stop` the call lets go of its helper, which goes on. The helper of a
+/// skill does what the turn itself would have done: it ends with the turn, and
+/// the call waits for that.
 pub(crate) fn execute_agent_blocking(
     input: AgentInput,
     parent_model: Option<&str>,
     handed_on: Option<&HandedOn>,
     turn_stop: Option<&runtime::HookAbortSignal>,
 ) -> Result<(AgentOutput, Option<AgentCompletion>), ToolError> {
-    let manifest = execute_agent_with_parent_model_and_hooks(input, parent_model, handed_on)?;
+    let ends_with = turn_stop.filter(|_| is_of_a_skill(&input));
+    let lets_go_at = turn_stop.filter(|_| ends_with.is_none());
+    let ending = ends_with
+        .map(|stop| HandedOn { ends_with: Some(stop.clone()), ..handed_on.cloned().unwrap_or_default() });
+    let manifest =
+        execute_agent_with_parent_model_and_hooks(input, parent_model, ending.as_ref().or(handed_on))?;
     let completion = wait_for_blocking_agent(
         &manifest.agent_id,
         super::SPAWN_MULTI_AGENT_WAIT_TIMEOUT,
-        turn_stop,
+        lets_go_at,
     );
     Ok((manifest, completion))
 }
@@ -2950,6 +2966,21 @@ pub fn agent_worker_is_live(agent_id: &str) -> bool {
         .is_ok_and(|signals| signals.keys().any(|(id, _)| id == agent_id))
 }
 
+/// Whether every run of `agent_id` that still stands in this process was told
+/// to stop. Such a run begins nothing more, but its record says `running` until
+/// the call it is in has come back.
+#[must_use]
+pub fn agent_was_told_to_stop(agent_id: &str) -> bool {
+    agent_cancel_signals().lock().is_ok_and(|signals| {
+        let mut runs = signals
+            .iter()
+            .filter(|((id, _), _)| id == agent_id)
+            .map(|(_, signal)| signal.is_aborted())
+            .peekable();
+        runs.peek().is_some() && runs.all(|stopped| stopped)
+    })
+}
+
 /// Whether the worker for *this exact* `(agent_id, generation)` is still live.
 ///
 /// The registry keys each generation separately, so a same-id resume coexists
@@ -3321,7 +3352,7 @@ mod agent_manifest_tests {
     };
     use super::{
         abort_agent_cancel_signal, abort_and_unregister_agent_cancel_signal, agent_live_brief,
-        cancel_and_salvage_agent_in, clear_background_agent, display_agent_label,
+        agent_was_told_to_stop, cancel_and_salvage_agent_in, clear_background_agent, display_agent_label,
         ensure_agent_store_writable, execute_agent_with_spawn_and_parent_model_and_hooks,
         is_background_agent, make_agent_id,
         persist_agent_terminal_state_with_history, record_current_tool,
@@ -3347,6 +3378,24 @@ mod agent_manifest_tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// A helper is one that was told to stop while every run of it here was. A
+    /// run that took over from it works, and one that has ended is no run.
+    #[test]
+    fn a_helper_was_told_to_stop_only_while_each_run_of_it_here_was() {
+        let id = "agent-told-to-stop";
+        register_agent_cancel_signal(id.to_string(), 1, runtime::HookAbortSignal::new());
+        let before = agent_was_told_to_stop(id);
+        assert!(abort_agent_cancel_signal(id, 1));
+        let told = agent_was_told_to_stop(id);
+        register_agent_cancel_signal(id.to_string(), 2, runtime::HookAbortSignal::new());
+        let taken_over = agent_was_told_to_stop(id);
+        unregister_agent_cancel_signal(id, 2);
+        unregister_agent_cancel_signal(id, 1);
+        let ended = agent_was_told_to_stop(id);
+
+        assert_eq!([before, told, taken_over, ended], [false, true, false, false]);
     }
 
     fn write_agent_for_stop_test(
