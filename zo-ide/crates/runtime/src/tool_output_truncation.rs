@@ -203,6 +203,14 @@ pub fn truncate_tool_output(
     }
 }
 
+/// What a `!` line of a command file or a skill puts into a prompt: what it
+/// printed, held to the ceiling of a tool's result. No copy of it is kept, so
+/// the cut names the command as the way to the rest.
+#[must_use]
+pub fn cut_inline_output(output: &str) -> String {
+    digest_text_head_tail(output, RESULT_MAX_CHARS, "output", "run the command again for the part you need")
+}
+
 
 /// Shorten an oversized `read_file` envelope's `content` field, keeping the
 /// envelope valid JSON.

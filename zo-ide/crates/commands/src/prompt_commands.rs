@@ -847,8 +847,9 @@ fn slow_line_notice(limit_ms: u64) -> String {
 }
 
 /// What a `!` line puts in the prompt: its stdout, the trailing newline
-/// trimmed — or, for a line a screen's limit stopped, the notice that stands
-/// in for the output that never came.
+/// trimmed, and no more of it than a tool's result holds — or, for a line a
+/// screen's limit stopped, the notice that stands in for the output that never
+/// came.
 fn inline_output(output: &runtime::BashCommandOutput, command: &str, line_limit_ms: Option<u64>) -> String {
     match line_limit_ms {
         Some(limit)
@@ -857,7 +858,7 @@ fn inline_output(output: &runtime::BashCommandOutput, command: &str, line_limit_
         {
             format!("[!{command}: {}]", slow_line_notice(limit))
         }
-        _ => output.stdout.trim_end_matches('\n').to_string(),
+        _ => runtime::cut_inline_output(output.stdout.trim_end_matches('\n')),
     }
 }
 
@@ -1007,6 +1008,15 @@ mod tests {
             &base,
         );
         assert_eq!(rendered, "before inline mid\nlined\nafter");
+    }
+
+    /// Between what a tool's result may be and what a run holds in memory.
+    #[test]
+    fn a_long_inline_output_is_cut_in_the_middle() {
+        let rendered = expand("!seq 1 9000", "", &std::env::temp_dir());
+        let longest = runtime::TruncationConfig::default().default_max_chars;
+        assert!(rendered.chars().count() <= longest, "{} characters", rendered.chars().count());
+        assert!(rendered.starts_with("1\n2\n3\n") && rendered.ends_with("\n8999\n9000"), "{rendered}");
     }
 
     #[test]
