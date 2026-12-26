@@ -1470,6 +1470,13 @@ impl ToolContext {
             .skill_effort
     }
 
+    /// What a fold tells the model of this context again: the commands it left
+    /// running in the background. `None` where none runs.
+    #[must_use]
+    pub fn background_commands(&self) -> Option<String> {
+        self.tasks.still_running(self.session_id().as_deref())
+    }
+
     /// A new user turn needs fresh design reading, including in headless sessions.
     pub fn begin_skill_turn(&self) {
         self.artifact_skill_reads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();

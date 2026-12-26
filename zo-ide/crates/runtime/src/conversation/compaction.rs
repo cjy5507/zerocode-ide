@@ -2086,6 +2086,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             crate::turn_trace::HISTORY_ATTRIBUTION_REMINDER_PREFIX,
             history_attribution.as_deref(),
         );
+        let running = self.tool_executor.background_commands();
+        self.set_persisted_compaction_notice(crate::background_log::STILL_RUNNING_PREFIX, running.as_deref());
         // Count the reminders above in the floor the next turn uses for its
         // Warn and Auto checks. There is no provider count since compaction.
         self.post_compaction_context_tokens = Some(self.preflight_context_tokens());
@@ -2711,10 +2713,14 @@ mod estimate_ratio_tests;
 
 #[cfg(test)]
 mod compaction_notice_dedupe_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use super::super::{
         ApiClient, ApiRequest, AssistantEvent, ConversationRuntime, RuntimeError,
-        StaticToolExecutor,
+        StaticToolExecutor, ToolError, ToolExecutor,
     };
+    use crate::background_log::STILL_RUNNING_PREFIX;
     use crate::commit_ledger::HeadTransition;
     use crate::permissions::{PermissionMode, PermissionPolicy};
     use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
@@ -2782,6 +2788,15 @@ mod compaction_notice_dedupe_tests {
         files_edited: Vec<String>,
         head_transitions: Vec<HeadTransition>,
     ) -> ConversationRuntime<NoopApiClient, StaticToolExecutor> {
+        seed_compaction_runtime_with(StaticToolExecutor::new(), dir, files_edited, head_transitions)
+    }
+
+    fn seed_compaction_runtime_with<T: ToolExecutor>(
+        tools: T,
+        dir: &std::path::Path,
+        files_edited: Vec<String>,
+        head_transitions: Vec<HeadTransition>,
+    ) -> ConversationRuntime<NoopApiClient, T> {
         let mut session = Session::new();
         for idx in 0..6 {
             session
@@ -2798,7 +2813,7 @@ mod compaction_notice_dedupe_tests {
         let mut runtime = ConversationRuntime::new(
             session,
             NoopApiClient,
-            StaticToolExecutor::new(),
+            tools,
             PermissionPolicy::new(PermissionMode::DangerFullAccess),
             vec!["system".to_string()],
         );
@@ -2860,8 +2875,8 @@ mod compaction_notice_dedupe_tests {
             .count()
     }
 
-    fn push_exchange_and_build(
-        runtime: &mut ConversationRuntime<NoopApiClient, StaticToolExecutor>,
+    fn push_exchange_and_build<T: ToolExecutor>(
+        runtime: &mut ConversationRuntime<NoopApiClient, T>,
         turn_label: &str,
     ) {
         runtime
@@ -2876,6 +2891,54 @@ mod compaction_notice_dedupe_tests {
                 text: format!("reply {turn_label}"),
             }]))
             .expect("assistant reply");
+    }
+
+    /// A host's word on what its tools left running.
+    struct Runs(Rc<RefCell<Option<String>>>);
+
+    impl ToolExecutor for Runs {
+        fn background_commands(&self) -> Option<String> {
+            self.0.borrow().clone()
+        }
+
+        fn execute(&mut self, tool_name: &str, _input: &str) -> Result<String, ToolError> {
+            Err(ToolError::new(tool_name))
+        }
+    }
+
+    /// Every fold tells which commands still run, as they are by then, and
+    /// tells it once. Where none runs any more the last word is not repeated.
+    #[test]
+    fn a_fold_tells_which_commands_still_run() {
+        let _env = crate::test_env_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let _todo = TodoStoreGuard::absent_in(dir.path());
+        let runs = Rc::new(RefCell::new(None));
+        let mut runtime =
+            seed_compaction_runtime_with(Runs(Rc::clone(&runs)), dir.path(), Vec::new(), Vec::new());
+        let one = format!("{STILL_RUNNING_PREFIX}]\n- task-1: npm run dev");
+        let two = format!("{one}\n- task-2: cargo watch");
+        for running in [Some(&one), Some(&one), Some(&two), None] {
+            *runs.borrow_mut() = running.cloned();
+            let compact = compact_session(
+                &runtime.session,
+                CompactionConfig {
+                    preserve_recent_messages: 2,
+                    max_estimated_tokens: 1,
+                    summary_shape: SummaryShape::ContinueLive,
+                },
+            );
+            assert!(compact.removed_message_count > 0);
+            runtime.apply_manual_compaction(compact);
+            let kept = persisted_system_block_texts(&runtime.session, STILL_RUNNING_PREFIX);
+            assert!(kept.is_empty(), "the fold took the copy: {kept:?}");
+            for round in 0..8 {
+                push_exchange_and_build(&mut runtime, &format!("r{round}"));
+            }
+            let told = persisted_system_block_texts(&runtime.session, STILL_RUNNING_PREFIX);
+            let wanted: Vec<String> = running.map(|body| crate::convert_messages::wrap_reminder(body)).into_iter().collect();
+            assert_eq!(told, wanted);
+        }
     }
 
     #[test]

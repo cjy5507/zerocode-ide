@@ -177,6 +177,10 @@ pub trait ToolExecutor {
     /// The effort a skill of this turn names, for the rest of the turn.
     fn skill_effort(&self) -> Option<::api::EffortLevel> { None }
 
+    /// The commands the host's tools left running in the background, in words
+    /// for the model: what a fold tells again.
+    fn background_commands(&self) -> Option<String> { None }
+
     /// A finished call, before hooks add text to its result. The host can
     /// report successful skill loads with the provider's original call id.
     fn note_successful_tool(&self, _call_id: &str, _tool: &str, _output: &str) {}

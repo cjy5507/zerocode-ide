@@ -200,6 +200,10 @@ impl ToolExecutor for SubagentToolExecutor {
         self.context.skill_effort()
     }
 
+    fn background_commands(&self) -> Option<String> {
+        self.context.background_commands()
+    }
+
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, RuntimeToolError> {
         self.execute_result(tool_name, input).map(|result| result.text)
     }
@@ -957,6 +961,21 @@ mod tests {
         job.cancel_signal.abort();
 
         assert!(ends_with.is_aborted());
+    }
+
+    /// A fold tells a helper which of its commands still run, and names no
+    /// tool to reach them: a helper has none.
+    #[test]
+    fn a_helper_is_told_which_of_its_commands_still_run() {
+        let job = job_with_parent_session(Some("session-parent"));
+        let policy = agent_permission_policy(PermissionMode::DangerFullAccess, None, None);
+        let executor = build_subagent_tool_executor(&job, BTreeSet::new(), &policy);
+        assert_eq!(executor.background_commands(), None);
+
+        executor.context.tasks.create_background_process("npm run dev", None, Some("session-parent"));
+
+        let told = executor.background_commands().expect("one runs");
+        assert!(told.ends_with(": npm run dev") && !told.contains("TaskOutput"), "{told}");
     }
 
     #[test]

@@ -225,6 +225,10 @@ impl ToolExecutor for CliToolExecutor {
         self.tool_registry.context().skill_effort()
     }
 
+    fn background_commands(&self) -> Option<String> {
+        self.tool_registry.context().background_commands()
+    }
+
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         self.execute_result(tool_name, input).map(|result| result.text)
     }
@@ -292,6 +296,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use runtime::task_registry::{TaskRegistry, TaskStatus};
     use runtime::ToolExecutor;
     use serde_json::Value;
     use tools::GlobalToolRegistry;
@@ -399,6 +404,32 @@ mod tests {
             .execute("CapabilityInvoke", r#"{"name":"CapabilityInvoke"}"#)
             .expect_err("self-invocation");
         assert!(nested.to_string().contains("cannot invoke itself"), "{nested}");
+    }
+
+    /// A fold tells which commands of this session still run, in the order they
+    /// began: one that ended is left out, one that was told to stop, and
+    /// another session's.
+    #[test]
+    fn the_loop_hears_which_commands_of_its_session_still_run() {
+        let tasks = TaskRegistry::new_in_memory();
+        let context = tools::ToolContext::new().with_tasks(tasks.clone());
+        context.set_session_id("ours");
+        let executor = CliToolExecutor::new(None, None, GlobalToolRegistry::builtin().with_context(context), None);
+        assert_eq!(executor.background_commands(), None);
+
+        tasks.create_background_process("cargo watch", None, Some("theirs"));
+        let ended = tasks.create_background_process("cargo test", None, Some("ours"));
+        let stopped = tasks.create_background_process("cargo run", None, Some("ours"));
+        let servers: Vec<_> = (0..6)
+            .map(|port| tasks.create_background_process(&format!("serve {port}"), None, Some("ours")))
+            .collect();
+        tasks.set_status(&ended.task_id, TaskStatus::Completed).expect("it ended");
+        tasks.stop(&stopped.task_id).expect("it is told to stop");
+
+        let told = executor.background_commands().expect("six run");
+        let wanted: Vec<_> = servers.iter().map(|task| format!("- {}: {}", task.task_id, task.prompt)).collect();
+        assert_eq!(told.lines().skip(1).collect::<Vec<_>>(), wanted);
+        assert!(told.contains("TaskOutput"), "{told}");
     }
 
     #[test]

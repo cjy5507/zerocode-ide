@@ -148,7 +148,8 @@ impl LiveBackgroundProcessCount {
             .filter(|(_, sid)| sid.as_str() == count.session_id)
             .filter_map(|(task_id, _)| inner.shells.get(task_id).cloned())
             .collect();
-        shells.sort_by_key(|shell| shell.started_epoch);
+        // Two that began in one second stand in the same order each time.
+        shells.sort_by(|a, b| (a.started_epoch, &a.task_id).cmp(&(b.started_epoch, &b.task_id)));
         shells
     }
 }
@@ -609,6 +610,22 @@ impl TaskRegistry {
     ) -> LiveBackgroundProcessCount {
         self.live_background_processes
             .count_for_session(session_id)
+    }
+
+    /// What a fold tells the model of `session_id` again: the commands it
+    /// started in the background that run now. `None` where none does.
+    #[must_use]
+    pub fn still_running(&self, session_id: Option<&str>) -> Option<String> {
+        let reach = self.reach();
+        let running = self.live_background_process_count(session_id).snapshot();
+        let inner = lock_recovered(&self.inner);
+        let commands = running
+            .iter()
+            .filter_map(|shell| inner.tasks.get(&shell.task_id))
+            // One that was told to stop is listed until it has gone.
+            .filter(|task| !task.status.is_terminal())
+            .map(|task| (task.task_id.as_str(), task.prompt.as_str(), inner.background_output.get(&task.task_id)));
+        crate::background_log::still_running(commands, reach)
     }
 
     fn create_task(
