@@ -6411,7 +6411,7 @@ registerI18nCatalog("zh", {
     "computerUse.backgroundActive": "仅允许后台输入",
     "computerUse.sharedActive": "允许共享桌面输入",
     "computerUse.inputPolicyUnknown": "无法确认当前的输入策略。",
-    "computerUse.confirmAbout": "代理要在应用或内置浏览器中按下支付、转账或删除按钮时，窗口会用一行询问，只有你允许后才会按下。窗口靠按钮上的文字识别，所以没有文字的按钮、用它不认识的词写的按钮以及脚本做的事无法询问。网页上只是打开另一页或只是作选择的控件、本机的页面（localhost）以及已保存配方中的网页按钮不会询问。关闭后不再询问。",
+    "computerUse.confirmAbout": "代理要在应用或内置浏览器中按下支付、转账或删除按钮时，窗口会用一行询问，只有你允许后才会按下。窗口靠按钮上的文字识别，所以没有文字的按钮、用它不认识的词写的按钮以及脚本做的事无法询问。网页上只是打开另一页或只是作选择的控件，以及本机的页面（localhost）不会询问。已保存的配方会在这类按钮前停下，交给你来按；只有网页上涉及资金、且交易已确认的步骤会直接按下。关闭后不再询问。",
     "computerUse.confirmPayment": "支付、购买、下单",
     "computerUse.confirmTransfer": "转账、汇款",
     "computerUse.confirmDelete": "删除、移除",

@@ -1921,6 +1921,9 @@ const zcWrite = (record, asked) => {
       record.offered = request.on.slice(0, 1).concat(request.off.slice(0, 1));
       return "no_option";
     }
+    // Turning on a switch that says it pays, moves money or deletes does so: a press's to ask about, not a fill's.
+    const { held, asks } = request.guards || {};
+    if (zcFlag(asked) && (zcFormRole(el) === "switch" || zcSwitch(el)) && zcHeldPress([el], held, asks)) return "guarded";
     zcPress(el);
     return "";
   }
@@ -2501,8 +2504,12 @@ pub(crate) async fn press_in_form(
     let done = pressed_after(
         || async move {
             let script = form_script(&form_request(), BROWSER_PRESS_BEFORE_BODY);
-            let reply = page_json(pane, script, BROWSER_CALLBACK_DEADLINE).await?;
-            serde_json::from_value::<PressBefore>(page_value(reply)?).map_err(unreadable)
+            // Nothing is pressed yet, so a page that does not answer was sent nothing.
+            let stood = page_json(pane, script, BROWSER_CALLBACK_DEADLINE)
+                .await
+                .and_then(page_value)
+                .map_err(BrowserRefusal::Unsent)?;
+            serde_json::from_value::<PressBefore>(stood).map_err(unreadable)
         },
         || press(pane, selector, None),
         |epoch, at| async move { settle_after_press(pane, &epoch, at).await },
@@ -2685,6 +2692,9 @@ async fn fill_pass_on(
             request["expect"] = expect.into();
             request["expectEpoch"] = expect_epoch.into();
             request["phase"] = "write".into();
+            let mut guards = serde_json::json!({});
+            crate::computer_use::confirm::hold_press(&mut guards);
+            request["guards"] = guards;
             let script = fill_script(&request, BROWSER_FILL_BODY);
             let reply = page_json(pane, script, BROWSER_CALLBACK_DEADLINE).await?;
             serde_json::from_value::<FillWritten>(page_value(reply)?).map_err(unreadable)

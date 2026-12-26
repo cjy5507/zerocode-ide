@@ -42,7 +42,7 @@ pub enum State {
     Acting,
     /// The line watching the money step passed: this screen said done.
     Acted,
-    /// It did not: the person looks. The transaction may be tried again.
+    /// Its press surely never went out: the transaction may be tried again.
     Failed,
 }
 

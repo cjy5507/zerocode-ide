@@ -21,29 +21,41 @@
 use serde::{Deserialize, Serialize};
 
 /// Words a control carries when pressing it pays, in the five languages the
-/// window speaks.
+/// window speaks. "충전" stands with what follows it where it is an act: a
+/// charger ("충전기") pays nothing. "order" counts only as all the label says
+/// ([`folded`]): "Order history" is no payment.
 pub const PAYMENT_WORDS: &[&str] = &[
     "결제",
     "구매",
+    "구입하기",
     "주문",
     "납부",
-    "충전",
+    "충전 ",
+    "충전하",
+    "충전할게",
+    "충전신청",
+    "충전요청",
+    "충전등록",
+    "충전시작",
     "채우기",
     "지불",
     "구독",
     "후원",
+    "기부하기",
     "pay",
     "buy",
     "purchase",
     "place order",
     "place your order",
     "order now",
+    "  order  ",
     "submit order",
     "complete order",
     "confirm order",
     "checkout",
     "top up",
     "subscribe",
+    "start subscription",
     "donate",
     "支払",
     "購入",
@@ -209,7 +221,8 @@ impl ConfirmKind {
 
 /// A label as the table's words are looked for in it: small letters, every run
 /// of what is no letter or digit — a line's end, a no-break space, a hyphen —
-/// one space, and a space at both ends, for a word that counts only whole.
+/// one space, and two at both ends: a word with one on each side counts only
+/// whole, and a word with two only as all the label says.
 #[must_use]
 pub fn folded(label: &str) -> String {
     let words: Vec<String> = label
@@ -217,7 +230,7 @@ pub fn folded(label: &str) -> String {
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect();
-    format!(" {} ", words.join(" "))
+    format!("  {}  ", words.join(" "))
 }
 
 /// Which kind a control's label answers to, if any — the table's order is

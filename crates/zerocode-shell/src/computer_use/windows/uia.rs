@@ -51,7 +51,7 @@ use zerocode_core::computer_use_protocol::text_field::{
     FieldText, ReadFailure, Selection, TextField, WriteFailure,
 };
 use zerocode_core::computer_use_protocol::validate::ScrollDirection;
-use zerocode_core::computer_use_protocol::{ProviderError, error_code};
+use zerocode_core::computer_use_protocol::{DELIVERY_UNCERTAIN, ProviderError, error_code};
 
 use super::super::ComputerUseError;
 
@@ -591,12 +591,17 @@ fn perform<T: Interface>(
             format!("the element no longer supports {name}"),
         ));
     };
-    call(&pattern).map_err(|error| {
-        ProviderError::new(
-            error_code::ACCESSIBILITY_ERROR,
-            format!("UI Automation {name} failed: {error}"),
-        )
-    })
+    call(&pattern).map_err(|error| refusal(name, &error))
+}
+
+/// A call's failure as the act's refusal. One nobody answered says that it may
+/// have acted; the element's own refusal says nothing of delivery.
+fn refusal(name: &str, error: &windows::core::Error) -> ProviderError {
+    ProviderError::new(
+        error_code::ACCESSIBILITY_ERROR,
+        format!("UI Automation {name} failed: {error}"),
+    )
+    .with_delivery(may_have_acted(error).then_some(DELIVERY_UNCERTAIN))
 }
 
 /// Perform one advertised action by its wire name.
@@ -906,9 +911,9 @@ pub(super) fn place_caret(element: &IUIAutomationElement, utf16_offset: usize) {
 }
 
 /// A UI Automation call that came back without an answer: the provider may
-/// have acted before the connection or the deadline gave out, so the write
+/// have acted before the connection or the deadline gave out, so the act
 /// is unconfirmed rather than refused.
-fn write_may_have_applied(error: &windows::core::Error) -> bool {
+fn may_have_acted(error: &windows::core::Error) -> bool {
     const UIA_E_TIMEOUT: i32 = 0x8013_1505_u32 as i32;
     const RPC_E_TIMEOUT: i32 = 0x8001_011F_u32 as i32;
     const RPC_S_CALL_FAILED: i32 = 0x8007_06BE_u32 as i32;
@@ -954,7 +959,7 @@ impl TextField for UiaTextField<'_> {
         };
         // SAFETY: a live COM call on a pattern the element advertised.
         unsafe { pattern.SetValue(&BSTR::from(text)) }.map_err(|error| {
-            if write_may_have_applied(&error) {
+            if may_have_acted(&error) {
                 WriteFailure::Unconfirmed(format!("UI Automation SetValue did not answer: {error}"))
             } else {
                 WriteFailure::Refused(format!("UI Automation SetValue failed: {error}"))
@@ -1003,4 +1008,23 @@ pub(super) fn document_text(element: &IUIAutomationElement) -> Option<String> {
     let pattern = current_pattern::<IUIAutomationTextPattern>(element, UIA_TextPatternId)?;
     // SAFETY: live COM calls on the pattern and its range.
     unsafe { pattern.DocumentRange().ok()?.GetText(-1).ok() }.map(|held| held.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::{Error, HRESULT};
+
+    /// A second press may follow only one the element refused: the deadline
+    /// passing on a button that opened a dialog is no refusal.
+    #[test]
+    fn only_a_call_nobody_answered_may_have_acted() {
+        let delivery = |code: u32| {
+            let error = Error::from_hresult(HRESULT(code as i32));
+            refusal("Invoke", &error).delivery
+        };
+        let (timed_out, not_enabled) = (0x8013_1505, 0x8004_0200);
+        assert_eq!(delivery(timed_out).as_deref(), Some(DELIVERY_UNCERTAIN));
+        assert_eq!(delivery(not_enabled), None);
+    }
 }

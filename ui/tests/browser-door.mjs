@@ -189,15 +189,16 @@ await test("a press told the held words leaves a control that says it pays or de
 });
 
 /* The words a press is held by are looked for as the window looks for them (`guarded::folded`): a phrase split over two
- * lines or by a hyphen is the phrase, and a word the table writes with spaces around it counts whole. */
+ * lines or by a hyphen is the phrase, a word the table writes with a space on each side counts whole, and one with two
+ * counts only as all the control says. */
 await test("a_held_press_finds_a_split_phrase_and_wire_is_not_wireless", async () => {
   const told = await browser.newPage();
   try {
-    await told.setContent("<button id=two>Place<br>order</button><button id=dash>Top-up</button><button id=wire>Wire</button><button id=less>Wireless headphones</button>");
-    const held = [{ kind: "payment", words: ["place order", "top up"] }, { kind: "transfer", words: [" wire "] }];
+    await told.setContent("<button id=two>Place<br>order</button><button id=dash>Top-up</button><button id=wire>Wire</button><button id=less>Wireless headphones</button><button id=order>Order</button><button id=history>Order history</button>");
+    const held = [{ kind: "payment", words: ["place order", "top up", "  order  "] }, { kind: "transfer", words: [" wire "] }];
     const said = [];
-    for (const selector of ["#two", "#dash", "#wire", "#less"]) said.push(JSON.parse(await told.evaluate(script({ selector, held }, CLICK_BODY))).kind ?? "pressed");
-    assert(said.join() === "payment,payment,transfer,pressed", "what each is held by", said);
+    for (const selector of ["#two", "#dash", "#wire", "#less", "#order", "#history"]) said.push(JSON.parse(await told.evaluate(script({ selector, held }, CLICK_BODY))).kind ?? "pressed");
+    assert(said.join() === "payment,payment,transfer,pressed,payment,pressed", "what each is held by", said);
     return said.join(" ");
   } finally { await told.close(); }
 });
@@ -4691,11 +4692,58 @@ await test("a_page_of_this_machine_is_pressed_unasked_but_not_on_a_walk_nor_one_
   return said.join(", ");
 });
 
+/* A switch that pays, moves money or deletes once it is on is left as it was by a fill, which says so; the rest of the
+ * bundle is written, and so is what a press would not be asked about. A press by its name, as the fill advises, is
+ * asked about, though the page draws the switch by its label. */
+const SWITCHES = `
+  <label>이름 <input id="name"></label>
+  <button id="auto" type="button" role="switch" aria-checked="false" onclick="this.setAttribute('aria-checked', this.getAttribute('aria-checked') !== 'true')">자동 결제</button>
+  <label class="switch"><input id="monthly" type="checkbox" style="opacity: 0; width: 0; height: 0"> 정기 구독</label>
+  <label class="switch"><input id="kept" type="checkbox" checked> 자동 충전</label>
+  <label class="switch"><input id="night" type="checkbox"> 야간 모드</label>
+  <label><input id="agree" type="checkbox"> 결제 진행에 동의합니다</label>`;
+
+await test("a_fill_leaves_a_switch_that_pays_alone_and_writes_the_rest", async () => {
+  const asked = { "#name": "김하나", "#auto": true, "#monthly": true, "#kept": true, "#night": true, "#agree": true };
+  const entries = Object.entries(asked).map(([handle, value]) => ({ handle, value }));
+  const stands = () => ({ name: document.querySelector("#name").value, auto: document.querySelector("#auto").getAttribute("aria-checked") === "true",
+    ...Object.fromEntries(["monthly", "kept", "night", "agree"].map((id) => [id, document.getElementById(id).checked])) });
+  const fill = async (url, guards, turned = asked, then = () => null) => {
+    const till = await openTill(url, `<form>${SWITCHES}</form>`);
+    try {
+      const wrote = await evalJson(till, fillWriteScript(Object.entries(turned).map(([handle, value]) => ({ handle, value })), null, guards));
+      const read = await evalJson(till, fillReadScript(wrote.value.held, wrote.value.epoch));
+      const now = await till.evaluate(stands);
+      return { now, said: Object.fromEntries(read.value.results.map((one) => [one.handle, one.status])), then: await then(till) };
+    } finally { await till.close(); }
+  };
+  const all = { name: "김하나", auto: true, monthly: true, kept: true, night: true, agree: true };
+  const { asks } = asksOf(), shop = "https://shop.example/";
+  for (const [who, guards] of [["an agent's", { held: ASKED_WORDS, asks }], ["a walk's", { held: ASKED_WORDS }]]) {
+    const { now, said, then } = await fill(shop, guards, asked, async (till) => {
+      const held = [];
+      for (const words of ["자동 결제", "정기 구독"]) held.push(await evalJson(till, twin.namedScript({ words }, guards.held, guards.asks)));
+      return { held, stood: JSON.stringify(await till.evaluate(stands)) };
+    });
+    assert(JSON.stringify(now) === JSON.stringify({ ...all, auto: false, monthly: false }), `${who} fill turned a paying switch on, or left more`, now);
+    assert(said["#auto"] === "guarded" && said["#monthly"] === "guarded" && said["#kept"] === "same" && said["#name"] === "set", `${who} fill said otherwise`, said);
+    assert(then.held.every((one) => one.code === "held_press" && one.kind === "payment") && then.stood === JSON.stringify(now), `${who} press by the switch's name was not held`, then);
+  }
+  for (const [why, url, guards] of [["on this machine's own page", "http://localhost:4321/", { held: ASKED_WORDS, asks }],
+    ["for a kind the settings do not ask about", shop, { held: ASKED_WORDS.filter((row) => row.kind !== "payment"), asks }], ["with no guards", shop, {}]]) {
+    const { now } = await fill(url, guards);
+    assert(JSON.stringify(now) === JSON.stringify(all), `${why} a switch was left`, now);
+  }
+  const off = await fill(shop, { held: ASKED_WORDS, asks }, { "#kept": false });
+  assert(off.now.kept === false && off.said["#kept"] === "set", "a switch was not turned off", off);
+  return `${entries.length} fields, 2 left`;
+});
+
 /* What an agent's own press is asked about, out of what pages hold: `data-press` is what is pressed, else the row's
  * first element. The goods and the counts are links and cards of real shops; the acts are how shops, boards, WordPress,
  * WooCommerce, Rails and ASP.NET write theirs. */
 const LEADS_OR_CHOOSES = `
-  <a href="/goods/1">아이폰 고속 충전기 20W 12,900원 무료배송</a>
+  <a href="/goods/1">아이폰 고속 충전 케이블 20W 12,900원 무료배송</a>
   <a href="/goods/2">무선충전 거치대</a>
   <a href="/goods/3">나이키 덩크 로우 구매 2,304 리뷰 512</a>
   <a href="#review">구매후기 312</a>
@@ -4708,12 +4756,13 @@ const LEADS_OR_CHOOSES = `
   <a href="/docs/delete-a-branch">Delete a branch</a>
   <a href="javascript:void(0)"><b data-press>초고속 케이블 2M 화이트</b> <i>사용자 별점 5.0</i> <i>상품평 4건</i> <i>13,500원</i> <i>카드/페이 결제 시 무료배송</i></a>
   <a href="javascript:void(0)">초고속 케이블 2M 화이트 사용자 별점 5.0 상품평 4건 13,500원 카드/페이 결제 시 무료배송</a>
-  <a href="/goods/5" onclick="return goOtherCR(this, 'a=tit')">고속충전기 - Temu</a>
+  <a href="/goods/5" onclick="return goOtherCR(this, 'a=tit')">고속충전 케이블 - Temu</a>
   <a href="#review" onclick="tab(2)">구매후기 312</a>
   <a href="/memo/1">메모 1 <button aria-label="삭제">×</button></a>
   <div onclick="open(1)"><span data-press>메모 1</span> <button aria-label="삭제">×</button></div>
   <div onclick="open(2)"><b data-press>나이키 에어포스 1 07 로우 트리플 화이트 남녀공용 운동화 270mm</b> <span onclick="del(2)">삭제</span></div>
-  <button role="tab">고속충전기</button>
+  <div onclick="open(3)"><b data-press>나이키 에어포스 1 07 로우 트리플 화이트 남녀공용 운동화 270mm</b> <em>구매하기</em></div>
+  <button role="tab">고속충전</button>
   <label><input type="text"> <span data-press>결제 금액</span></label>
   <div><input data-press aria-label="주문자 이름"></div>
   <button role="combobox">결제 수단</button>
@@ -4721,6 +4770,10 @@ const LEADS_OR_CHOOSES = `
   <label><input type="radio" name="by"> 카드 결제</label>
   <label><input type="checkbox" class="PrivateSwitchBase-input"> 결제 진행에 동의합니다</label>
   <ul role="listbox"><li role="option" data-press>간편 결제</li></ul>`;
+const NAMES_NO_ACT = `
+  <a href="/goods/6">아이폰 고속 충전기 20W 12,900원 무료배송</a>
+  <button>무선 고속충전기 20W</button>
+  <button>Order history</button>`;
 const ACTS = `
   <button>검색어 삭제</button>
   <a href="#none" onclick="product_submit(1)">구매하기</a>
@@ -4729,6 +4782,9 @@ const ACTS = `
   <a>바로 주문</a>
   <a role="button" href="/checkout">결제하기</a>
   <button>구매확정</button>
+  <button>구입하기</button>
+  <button>포인트충전</button>
+  <button>Order</button>
   <button aria-expanded="false">Buy now</button>
   <button aria-expanded="false">송금</button>
   <button aria-expanded="false" aria-haspopup="dialog">Pay $30</button>
@@ -4736,6 +4792,8 @@ const ACTS = `
   <a href="/orders/3#pay" onclick="go()">결제하기</a>
   <button>위 주문 내용을 모두 확인하였으며 정보 제공과 결제 진행에 동의합니다. 총 128,000원 결제하기</button>
   <div onclick="order()"><span data-press>12,000원</span> <em>결제하기</em></div>
+  <div onclick="order()">위 주문 내용을 모두 확인하였으며 정보 제공과 결제 진행에 동의합니다. 총 128,000원 결제하기</div>
+  <div><label data-press for="paid"><img width="60" height="20"></label><input id="paid" type="button" value="결제하기"></div>
   <div style="cursor: pointer"><span data-press>12,000원</span> <em>결제하기</em></div>
   <a href="/goods/9">무선 청소기 <span data-press onclick="buy(9); return false">바로구매</span></a>
   <a href="/bbs/delete.php?wr_id=3" onclick="del(this.href); return false;">삭제</a>
@@ -4746,6 +4804,7 @@ const ACTS = `
   <a href="/post.php?post=1&amp;action=delete">Delete Permanently</a>
   <a href="/cart/?remove_item=ab12" aria-label="Remove Beanie from cart">×</a>
   <a href="/Products/Delete/3">Delete</a>
+  <a href="/posts/3/destroy">글 삭제</a>
   <a href="/member/memberDelete.do?id=3">회원 삭제</a>
   <a data-method="delete" href="/posts/3">Delete this post</a>
   <label><input type="checkbox"> 파일 삭제</label>
@@ -4761,6 +4820,8 @@ const ACTS = `
   <a href="" ng-click="pay()">결제하기</a>
   <a href="#review" onclick="fnPay()">결제하기</a>
   <a href="/order" onclick="return fnOrder()">주문하기</a>
+  <a href="/cash" onclick="return go()">충전하기</a>
+  <a href="/give" onclick="return go()">기부하기</a>
   <a href="/order/pay.do" onclick="return fnPay();">결제하기</a>
   <a href="/board/3/out" onclick="return chkDel()">글 삭제</a>
   <a href="/contacts/3" hx-delete="/contacts/3">Delete Contact</a>
@@ -4770,24 +4831,26 @@ const ACTS = `
   <a href="javascript:order()"><b data-press>위 주문 내용을 모두 확인하였으며 정보 제공과</b> 결제 진행에 동의합니다. 총 128,000원 결제하기</a>`;
 
 await test("a_link_that_only_leads_on_a_choice_and_a_card_of_goods_are_not_asked_about_and_each_act_is", async () => {
-  const till = await openTill("https://shop.example/orders/3", `<!doctype html><title>shelf</title><base href="/"><main id="leads">${LEADS_OR_CHOOSES}</main><main id="acts">${ACTS}</main><section id="review">후기</section>`);
+  const till = await openTill("https://shop.example/orders/3", `<!doctype html><title>shelf</title><base href="/"><main id="leads">${LEADS_OR_CHOOSES}</main><main id="free">${NAMES_NO_ACT}</main><main id="acts">${ACTS}</main><section id="review">후기</section>`);
   const BODY = `
     const rows = (id) => [...document.getElementById(id).children].map((row) => {
       const pressed = row.querySelector("[data-press]") || row, held = (asks) => { const answer = zcHeldPress([pressed], request.held, asks); return answer ? JSON.parse(answer).kind : null; };
       return { row: row.outerHTML, own: held(request.asks), walk: held(undefined) };
     });
-    return zcEncode({ ok: true, value: { leads: rows("leads"), acts: rows("acts") } });`;
+    return zcEncode({ ok: true, value: { leads: rows("leads"), free: rows("free"), acts: rows("acts") } });`;
   try {
     const { value } = await evalJson(till, script(asksOf(), BODY));
     const asked = value.leads.filter((one) => one.own), missed = value.acts.filter((one) => !one.own);
     assert(!asked.length, "asked about what does nothing yet", asked);
     assert(!missed.length, "not asked about an act", missed);
-    // On a walk nobody is there to be asked: each act is held there too, and nothing is let through that was not.
+    // On a walk nobody is there to be asked: each act is held there too, and so is all that only names one.
     const pressed = value.acts.filter((one) => !one.walk);
     assert(!pressed.length, "a walk pressed what a person is asked about", pressed);
     const free = value.leads.filter((one) => !one.walk && !/data-press/.test(one.row));
     assert(!free.length, "a walk pressed what it was held at", free);
-    return `${value.leads.length} not asked, ${value.acts.length} asked`;
+    const held = value.free.filter((one) => one.own || one.walk);
+    assert(!held.length, "held at words that name no act", held);
+    return `${value.leads.length + value.free.length} not asked, ${value.acts.length} asked`;
   } finally { await till.close(); }
 });
 

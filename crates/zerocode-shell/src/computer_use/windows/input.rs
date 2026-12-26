@@ -556,7 +556,8 @@ pub(super) fn deliver_click(
         Err(DeliveryFailure::Fence(failure)) => Err(ProviderError::new(
             error_code::WINDOW_NOT_FOCUSED,
             failure.message(),
-        )),
+        )
+        .with_delivery(failure.delivery())),
         Err(DeliveryFailure::Event {
             error,
             delivered_presses,

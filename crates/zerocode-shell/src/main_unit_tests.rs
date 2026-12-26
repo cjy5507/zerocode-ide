@@ -38020,6 +38020,23 @@ mod browser_form_fill {
         );
     }
 
+    /// The write half of a pass tells its page which switches are the person's
+    /// to turn on; without that it would turn on one that pays.
+    #[test]
+    fn a_fill_tells_its_page_which_switches_are_the_persons() {
+        let pass = include_str!("cmd/browser/form.rs")
+            .split("async fn fill_pass_on(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("the pass on a page");
+        let held = pass.find("confirm::hold_press(&mut guards)");
+        let told = pass.find("request[\"guards\"] = guards;");
+        assert!(
+            held.is_some() && held < told && told < pass.find("fill_script("),
+            "{pass}"
+        );
+    }
+
     /// The fill road sets its answer against the form its agent read before it
     /// and keeps what it leaves — the form's print and its buttons — except
     /// when the form was stale and nothing was written.
@@ -38199,6 +38216,7 @@ mod browser_form_fill {
             .expect("the press road");
         for piece in [
             "pressed_after(",
+            ".and_then(page_value)\n                .map_err(BrowserRefusal::Unsent)?;",
             "settle_after_press(pane, &epoch, at)",
             "known_buttons(label)",
             "PressAfter::against(",
@@ -42469,7 +42487,8 @@ fn a_scheduled_flow_with_no_agent_is_walked_through_the_windows_own_door() {
                 "|| command.method == zerocode_core::computer_use::ComputerMethod::Walk;"
             )
             && roads.contains("if guards_pages {\n")
-            && roads.contains("asking.guards(computer_use::confirm::policy()),"),
+            && roads.contains("asking.guards(computer_use::confirm::policy()),")
+            && roads.contains("computer_use::confirm::may_ask(None, stepping),"),
         "a browser step of a walk is run as any other"
     );
     let door = include_str!("cmd/browser.rs");
@@ -42493,6 +42512,17 @@ fn a_scheduled_flow_with_no_agent_is_walked_through_the_windows_own_door() {
             "a press goes to its page by another road:\n{press}"
         );
     }
+    // A money step whose page never answered may have paid: the browser's door
+    // tells the walk of every act it does not know to be unsent.
+    let answered = block_after(shipped_backend(), "async fn answer_browser_command(");
+    assert!(
+        answered.contains(
+            "    if dispatched != crate::browser_workspace::Dispatch::NotSent\n        && \
+             zerocode_core::agent_browser::unknown_outcome_pauses(verb)\n    {\n        \
+             computer_use::confirm::went_out();\n"
+        ),
+        "{answered}"
+    );
     let pressing = block_after(shipped_backend(), "fn call_with_confirmation_asker(");
     assert!(
         pressing.contains("let policy = asking.guards(confirm::policy());")

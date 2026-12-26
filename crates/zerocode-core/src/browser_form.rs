@@ -483,6 +483,8 @@ pub enum FillStatus {
     ReadOnly,
     /// A password field: `fill` never writes a secret.
     Secret,
+    /// A switch that pays, moves money or deletes once it is on: left as it was.
+    Guarded,
     /// A file field: the person's turn.
     File,
     /// Longer than the field takes.
@@ -532,6 +534,9 @@ impl FillStatus {
             Self::Disabled => "꺼져 있음",
             Self::ReadOnly => "페이지가 직접 쓰지 못하게 막음 — click으로 열어 고를 것",
             Self::Secret => "비밀 칸은 fill이 쓰지 않음 — type <label> <손잡이> --value-stdin",
+            Self::Guarded => {
+                "켜면 결제·이체·삭제하는 스위치는 fill이 켜지 않음 — click <label> <손잡이>, 숨은 칸이면 click <label> --text \"<그 이름>\"으로 누르면 사람에게 묻습니다"
+            }
             Self::File => "파일 칸은 사람의 차례",
             Self::TooLong => "칸이 받는 길이를 넘음",
             Self::NotAField => "칸이 아님",

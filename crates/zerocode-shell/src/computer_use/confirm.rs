@@ -141,6 +141,9 @@ tokio::task_local! {
     static UNREAD: Option<Unread>;
     /// How an agent's own press stands with the person ([`may_ask`]).
     static ASKS: std::cell::RefCell<Asks>;
+    /// There while a Flow's money step runs ([`past_the_gate`]): whether the
+    /// browser's door has sent its page an act ([`went_out`]).
+    static GATED: std::cell::Cell<bool>;
 }
 
 /// How an agent's own browser press stands with the person.
@@ -262,14 +265,30 @@ pub(crate) async fn may_ask<T>(
     .await
 }
 
+/// Run `step`, a Flow's money step its gate has let through: the transaction
+/// is confirmed and the ledger says so, so the page does not hold it back.
+/// Beside its answer, whether the browser's door sent the page an act: one
+/// whose answer never came may still have paid.
+pub fn past_the_gate<T>(step: impl FnOnce() -> T) -> (T, bool) {
+    GATED.sync_scope(false.into(), || (step(), GATED.with(std::cell::Cell::get)))
+}
+
+/// The browser's door has sent a page an act, or cannot say that it has not.
+pub(crate) fn went_out() {
+    let _ = GATED.try_with(|sent| sent.set(true));
+}
+
 /// Tell a browser press which controls it is not to press by itself
 /// (`zcHeldPress`). On a walk or behind an act not yet read they are left
-/// alone ([`held_on_this_walk`]); an agent's own press leaves them to the
-/// person — on any page but this machine's own, where it tries what it builds.
+/// alone ([`held_on_this_walk`]); an agent's own press and a saved recipe's
+/// leave them to the person — on any page but this machine's own, where an
+/// agent tries what it builds.
 pub(crate) fn hold_press(request: &mut Value) {
     if let Some(held) = held_on_this_walk() {
         request["held"] = held;
-    } else if let Ok(allowed) = ASKS.try_with(|asks| asks.borrow().allowed.clone()) {
+    } else if GATED.try_with(|_| ()).is_err()
+        && let Ok(allowed) = ASKS.try_with(|asks| asks.borrow().allowed.clone())
+    {
         request["held"] = rows(policy(), None);
         request["asks"] = serde_json::json!({ "allowed": allowed, "own": LOOPBACK_HOSTS });
     }
@@ -863,14 +882,40 @@ mod tests {
             let ((told, _), _) = may_ask(Some(&asked), press()).await;
             assert_eq!(told["asks"]["allowed"], "모두 삭제");
 
-            let unread = behind_unread(Some(Unread::Written), press());
+            let behind = behind_unread(Some(Unread::Written), press());
             let walk = holding(policy(), press());
-            for ((told, waits), left) in [may_ask(None, unread).await, may_ask(None, walk).await] {
+            for ((told, waits), left) in [may_ask(None, behind).await, may_ask(None, walk).await] {
                 assert!(told["held"].is_array() && told["asks"].is_null(), "{told}");
                 assert!(!waits && left.is_none(), "{left:?}");
             }
             assert_eq!(press().await, (serde_json::json!({}), false));
+
+            // A saved recipe's step: the same rule, and the walk's own words.
+            let ((told, _), _) = may_ask(None, recorded(true, press())).await;
+            assert!(
+                told["held"].is_array() && told["asks"]["allowed"].is_null(),
+                "{told}"
+            );
+            assert_eq!(unread(), None);
         });
+    }
+
+    /// A money step its Flow's gate has let through is held back by no page —
+    /// but on a walk nobody is watching.
+    #[test]
+    fn a_step_past_its_money_gate_is_held_only_on_an_unwatched_walk() {
+        let told = || {
+            let mut request = serde_json::json!({});
+            hold_press(&mut request);
+            request
+        };
+        let stepping = || tauri::async_runtime::block_on(may_ask(None, async { told() })).0;
+        assert!(stepping()["held"].is_array());
+        assert_eq!(past_the_gate(stepping), (serde_json::json!({}), false));
+        let (unwatched, _) = holding_here(policy(), || past_the_gate(stepping));
+        assert!(unwatched["held"].is_array(), "{unwatched}");
+        went_out();
+        assert!(past_the_gate(went_out).1 && !past_the_gate(|| ()).1);
     }
 
     /// The card of a command whose caller has left goes away by itself, and a

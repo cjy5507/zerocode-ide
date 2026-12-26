@@ -8,6 +8,8 @@
 //! delivered so the agent knows whether the app may have acted. The platform
 //! makes and posts the events; this module orders them.
 
+use super::DELIVERY_UNCERTAIN;
+
 /// Three presses is a triple click; more is not a click.
 pub const MAX_CLICK_COUNT: usize = 3;
 /// Unpaced posts race the window server's routing and the mouse-up is
@@ -177,6 +179,16 @@ pub fn partial_delivery_recovery(delivered_presses: usize) -> String {
 }
 
 impl FenceFailure {
+    /// What the refusal says of delivery beside its code, which stands for
+    /// nothing pressed: a press made before the window changed may have landed.
+    #[must_use]
+    pub fn delivery(&self) -> Option<&'static str> {
+        let Self::RecipientChanged {
+            delivered_presses, ..
+        } = self;
+        (*delivered_presses > 0).then_some(DELIVERY_UNCERTAIN)
+    }
+
     /// The `window_not_focused` sentence the helper writes for this failure.
     #[must_use]
     pub fn message(&self) -> String {
@@ -563,5 +575,7 @@ mod tests {
                 "(current: pid 52 window 202); 2 press(es) may already have been delivered"
             )
         );
+        assert_eq!(none.delivery(), None);
+        assert_eq!(some.delivery(), Some(DELIVERY_UNCERTAIN));
     }
 }

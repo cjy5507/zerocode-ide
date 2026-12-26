@@ -15,8 +15,9 @@ use zerocode_core::computer_use_protocol::execution::ActedWindow;
 use zerocode_core::computer_use_protocol::marks::{ELEMENT_FRAMES_KEY, Pin};
 use zerocode_core::computer_use_protocol::params;
 use zerocode_core::computer_use_protocol::{
-    ActionMetadata, ActionResult, AppListing, ListedWindow, ProviderCapabilities, ProviderError,
-    SupportMatrix, Verification, WindowInfo, WindowListing, error_code,
+    ActionMetadata, ActionResult, AppListing, DELIVERY_UNCERTAIN, ListedWindow,
+    ProviderCapabilities, ProviderError, SupportMatrix, Verification, WindowInfo, WindowListing,
+    error_code,
 };
 
 use super::super::ComputerUseError;
@@ -291,7 +292,8 @@ impl Provider {
                     "observation": { "state": "unavailable", "reason": error.code },
                 }));
             }
-            Err(error) => return Err(error),
+            // The act was made: only the look after it failed.
+            Err(error) => return Err(error.with_delivery(Some(DELIVERY_UNCERTAIN))),
         };
         metadata.target_window_id = observed.window.id();
         json(ActionResult {
@@ -378,7 +380,9 @@ mod tests {
                 ActionMetadata::new(ActionPath::Accessibility),
                 Err(ProviderError::new(code, "fixture refusal")),
             );
-            assert_eq!(result.unwrap_err().code, code);
+            let error = result.unwrap_err();
+            assert_eq!(error.code, code);
+            assert_eq!(error.delivery.as_deref(), Some(DELIVERY_UNCERTAIN));
         }
     }
 }

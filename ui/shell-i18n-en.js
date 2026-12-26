@@ -6422,7 +6422,7 @@ registerI18nCatalog("en", {
     "computerUse.backgroundActive": "Only background input is allowed",
     "computerUse.sharedActive": "Shared desktop input is allowed",
     "computerUse.inputPolicyUnknown": "The current input policy could not be confirmed.",
-    "computerUse.confirmAbout": "When the agent is about to press a payment, transfer or delete button in an app or the built-in browser, the window asks in one line and presses only after you allow it. It goes by the words on the button, so it cannot ask about a button without words, about one in words it does not know, or about what a script does. On the web it does not ask about what only opens another page or only makes a choice, about pages on this computer (localhost), or about the web buttons of a saved recipe. Off means no question.",
+    "computerUse.confirmAbout": "When the agent is about to press a payment, transfer or delete button in an app or the built-in browser, the window asks in one line and presses only after you allow it. It goes by the words on the button, so it cannot ask about a button without words, about one in words it does not know, or about what a script does. On the web it does not ask about what only opens another page or only makes a choice, or about pages on this computer (localhost). A saved recipe stops at such a button and leaves it to you; only a money step on the web whose transaction is confirmed is pressed. Off means no question.",
     "computerUse.confirmPayment": "Payment, purchase, order",
     "computerUse.confirmTransfer": "Transfer, send money",
     "computerUse.confirmDelete": "Delete, remove",

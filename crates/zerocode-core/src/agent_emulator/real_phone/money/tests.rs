@@ -432,6 +432,7 @@ fn money_is_a_word_or_an_amount() {
         ("1,234", "1,234"),
         ("송금할 금액", "송금"),
         ("Slide to transfer", "transfer"),
+        ("교통카드 충전", "충전"),
     ] {
         assert_eq!(money_signal(shown).as_deref(), Some(said), "{shown}");
     }
@@ -442,6 +443,7 @@ fn money_is_a_word_or_an_amount() {
         "Display & Brightness",
         "Paypal-less",
         "Book",
+        "Order history",
         "",
     ] {
         assert_eq!(money_signal(shown), None, "{shown}");

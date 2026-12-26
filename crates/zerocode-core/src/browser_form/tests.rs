@@ -120,6 +120,7 @@ fn a_fill_tries_again_only_what_the_page_may_still_bring() {
         entry("#time", text("09:00")),
         entry("#plan", text("Indoor")),
         entry("#pw", text("hidden")),
+        entry("#autopay", FormValue::Flag(true)),
     ];
     let mut ledger = FillLedger::new(bundle.clone());
     assert_eq!(ledger.next(), bundle, "the first pass writes everything");
@@ -131,6 +132,7 @@ fn a_fill_tries_again_only_what_the_page_may_still_bring() {
                 said("#time", FillStatus::NoOption),
                 said("#plan", FillStatus::NotFound),
                 said("#pw", FillStatus::Secret),
+                said("#autopay", FillStatus::Guarded),
             ],
             left: vec![FormField {
                 handle: "#time".into(),
@@ -180,6 +182,7 @@ fn a_fill_tries_again_only_what_the_page_may_still_bring() {
             ("#time", FillStatus::Set),
             ("#plan", FillStatus::Same),
             ("#pw", FillStatus::Secret),
+            ("#autopay", FillStatus::Guarded),
         ],
         "the bundle's order, each field's last word"
     );
