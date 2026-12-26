@@ -3247,7 +3247,8 @@ mod tests {
             registry: None,
             prompt: prompt.to_string(),
             system_prompt: Vec::new(),
-            allowed_tools: std::collections::BTreeSet::new(),
+            // The tests that make an implementer of it change its manifest alone.
+            allowed_tools: ["write_file".to_string()].into(),
             permission_rules: None,
             permission_mode: None,
             cwd: None,
@@ -3379,6 +3380,38 @@ mod tests {
             av::plan_auto_verify(&first_failed, &failed, runtime::Attendance::Unattended, None, epoch(1100)).is_none(),
             "a first attempt that failed is its own red; no loop exists yet"
         );
+    }
+
+    /// An errand can say "add" and "change" with no file in sight. A helper whose
+    /// own file gives it no tool to edit with changed none, so nobody checks it and
+    /// has it done again: a form would be sent twice.
+    #[test]
+    fn a_helper_that_can_edit_no_file_is_not_checked_as_an_implementer() {
+        let env = VerdictTestEnv::setup("auto-verify-errand");
+        let _config = EnvRestore("ZO_CONFIG_HOME", std::env::var_os("ZO_CONFIG_HOME"));
+        std::env::set_var("ZO_CONFIG_HOME", env.state_dir.join("config"));
+        let _definitions = EnvRestore("ZO_AGENT_DEFS_DIR", std::env::var_os("ZO_AGENT_DEFS_DIR"));
+        std::env::set_var("ZO_AGENT_DEFS_DIR", &env.state_dir);
+        for (tools, checked) in [("Bash, Read", false), ("Bash, Edit", true), ("MultiEdit", true), ("Write", true)] {
+            let file = format!("---\ndescription: One errand\ntools: {tools}\n---\nAdd nothing, delete nothing.\n");
+            std::fs::write(env.state_dir.join("errand.md"), file).expect("the agent's file");
+            let input = serde_json::from_value(serde_json::json!({
+                "description": "errand 3",
+                "prompt": "https://shop.example.com/ - 추가 요금과 최근 변경 기록",
+                "subagent_type": "errand",
+            }))
+            .expect("a launch");
+            let mut started = None;
+            super::super::execute_agent_with_spawn(input, |job| {
+                started = Some(job);
+                Ok(())
+            })
+            .expect("the helper starts");
+            let job = started.expect("a job");
+            let plan =
+                av::plan_auto_verify(&job, &passing_completion(None), runtime::Attendance::Unattended, None, epoch(0));
+            assert_eq!(matches!(plan, Some(av::LoopPlan::Launch(_))), checked, "{tools}: {plan:?}");
+        }
     }
 
     /// P2 live: the verifier's failing verdict plans an implementer retry that
