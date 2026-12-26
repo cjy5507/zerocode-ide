@@ -245,6 +245,28 @@ fn named_commands(text: &str) -> Vec<Command> {
     commands
 }
 
+/// The end of the runtime cuts every request on it, and the logins of ChatGPT and
+/// of MCP servers are renewed there. So the end waits for a renewal first.
+#[test]
+fn a_renewal_on_the_runtime_is_over_before_the_runtime_ends() {
+    use std::time::Duration;
+
+    let tokio_rt = super::tokio_runtime().expect("a runtime");
+    let (begins, begun) = std::sync::mpsc::channel();
+    let (writes, written) = std::sync::mpsc::channel();
+    tokio_rt.spawn(async move {
+        let _renewal = api::oauth_store::Renewal::begin();
+        let _ = begins.send(());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = writes.send(());
+    });
+    begun.recv().expect("the renewal runs");
+
+    super::leave_runtime(tokio_rt, Some(Duration::from_millis(10)));
+
+    assert!(written.try_recv().is_ok(), "the end of the runtime cut a renewal");
+}
+
 /// A zo that cannot open its session says why on its terminal as well as in
 /// its log (t-12063): the folder it was started in, and zo's own reason, on
 /// the one line a pane's last words are read from.

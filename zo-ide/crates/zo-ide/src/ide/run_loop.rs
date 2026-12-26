@@ -40,9 +40,9 @@ const PASTE_MODE_ON: &str = "\u{1b}[?2004h";
 const PASTE_MODE_OFF: &str = "\u{1b}[?2004l";
 /// 유휴 상태에서 Ctrl-C 두 번이 이 간격 안에 오면 종료.
 const DOUBLE_INTERRUPT_WINDOW: Duration = Duration::from_secs(1);
-/// How long a run has to leave once a SIGTERM came.
-#[cfg(unix)]
-const SIGTERM_GRACE: Duration = Duration::from_secs(5);
+/// How long a run has to leave once a SIGTERM came, and a login that is being
+/// renewed to reach its file.
+pub const LEAVE_GRACE: Duration = Duration::from_secs(5);
 
 /// Restores bracketed-paste mode (`PASTE_MODE_OFF`) on every exit path when
 /// plain mode enabled it, including errors returned by `finalize_run`.
@@ -93,9 +93,9 @@ struct CtrlC {
 
 /// Turns `true` with the first SIGTERM: an interrupt after which the run
 /// opens no further turn and leaves. This process and the commands it waits
-/// for, a helper's included, do not outlive [`SIGTERM_GRACE`]. A second signal
-/// says nothing new: `timeout` always sends two, one to the process and one to
-/// its group.
+/// for, a helper's included, do not outlive [`LEAVE_GRACE`] unless a login is
+/// being renewed then. A second signal says nothing new: `timeout` always sends
+/// two, one to the process and one to its group.
 fn hear_sigterm() -> watch::Receiver<bool> {
     let (heard, sigterm) = watch::channel(false);
     #[cfg(unix)]
@@ -110,8 +110,9 @@ fn hear_sigterm() -> watch::Receiver<bool> {
         std::thread::spawn(move || {
             if listener.is_ok_and(|mut listener| own.block_on(listener.recv()).is_some()) {
                 let _ = heard.send(true);
-                std::thread::sleep(SIGTERM_GRACE);
+                std::thread::sleep(LEAVE_GRACE);
                 runtime::end_foreground_commands();
+                api::oauth_store::let_renewals_finish(LEAVE_GRACE);
                 std::process::exit(143);
             }
         });

@@ -72,6 +72,8 @@ fn main() -> ExitCode {
     // A helper still at work ends with the process, and so does its command.
     #[cfg(unix)]
     runtime::end_foreground_commands();
+    // It or a thread of the model list may renew a login just now.
+    api::oauth_store::let_renewals_finish(run_loop::LEAVE_GRACE);
     match ended {
         Ok((reason, code)) => {
             process_exit.finish(reason);
@@ -260,7 +262,7 @@ fn run(
         // A tool thread may still read the parent's answer to an MCP call that
         // was given up, and the parent answers when its server does. The end
         // waits for it as long as for any other call on the channel.
-        tokio_rt.shutdown_timeout(runtime::subagent_panes::Limits::load().channel_timeout);
+        leave_runtime(tokio_rt, Some(runtime::subagent_panes::Limits::load().channel_timeout));
         return ended;
     }
 
@@ -332,14 +334,16 @@ fn run(
     // 모드 이분법: 사람의 터미널이면 codex 문법의 대화형 프런트, 그 밖(파이프·
     // 리다이렉트·`--plain`)이면 기존 append-only 경로 그대로다. 파이프 골든은
     // 이 분기 뒤에서도 바이트 하나 안 바뀐다.
-    let (reason, exit_code) = run_frontend(
+    let ended = run_frontend(
         &tokio_rt,
         session,
         launch.render,
         launch.last_message,
         interactive,
         launch.headless_loop,
-    )?;
+    );
+    leave_runtime(tokio_rt, None);
+    let (reason, exit_code) = ended?;
     Ok((reason_label(reason), exit_code))
 }
 
@@ -833,6 +837,17 @@ fn open_events_channel(
     let discovery_file = config.discovery_file.clone();
     events::install(channel);
     Ok(discovery_file)
+}
+
+/// End the runtime of a front end that has returned, and wait for what its tools
+/// still do on threads, `within` at most where that is given. This cuts every
+/// request on the runtime, so a login that is renewed there reaches its file first.
+fn leave_runtime(tokio_rt: tokio::runtime::Runtime, within: Option<std::time::Duration>) {
+    api::oauth_store::let_renewals_finish(run_loop::LEAVE_GRACE);
+    match within {
+        Some(within) => tokio_rt.shutdown_timeout(within),
+        None => drop(tokio_rt),
+    }
 }
 
 /// The runtime both front-ends run on.

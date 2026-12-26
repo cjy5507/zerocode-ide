@@ -1939,6 +1939,53 @@ async fn sigterm_ends_a_command_no_stop_reaches_after_its_grace() {
     assert!(!status.success());
 }
 
+/// A run that ends while the login of an MCP server is being renewed has the new one in
+/// its file: the server takes the old one back with its answer.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_ends_while_a_login_is_renewed_keeps_the_new_one() {
+    let f = Fixture::new();
+    let [started, asked] = ["started", "asked"].map(|name| f.root.path().join(name));
+    let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", endpoint.local_addr().unwrap());
+    let servers = json!({"mcpServers": {"srv": {"type": "http", "url": format!("{base}/mcp")}}});
+    fs::write(f.home.join("settings.json"), servers.to_string()).unwrap();
+    let spent = json!({
+        "accessToken": "token-1", "refreshToken": "refresh-1", "expiresAt": 1, "clientId": "the-client",
+        "serverUrl": format!("{base}/mcp"), "tokenUrl": format!("{base}/token"),
+    });
+    let credentials = f.home.join("credentials.json");
+    fs::write(&credentials, json!({"mcp_oauth": {"srv": spent}}).to_string()).unwrap();
+    let endpoint_asked = asked.clone();
+    let renewal = tokio::spawn(async move {
+        let (mut stream, _) = endpoint.accept().await.unwrap();
+        let form = read_request_body(&mut stream).await.unwrap();
+        fs::write(endpoint_asked, b"").unwrap();
+        // Longer than the run needs to its end, shorter than its end waits for a login.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let token = json!({"access_token": "token-2", "refresh_token": "refresh-2", "expires_in": 3600}).to_string();
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+        let _ = stream.write_all(format!("{head}\r\nContent-Length: {}\r\n\r\n{token}", token.len()).as_bytes()).await;
+        form
+    });
+    // The run waits until the endpoint is asked. Then it is over at once.
+    let (address, _requests, server) = spawn_cancel_sse_server(vec![
+        preamble_and_held_bash_sse("기다립니다", &started, &asked),
+        plain_text_sse("msg_done", "끝"),
+    ])
+    .await;
+
+    let output = Fixture::run_command(one_shot_with_full_access(&f, address), "").await;
+    server.abort();
+
+    success(&output);
+    assert!(asked.exists(), "nothing was renewed\n{}", diagnostic(&output));
+    let form = renewal.await.unwrap();
+    assert!(form.contains("refresh_token=refresh-1"), "{form}");
+    let held: Value = serde_json::from_str(&fs::read_to_string(&credentials).unwrap()).unwrap();
+    assert_eq!(held["mcp_oauth"]["srv"]["refreshToken"], "refresh-2", "{held}\n{}", diagnostic(&output));
+}
+
 async fn wait_for_idle_model_reply(
     input: &mut tokio::process::ChildStdin,
     output_lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
