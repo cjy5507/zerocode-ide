@@ -291,13 +291,15 @@ pub fn nested() -> bool {
     NESTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The mode this process runs sub-agents in.
+/// The mode this process runs a sub-agent in. A helper a skill brings
+/// (`of_a_skill`) does a part of that skill's work and is not one to watch: it
+/// gets a pane only where the person asked for panes.
 ///
 /// One place, read at each spawn rather than cached: a person who changes the
 /// setting mid-session gets the answer they just wrote, and nothing has to
 /// invalidate anything.
 #[must_use]
-pub fn mode() -> SubagentMode {
+pub fn mode(of_a_skill: bool) -> SubagentMode {
     let asked = std::env::var(MODE_ENV).ok();
     let choice = choice_from(
         asked.as_deref(),
@@ -307,7 +309,7 @@ pub fn mode() -> SubagentMode {
         choice,
         &TeamEvidence::from_env(),
         PaneBackend::HERE,
-        on_screen(),
+        on_screen() && !of_a_skill,
         nested(),
     )
 }

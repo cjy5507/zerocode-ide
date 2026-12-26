@@ -1552,6 +1552,7 @@ fn only_the_persons_own_definition_names_their_model() {
         permission: None,
         permission_mode: None,
         persons: true,
+        of_a_skill: false,
     };
     let repositorys = CustomAgent { persons: false, ..persons.clone() };
     assert_eq!(super::persons_custom_agent_model(Some(&persons)), Some("claude-fable-5"));
@@ -1598,6 +1599,7 @@ fn custom_agent_tools_override_resolved_allowlist() {
         permission: None,
         permission_mode: None,
         persons: true,
+        of_a_skill: false,
     };
     let tools = allowed_tools_for_resolved("triage", Some(&custom));
     assert_eq!(tools.len(), 2);

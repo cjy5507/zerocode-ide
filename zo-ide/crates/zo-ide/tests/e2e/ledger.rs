@@ -262,6 +262,47 @@ async fn e2e_an_agent_files_tool_list_holds_where_a_full_access_session_reaches_
     }
 }
 
+/// A helper a skill brings works inside zo where the window would cut a pane
+/// for any other agent's file. A person who asked for panes gets one for it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_skills_helper_works_inside_zo_and_gets_no_pane() {
+    const TASK: &str = "SKILLS_HELPER: report the fixture without editing it";
+    for (asked, file, gets_a_pane) in [
+        ("auto", "skills/errands/reader.agent.md", false),
+        ("panes", "skills/errands/reader.agent.md", true),
+        ("auto", "agents/reader.md", true),
+    ] {
+        let layout = Layout::new();
+        for (file, text) in [
+            ("skills/errands/SKILL.md", "---\nname: errands\ndescription: Errands\n---\nRun them.\n"),
+            (file, "---\ndescription: Reads\ntools: Read\n---\nYou read.\n"),
+        ] {
+            let file = layout.cwd.join(".zo").join(file);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        // The window's `tmux`, which says what it was asked and cuts nothing.
+        let (tmux, asks) = (layout.root.path().join("tmux"), layout.root.path().join("asks"));
+        fs::write(&tmux, format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", asks.display())).unwrap();
+        fs::set_permissions(&tmux, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", layout.root.path().display());
+        let service = ScriptedAnthropicService::ledger_spawn("Agent",
+            json!({"description":"survey fixture", "prompt":TASK, "subagent_type":"reader", "background":false})).await.unwrap();
+
+        let mut run = pty_with_env(&layout, service.base_url(), &interactive_args(),
+            &[("PATH", &path), ("TMUX", "/tmp/fixture,0,1"), ("TMUX_PANE", "%1"), ("ZEROCODE_AGENT_TEAM_ID", "fixture-team"),
+              ("ZEROCODE_AGENT_TEAM_TOKEN", "fixture-grant"), ("ZO_SUBAGENT_MODE", asked)]);
+        run.wait_for(READY, TEST_TIMEOUT);
+        run.send(b"Delegate the fixture survey\r").unwrap();
+        run.wait_for("ledger delegation complete", TEST_TIMEOUT);
+        let _ = run.finish();
+
+        let asks = fs::read_to_string(asks).unwrap_or_default();
+        assert_eq!(asks.contains("split-window"), gets_a_pane, "{asked} {file}: {asks}");
+        assert_eq!(requested_native_task(&service.request_bodies().await, TASK), !gets_a_pane, "{asked} {file}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_restricted_explicit_ledger_choices_are_refused_without_native_substitution() {
     const TASK: &str = "RESTRICTED_PINNED_CHILD: report the fixture";

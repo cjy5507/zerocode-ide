@@ -1122,12 +1122,14 @@ fn refuse_unreadable_definition(subagent_type: Option<&str>) -> Result<(), ToolE
 }
 
 /// Whether the agent's own file holds it to a tool list, permission rules or a
-/// mode below full access, or cannot be read, so that nobody knows.
+/// mode below full access, or cannot be read, so that nobody knows. The helper
+/// of a skill is held to its place inside zo.
 fn limited_by_its_file(input: &AgentInput) -> bool {
     let (_, agent) = resolve_subagent_type_and_custom_agent(input.subagent_type.as_deref());
     custom::unreadable_definition(input.subagent_type.as_deref()).is_some()
         || agent.is_some_and(|agent| {
-            agent.tools.is_some()
+            agent.of_a_skill
+                || agent.tools.is_some()
                 || agent.permission.is_some()
                 || agent.permission_mode.is_some_and(|mode| mode != PermissionMode::DangerFullAccess)
         })
@@ -1190,7 +1192,9 @@ pub(crate) fn execute_agent_with_parent_model_and_hooks(
         || input.launch.effort.is_some() || input.launch.worktree.is_some() {
         return Err(ledger::unavailable_launch());
     }
-    match runtime::subagent_panes::mode() {
+    let of_a_skill =
+        input.subagent_type.as_deref().and_then(load_custom_agent).is_some_and(|agent| agent.of_a_skill);
+    match runtime::subagent_panes::mode(of_a_skill) {
         runtime::subagent_panes::SubagentMode::Panes => {
             execute_agent_with_spawn_and_parent_model_and_hooks(
                 input,
