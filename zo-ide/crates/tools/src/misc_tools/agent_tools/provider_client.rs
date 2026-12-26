@@ -1373,6 +1373,10 @@ impl ProviderRuntimeClient {
                 // released (Drop) before any cool-down re-wait so a parked agent
                 // never holds a slot hostage.
                 let permit = self.governor().acquire(self.api_concurrency);
+                // The wait for a slot hears no stop, so it is asked here.
+                if self.is_cancelled() {
+                    return Err(RuntimeError::new("agent cancelled"));
+                }
                 // Request is about to open: the model is now genuinely working.
                 // The first streamed-text flush (or tool start) clears this.
                 stamp_phase(manifest_path.as_deref(), Some("thinking"));
@@ -2468,6 +2472,48 @@ mod tests {
         let error = answer.expect_err("nobody answered").to_string();
         assert!(said, "the helper did not wait for the network: {error}");
         assert!(error.contains("agent cancelled"), "{error}");
+    }
+
+    /// A helper cancelled while it waits for a slot opens no request when the
+    /// slot comes. The provider is a local port that never answers.
+    #[test]
+    fn a_helper_cancelled_in_its_wait_for_a_slot_opens_no_request() {
+        use runtime::ApiClient as _;
+
+        let _env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _quota = crate::tests::isolated_quota();
+        let (dir, manifest_path) = temp_tail_manifest("slot");
+        let provider = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let base_url = format!("http://{}", provider.local_addr().expect("its address"));
+        let driver = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let cancel = runtime::HookAbortSignal::new();
+        let mut agent = agent_at(&base_url, &driver).with_manifest_path(manifest_path.clone());
+        agent.cancel_signal = Some(cancel.clone());
+        agent.api_concurrency = Some(1);
+        let slot = agent.governor().acquire(agent.api_concurrency);
+        let request = std::thread::spawn(move || agent.stream_within(one_question(), Duration::from_secs(5)));
+        let asked = std::time::Instant::now();
+        let mut waits = false;
+        while !waits && asked.elapsed() < Duration::from_secs(20) {
+            waits = std::fs::read_to_string(&manifest_path)
+                .is_ok_and(|record| record.contains("waiting for api slot"));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel.abort();
+        drop(slot);
+        let answer = request.join().expect("the request ends");
+        let record = std::fs::read_to_string(&manifest_path).expect("the helper's record");
+        let _ = std::fs::remove_dir_all(dir);
+
+        assert!(waits, "the helper did not wait for a slot: {answer:?}");
+        let error = answer.expect_err("nobody answered").to_string();
+        assert!(error.contains("agent cancelled"), "{error}");
+        // The record names what comes next before it begins.
+        assert!(record.contains("waiting for api slot"), "a cancelled helper went on to its request: {record}");
     }
 
     /// Behind a proxy a helper takes a lost connection as any other failure, as
