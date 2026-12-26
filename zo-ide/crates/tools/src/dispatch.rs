@@ -388,26 +388,13 @@ pub(crate) fn finish_successful_tool_output(
     }
 
     // A bash run past its in-memory cap points at the spill holding every
-    // byte; that — not the capped envelope — is what is kept and what the
-    // fold reads, so the middle the cap dropped is neither lost to
-    // `retrieve_tool_output` nor invisible to the digester.
-    let raw_spill = shell_run.as_ref().and_then(|run| run.raw_output_path.as_deref()).and_then(read_spill);
-    let whole = raw_spill.as_deref().map_or_else(
-        || uncut_text(canonical_ref, &enriched, text, shell_run.as_ref()),
-        Cow::Borrowed,
-    );
-    // r41: an over-cap result of a line-stream tool is folded by the provider's
-    // fast model into the lines that matter, checked verbatim against the
-    // source, instead of the blind head+tail cut. The plain-text view is what
-    // the digester reads, and `None` keeps the cut exactly as it was.
-    let content = crate::tool_digest::digest_over_cap(
-        ctx,
-        canonical_ref,
-        input,
-        raw_spill.as_deref().unwrap_or(&compressed.content),
-        limit,
-    )
-    .map_or(truncated.content, |folded| under_the_first_line(folded, shell_run.as_ref()));
+    // byte; that — not the capped envelope — is what is kept, so the middle
+    // the cap dropped is not lost to `retrieve_tool_output`.
+    let whole = shell_run
+        .as_ref()
+        .and_then(|run| run.raw_output_path.as_deref())
+        .and_then(read_spill)
+        .map_or_else(|| uncut_text(canonical_ref, &enriched, text, shell_run.as_ref()), Cow::Owned);
     // CCR retrieve half: tell the model how to get the cut bytes back, unless
     // they could not be kept — a store failure must not advertise an id that
     // cannot be resolved.
@@ -418,8 +405,8 @@ pub(crate) fn finish_successful_tool_output(
         // what was cut), and raw text after that envelope would hand the model
         // — and the wire seam's re-parse — invalid JSON. Every non-JSON result
         // takes the fallback.
-        Some(sha256) => embed_recovery_notice(content, &recovery_notice(&sha256)),
-        None => content,
+        Some(sha256) => embed_recovery_notice(truncated.content, &recovery_notice(&sha256)),
+        None => truncated.content,
     }
 }
 
@@ -470,7 +457,7 @@ fn task_log(canonical_ref: &str, enriched: &str) -> Option<String> {
 /// Whether a run's result holds all it printed, so its text is measured as
 /// the model reads it: not the JSON around it, where a line break and a quote
 /// are two characters each. 921 runs in the 14 days to 2026-12-24 were cut
-/// though their text fit, and 321 of them went to the fast model first.
+/// though their text fit.
 ///
 /// Not a run whose middle only its spill holds.
 fn holds_all_it_printed(run: &runtime::BashCommandOutput) -> bool {
@@ -493,19 +480,6 @@ fn read_spill(path: &str) -> Option<String> {
     std::fs::read(path)
         .ok()
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// A fold of a run, under the line the run's cut would have opened on: how it
-/// ended, and the file holding every byte of it with the tool that reads it
-/// (t-115139 Z1). The fold says how many lines it kept and neither of those:
-/// a `cat` of seven files folded to one file's twelve lines left the model
-/// guessing what was missing, and a test run that failed came back with no
-/// word that it had.
-fn under_the_first_line(folded: String, run: Option<&runtime::BashCommandOutput>) -> String {
-    match run {
-        Some(run) => run.first_line() + &folded,
-        None => folded,
-    }
 }
 
 fn recovery_notice(sha256: &str) -> String {
@@ -1650,6 +1624,9 @@ mod auto_format_guard_tests {
         let lines: Vec<&str> = run.lines().collect();
         assert_eq!((lines.len(), lines[449]), (2001, "out 0449 detail"));
         assert_eq!((lines[1000], lines[1001]), ("── stderr ──", "err 0000 detail"));
+        // Past what a run holds in memory its spill is kept, with the middle.
+        let run = kept(&ask("bash", serde_json::json!({ "command": "seq 1 20000", "timeout": 20000 })));
+        assert_eq!((run.lines().count(), run.lines().nth(8_999)), (20_000, Some("9000")));
 
         // The read starts past the file's first line, where a kept copy of it
         // would count its lines as no one else does.
@@ -1666,7 +1643,7 @@ mod auto_format_guard_tests {
         assert!(cut.notice.is_some_and(|note| note.contains("re-read a narrower window with offset/limit")));
         let again = read(serde_json::json!({ "path": path, "offset": 1200, "limit": 2 }));
         assert_eq!(again.content.trim_end(), "row 1200 of a file\nrow 1201 of a file");
-        assert_eq!(std::fs::read_dir(&kept_in).expect("the store").count(), 1, "the run alone is kept");
+        assert_eq!(std::fs::read_dir(&kept_in).expect("the store").count(), 2, "the runs alone are kept");
         let _ = std::fs::remove_dir_all(&folder);
     }
 
@@ -2031,34 +2008,5 @@ mod auto_format_guard_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&artifact_dir);
-    }
-}
-
-#[cfg(test)]
-mod whole_output_tests {
-    use super::{shell_run, under_the_first_line};
-
-    /// A fold of a cut run opens on how the run ended, the file holding all of
-    /// it and the tool that reads it (t-115139 Z1); a fold of anything else is
-    /// left as it is.
-    #[test]
-    fn a_fold_of_a_run_says_how_it_ended_and_where_the_whole_output_is() {
-        let envelope = serde_json::json!({
-            "stdout": "head", "stderr": "", "rawOutputPath": "/tmp/zo-bash-raw/1-2-3.log", "interrupted": false,
-            "returnCodeInterpretation": "exit_code:101",
-        })
-        .to_string();
-        let folded = "[digest] fast-model read 468 lines (16716 chars) of bash output and kept 12 verbatim; ⋯ marks omitted runs.\n# README";
-        let named = under_the_first_line(folded.to_string(), shell_run("bash", &envelope).as_ref());
-        assert_eq!(
-            named.lines().next(),
-            Some("[bash] exit: exit_code:101 · output cut in the middle — whole output: /tmp/zo-bash-raw/1-2-3.log — Read it with offset/limit"),
-            "{named}"
-        );
-        assert!(named.ends_with(folded), "{named}");
-        assert_eq!(shell_run("grep_search", &envelope), None);
-        assert_eq!(under_the_first_line(folded.to_string(), None), folded);
-        let fit = serde_json::json!({ "stdout": "short", "stderr": "", "rawOutputPath": null, "interrupted": false }).to_string();
-        assert_eq!(under_the_first_line(folded.to_string(), shell_run("bash", &fit).as_ref()), format!("[bash]\n{folded}"));
     }
 }

@@ -139,8 +139,10 @@ pub(crate) use self::completion::{
 pub(crate) use self::manifest::{
     AgentActivitySnapshot, agent_activity_snapshot_by_id, persist_agent_terminal_state,
 };
+#[cfg(test)]
+pub(crate) use self::provider_client::build_provider_client_for_agent;
 pub(crate) use self::provider_client::{
-    build_provider_client_for_agent, build_provider_client_for_the_sessions_fast_model,
+    build_provider_client_on_the_sessions_login,
     claude_login_read_again, goes_the_sessions_way, push_output_block, renew_claude_login,
 };
 pub(crate) use self::rate_limit::{

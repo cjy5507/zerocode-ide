@@ -1962,7 +1962,7 @@ mod headroom_penalty_tests {
     #[test]
     fn fallback_candidates_exclude_the_selected_model_across_a_service_tier_suffix() {
         use crate::model_router::{RouteRole, RouteRequest, RoutingTarget};
-        use crate::{model_inventory_from_authorized_providers, route_model_fallback_candidates};
+        use crate::{model_inventory::model_inventory_from_authorized_providers, route_model_fallback_candidates};
 
         let selected = "gpt-5.6-terra";
         let inventory = model_inventory_from_authorized_providers(
@@ -2002,7 +2002,7 @@ mod headroom_penalty_tests {
     #[test]
     fn fallback_candidates_do_not_spend_two_slots_on_one_model_family() {
         use crate::model_router::{RouteRole, RouteRequest, RoutingTarget};
-        use crate::{model_inventory_from_authorized_providers, route_model_fallback_candidates};
+        use crate::{model_inventory::model_inventory_from_authorized_providers, route_model_fallback_candidates};
 
         let selected = "gpt-5.6-terra";
         let inventory = model_inventory_from_authorized_providers(
@@ -2045,7 +2045,7 @@ mod headroom_penalty_tests {
     #[test]
     fn fallback_candidates_keep_distinct_bracketed_custom_models() {
         use crate::model_router::{RouteRole, RouteRequest, RoutingTarget};
-        use crate::{model_inventory_from_authorized_providers, route_model_fallback_candidates};
+        use crate::{model_inventory::model_inventory_from_authorized_providers, route_model_fallback_candidates};
 
         let selected = "acme-house[blue]";
         let inventory = model_inventory_from_authorized_providers(

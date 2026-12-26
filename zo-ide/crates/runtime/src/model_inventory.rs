@@ -68,8 +68,10 @@ pub fn tier_descriptors_of(models: &[(ProviderKind, &str)]) -> Vec<ModelDescript
         .collect()
 }
 
-#[must_use]
-pub fn model_inventory_from_authorized_providers(
+/// The inventory of these providers and models alone, for the tests of the
+/// router.
+#[cfg(test)]
+pub(crate) fn model_inventory_from_authorized_providers(
     default_model: &str,
     authorized_providers: &[ProviderKind],
     custom_models: &[(String, Vec<String>)],
@@ -354,8 +356,7 @@ fn is_deep_flagship(id: &str, priors: &api::RouterPriors) -> bool {
 /// this keeps the capability axis in lockstep with [`declared_tiers_for_model`]'s
 /// tier axis: a model cannot end up with `ModelTier::Fast` but no
 /// `ModelCapability::Fast`, which would silently exclude it from the Fast
-/// role's `capability(Fast)+tier(Fast)` selector (the regression this fixes —
-/// see `tools::fast_model`).
+/// role's `capability(Fast)+tier(Fast)` selector (the regression this fixes).
 fn is_fast_capable(id: &str) -> bool {
     is_small_model(&id.to_ascii_lowercase())
         || matches!(api::declared_model_class(id), Some(api::ModelClass::Fast))
@@ -1012,10 +1013,9 @@ mod capability_table_tests {
         // before this fix it gained `ModelTier::Fast` (via declared class)
         // but NOT `ModelCapability::Fast` (still gated on `is_small_model`) —
         // a split-brain that silently excluded it from the Fast role's
-        // `capability(Fast)+tier(Fast)` selector (caught by
-        // `tools::fast_model`'s `the_fast_tier_follows_the_sessions_provider_and_no_written_id`,
-        // which regressed to `gpt-5.3-codex-spark` instead of picking the
-        // newer, provider-declared-fast `gpt-5.6-luna`).
+        // `capability(Fast)+tier(Fast)` selector: it fell back to
+        // `gpt-5.3-codex-spark` instead of picking the newer,
+        // provider-declared-fast `gpt-5.6-luna`.
         assert!(capabilities_for_model("gpt-5.6-luna").contains(&ModelCapability::Fast));
         assert!(tiers_for_model("gpt-5.6-luna").contains(&ModelTier::Fast));
         // gpt-5.6-sol/terra are NOT declared fast, so this does not

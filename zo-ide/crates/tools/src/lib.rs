@@ -36,7 +36,6 @@ mod cron_tools;
 mod dispatch;
 pub mod capability;
 pub mod error;
-mod fast_model;
 mod file_tools;
 mod image_tools;
 mod file_write_lease;
@@ -49,7 +48,6 @@ mod registry;
 mod repl_kernel;
 mod schema_scalars;
 mod task_tools;
-mod tool_digest;
 pub mod wakeup_store;
 mod web_tools;
 mod workflow_tools;
@@ -59,7 +57,6 @@ mod worktree_tools;
 pub use worktree_tools::prepare_start_worktree;
 
 // Public API.
-pub use tool_digest::{configure_tool_digest, ToolDigestMode, TOOL_DIGEST_ENV};
 pub use codegraph_tools::{codegraph_cache_path, prune_old_codegraph_caches_under};
 pub use aliases::canonical_tool_name;
 pub use bash_redirect::{dedicated_read_for, DedicatedRead};

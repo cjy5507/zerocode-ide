@@ -19,11 +19,10 @@ use crate::file_ops::{ReadFileOutput, TextFilePayload};
 /// back: held when the result is stored, and on the wire for a read stored
 /// before reads had a cap (`context_compression`).
 ///
-/// A shell run has it too. Held to 16,384 it sent web pages and long diffs to
-/// the small model that shortens, and the conversation stood still meanwhile:
-/// 1,157 answers in the 14 days to 2026-12-27, about 10 s each, one in five
-/// looked up again for what had been left out. 831 of them fit here, for 0.5 %
-/// more of what those days cost.
+/// A shell run has it too. At 16,384, 1,157 answers in the 14 days to
+/// 2026-12-27 were shortened, and one in five of them was looked up again for
+/// what had been left out. 831 of them fit here, for 0.5 % more of what those
+/// days cost.
 pub(crate) const RESULT_MAX_CHARS: usize = 30_000;
 
 /// Configuration for the output-truncation middleware.

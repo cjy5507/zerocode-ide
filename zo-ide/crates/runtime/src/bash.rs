@@ -167,8 +167,8 @@ impl BashCommandOutput {
 
     /// The line a plain-text view of this run opens on: how it ended, what
     /// the text under it leaves out and where the whole of it is. The wire's
-    /// view, the cut at the result cap and a fold by a fast model all take it
-    /// from here, and `view_envelope` reads it back.
+    /// view and the cut at the result cap take it from here, and
+    /// `view_envelope` reads it back.
     #[must_use]
     pub fn first_line(&self) -> String {
         let mut notes: Vec<String> = Vec::new();
@@ -3982,8 +3982,8 @@ enum SpillStream {
 
 /// The raw bytes of a run whose output outgrew `MAX_OUTPUT_BYTES`, kept in a
 /// temp file in arrival order so the whole thing stays readable — by the model
-/// through `rawOutputPath`, and by the dispatch seam that archives it and
-/// folds it — while memory stays bounded at one head buffer per stream.
+/// through `rawOutputPath`, and by the dispatch seam that keeps it — while
+/// memory stays bounded at a head and a tail per stream.
 ///
 /// Nothing is written until a stream actually overflows: the common short
 /// command never touches the disk. Until then each stream's bytes wait in

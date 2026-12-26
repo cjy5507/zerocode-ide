@@ -640,7 +640,7 @@ fn a_helpers_client_is_built_where_the_models_home_says() {
     // person's own endpoint. On a machine that holds no Claude login the
     // Anthropic road ends by saying whose credential it lacks; no other road
     // names Anthropic.
-    let built = |model: &str| match build_provider_client_for_agent(model) {
+    let built = |model: &str| match build_provider_client_for_agent(model, false) {
         Ok(client) => Ok((client.provider_kind(), format!("{client:?}").contains(OWN_ENDPOINT))),
         Err(error) if error.contains("Anthropic") => Ok((ProviderKind::Anthropic, false)),
         Err(error) => Err(error),
@@ -685,13 +685,13 @@ fn a_helper_is_not_built_elsewhere_once_the_sessions_own_provider_is_gone() {
         runtime::model_home::held(SERVED).map(|held| held.home),
         Some(ModelHome::Own("zqown".to_string()))
     );
-    assert!(build_provider_client_for_agent(SERVED).is_ok(), "at the provider that serves it");
+    assert!(build_provider_client_for_agent(SERVED, false).is_ok(), "at the provider that serves it");
 
     drop(declared);
     let _gone = OwnProviders::declared(&env, "[]");
     // Nobody declares it now: by its name it is OpenAI's, and this machine holds a key for that.
     assert_eq!(ModelHome::of(SERVED), ModelHome::BuiltIn(api::ProviderKind::OpenAi));
-    let refused = build_provider_client_for_agent(SERVED).expect_err("a client for another provider");
+    let refused = build_provider_client_for_agent(SERVED, false).expect_err("a client for another provider");
     assert!(refused.contains("`zqown`") && refused.contains("its row is gone"), "{refused}");
 }
 
@@ -727,7 +727,7 @@ fn a_running_session_keeps_its_helpers_where_its_client_was_built() {
     ];
     // The provider a helper on `model` is built for; the Anthropic road ends
     // by naming the credential this machine lacks, and no other road does.
-    let built = |model: &str| match build_provider_client_for_agent(model) {
+    let built = |model: &str| match build_provider_client_for_agent(model, false) {
         Ok(client) => Ok(client.provider_kind()),
         Err(error) if error.contains("Anthropic") => Ok(ProviderKind::Anthropic),
         Err(error) => Err(error),
@@ -791,15 +791,15 @@ fn a_running_session_keeps_its_helpers_where_its_client_was_built() {
     assert!(!refused(helper(LISTED, LEG)));
 }
 
-/// The fast model of the session's provider is asked on the login the
+/// A model asked for the session at its provider is asked on the login the
 /// session is on. Its own catalog row pins no login, and built by that row
-/// alone a session pinned to its API key had its tool output folded on
-/// whichever login the machine holds for the provider — the same provider,
-/// another account. Only that is changed: a session on any login pins
-/// nothing, a model pinned by its own row keeps its pin, and a model on
-/// another provider is never put on the session's login.
+/// alone a session pinned to its API key was answered on whichever login the
+/// machine holds for the provider — the same provider, another account. Only
+/// that is changed: a session on any login pins nothing, a model pinned by its
+/// own row keeps its pin, and a model on another provider is never put on the
+/// session's login.
 #[test]
-fn the_sessions_fast_model_is_built_on_the_login_the_session_is_pinned_to() {
+fn a_model_asked_for_the_session_is_built_on_the_login_the_session_is_pinned_to() {
     use super::provider_client::on_the_sessions_login;
     use crate::tests::RunningSession;
     use api::{AuthRoute, ProviderKind};
@@ -832,15 +832,12 @@ fn the_sessions_fast_model_is_built_on_the_login_the_session_is_pinned_to() {
     assert_eq!(login(on(ProviderKind::Google, AuthRoute::Auto), "gemini-zq-9"), AuthRoute::Auto);
 }
 
-/// The fold and the probe ask the session's fast model on the login the
-/// session is on, and a helper on that model is built by the model's own row.
-/// Seen here by the login a client cannot be built on: the machine holds an
-/// API key for Google and no OAuth login.
-///
-/// The session runs on a row of its own under Google, so that its provider's
-/// fast model is another model.
+/// What is asked for the session is asked on the login the session is on, and
+/// a helper on the same model is built by the model's own row. Seen here by
+/// the login a client cannot be built on: the machine holds an API key for
+/// Google and no OAuth login.
 #[test]
-fn the_fast_model_is_asked_on_the_sessions_login_and_a_helper_on_its_own_rows() {
+fn what_is_asked_for_the_session_goes_on_its_login_and_a_helper_on_its_own_rows() {
     use crate::tests::{OwnProviders, RunningSession};
     use api::{AuthRoute, ProviderKind};
     use runtime::model_catalog::CatalogProvider;
@@ -854,24 +851,23 @@ fn the_fast_model_is_asked_on_the_sessions_login_and_a_helper_on_its_own_rows() 
     let _machine = a_machine_with_no_login(&env, config_home.path());
     // No provider of the person's: every name here is a built-in one's.
     let _providers = OwnProviders::declared(&env, "[]");
-    let fast = crate::fast_model::fast_tier_model(Some(SESSION)).expect("Google has a fast tier of its own");
-    assert_ne!(fast, SESSION, "fixture: the fast model is not the session's own");
+    let other = latest_google_model();
     let google = |auth_route: AuthRoute| Held {
         home: ModelHome::BuiltIn(ProviderKind::Google),
         catalog_provider: None,
         auth_route,
     };
-    let asked = || build_provider_client_for_the_sessions_fast_model(&fast, SESSION).map(|_| ());
+    let asked = || build_provider_client_on_the_sessions_login(other, SESSION).map(|_| ());
 
     // A session pinned to its OAuth login.
     let _session = RunningSession::built_now(&env, SESSION);
     hold(SESSION, google(AuthRoute::OAuth));
     assert!(
         asked().is_err_and(|why| why.contains("oauth credentials")),
-        "the fast model is asked on the session's login"
+        "the model is asked on the session's login"
     );
-    if let Err(why) = build_provider_client_for_agent(&fast) {
-        panic!("a helper on `{fast}` is built by the model's own row (the session runs on `{SESSION}`): {why}");
+    if let Err(why) = build_provider_client_for_agent(other, false) {
+        panic!("a helper on `{other}` is built by the model's own row (the session runs on `{SESSION}`): {why}");
     }
     // A session on any login pins nothing.
     hold(SESSION, google(AuthRoute::Auto));

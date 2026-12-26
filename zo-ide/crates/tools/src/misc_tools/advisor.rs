@@ -171,9 +171,8 @@ pub(crate) fn run_advisor(ctx: &ToolContext) -> Result<String, ToolError> {
         .tool_cancel_signal()
         .map(|signal| signal.watch());
     // The sub-agent client, on the login the session is on where the advisor
-    // runs at the session's provider (named for the fast model, its first
-    // caller; nothing in it is about speed).
-    let mut client = super::build_provider_client_for_the_sessions_fast_model(&model, &caller)?;
+    // runs at the session's provider.
+    let mut client = super::build_provider_client_on_the_sessions_login(&model, &caller)?;
     let answer = answer_on_a_live_login(&mut client, &request, super::claude_login_read_again);
     let response = within(ADVICE_DEADLINE, cancel_watch, answer).map_err(|error| {
         kept_from_the_advisor(&format!(

@@ -341,7 +341,7 @@ impl ProviderRuntimeClient {
         let (selection, model) = agent_model_route(model);
         let fail_fast_on_rate_limit = !rate_limit_fallback_models.is_empty();
         let client =
-            build_provider_client_for_agent_with_rate_limit_failover(&selection, fail_fast_on_rate_limit)?;
+            build_provider_client_for_agent(&selection, fail_fast_on_rate_limit)?;
         Ok(Self {
             handle: shared_agent_runtime().handle().clone(),
             client,
@@ -449,7 +449,7 @@ impl ProviderRuntimeClient {
         if selection == self.model {
             return Ok(self.model.clone());
         }
-        let client = build_provider_client_for_agent_with_rate_limit_failover(
+        let client = build_provider_client_for_agent(
             &selection,
             !self.rate_limit_fallback_models.is_empty(),
         )?;
@@ -938,36 +938,31 @@ fn merge_route_effort(
     }
 }
 
-pub(crate) fn build_provider_client_for_agent(model: &str) -> Result<ProviderClient, String> {
-    build_provider_client_for_agent_with_rate_limit_failover(model, false)
-}
-
-fn build_provider_client_for_agent_with_rate_limit_failover(
+pub(crate) fn build_provider_client_for_agent(
     model: &str,
     fail_fast_on_rate_limit: bool,
 ) -> Result<ProviderClient, String> {
     build_as(model, &built_by(model), fail_fast_on_rate_limit)
 }
 
-/// The client for `fast_model`, the fast model of the provider the session
-/// on `session_model` runs on, on the login that session is on.
+/// The client for a model that is asked for the session on `session_model`
+/// — the Advisor's — on the login that session is on.
 ///
-/// The fast model has a row of its own in the catalog, and that row pins no
+/// The model has a row of its own in the catalog, and that row may pin no
 /// login. Built by it alone, a session whose own row was pinned to its API
-/// key had its tool output folded on whichever login the machine holds for
-/// that provider: the same provider, another account.
-pub(crate) fn build_provider_client_for_the_sessions_fast_model(
-    fast_model: &str,
+/// key was answered on whichever login the machine holds for that provider:
+/// the same provider, another account.
+pub(crate) fn build_provider_client_on_the_sessions_login(
+    model: &str,
     session_model: &str,
 ) -> Result<ProviderClient, String> {
-    build_as(fast_model, &on_the_sessions_login(built_by(fast_model), session_model), false)
+    build_as(model, &on_the_sessions_login(built_by(model), session_model), false)
 }
 
-/// Whether a client for `model`, built as the session's fast model's is
-/// ([`build_provider_client_for_the_sessions_fast_model`]), sends where the
-/// session on `session_model` sends and on the same login — the one road
-/// `auto` advice takes (review t-147804, 5). The session's own model goes
-/// its own way.
+/// Whether a client for `model`, built by
+/// [`build_provider_client_on_the_sessions_login`], sends where the session on
+/// `session_model` sends and on the same login — the one road `auto` advice
+/// takes (review t-147804, 5). The session's own model goes its own way.
 pub(crate) fn goes_the_sessions_way(model: &str, session_model: &str) -> bool {
     let session = built_by(session_model);
     let built = on_the_sessions_login(built_by(model), session_model);
