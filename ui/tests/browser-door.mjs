@@ -3853,6 +3853,7 @@ await test("a_press_by_words_keeps_its_numbers_when_a_press_moves_the_page", asy
 const TWINS = `<!doctype html><title>twins</title>
   <style>body{margin:0;font:16px/24px system-ui} ul{margin:0;padding:0} .off{position:absolute;opacity:0;width:0;height:0} .card{position:relative;display:block}
     .shade::after{content:"";position:absolute;inset:0} .over{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0} #chat{position:fixed;right:0;bottom:0}</style>
+  <div><nav><a id="shop" href="/shop" data-spot="1" data-item="shop">Shop</a></nav></div>
   <header><nav><a id="sale" href="/sale">Sale</a> <a id="help" href="/help" data-spot="1">Help</a></nav>
     <ul><li>Teapot <a href="/cart" data-id="17">Take out</a></li><li>Bulb <a href="/cart" data-id="18">Take out</a></li></ul></header>
   <main>
@@ -3882,7 +3883,7 @@ const TWINS = `<!doctype html><title>twins</title>
     <div style="height:900px"></div>
     <label class="card"><input class="over" id="fast" type="radio"><span id="quick">Fast delivery</span></label><button>Send</button>
   </main>
-  <footer><a href="/help" data-spot="9">Help</a></footer>
+  <footer><a href="/help" data-spot="9">Help</a><nav><a href="/shop" data-spot="9">Shop</a></nav></footer>
   <div id="chat" role="dialog"><button>Send</button></div>
   <dialog id="ask">Delete red.pdf? <button id="sure">Delete</button>
     <div style="height:200px;overflow:auto"><button>Choose</button><div style="height:600px"></div><button>Choose</button></div></dialog>
@@ -3917,6 +3918,7 @@ await test("a_press_by_words_goes_to_the_one_a_person_means_where_several_say_th
     for (const [words, more, went, why] of [
       ["Sale", {}, "sale", "the link called just so, not the cards that have it on a line"],
       ["Help", {}, "help", "one address in the page's header and its footer, apart by their counters alone"],
+      ["Shop", {}, "shop", "the same in the page's own nav bar and in its footer's"],
       ["Search", {}, "go", "the button, not the field of the same label beside it"],
       ["Seoul", {}, "seoul", "a choice, not the field these words were typed in"],
       ["Busan", {}, "busan", "the same, where the choice looks like no control"],
@@ -3951,7 +3953,7 @@ await test("a_press_by_words_goes_to_the_one_a_person_means_where_several_say_th
     await cards.close();
     if (added.code !== "not_one_named" || went) wrong.push(["Add", "links in the footers of two cards", went || added.code]);
     assert(!wrong.length, "another thing than a person means", wrong);
-    return "thirteen refused; twenty-one pressed";
+    return "thirteen refused; twenty-two pressed";
   } finally { await twins.close(); }
 });
 

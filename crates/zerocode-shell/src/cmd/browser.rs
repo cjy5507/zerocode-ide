@@ -5253,14 +5253,14 @@ const zcNamed = (request) => {
   const holds = list.some((one) => one.control) ? [] : zcRoots().flatMap((root) => [...root.querySelectorAll(declared)])
     .filter((el) => !outer.has(el) && spells(el) && (el.matches(kinds) || little(el)) && zcInReach(el));
   // Links that lead off this page to one address, with nothing on them that tells them apart, are one. What the
-  // page's own header or footer - the only one of its kind that stands in no piece of the page - keeps on its one
-  // such link is for its counters.
+  // page's own header, footer or nav bar - the only one of its kind that stands in no piece of the page, nor in
+  // another of these - keeps on its one such link is for its counters.
   const pieces = "main, [role=main], article, section, li, tr";
   const leads = ({ key }) => {
     const link = key.closest("a[href]"), [to, here] = link ? [link.href, link.baseURI].map((at) => String(at).split("#")[0]) : [];
     if (!link || !/^https?:/.test(to) || to === here || link.matches(request.listens.join(","))) return null;
     const bar = link.closest("header, footer") || link.closest("nav");
-    const bars = bar ? [...bar.ownerDocument.querySelectorAll(bar.tagName)].filter((one) => !one.closest(pieces)) : [];
+    const bars = bar ? [...bar.ownerDocument.querySelectorAll(bar.tagName)].filter((one) => !one.closest(pieces) && !one.parentElement.closest("header, footer")) : [];
     const counted = bars.length === 1 && bars[0] === bar && those.filter((one) => zcStandsIn(one.key, bar)).length === 1;
     return [link.href, ...(counted ? [] : [...link.attributes].filter((one) => one.name.startsWith("data-")).map((one) => one.value))].join(" ");
   };
