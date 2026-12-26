@@ -8702,15 +8702,13 @@ async fn e2e_sigterm_ends_a_plain_session_as_an_interrupted_run() {
     assert_eq!(run.exit_code(TEST_TIMEOUT), Some(3));
 }
 
-/// A helper's command ends with zo: nobody is left to read what it says.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_exit_ends_the_command_a_helper_waits_for() {
+/// A session at its prompt whose helper waits for a command, and that command.
+async fn helper_in_its_command(layout: &Layout) -> (e2e::measure::MeasureService, PtyRun, nix::unistd::Pid) {
     let plan = e2e::measure::Plan { child_steps: 1, child_sleep_secs: 30, ..e2e::measure::Plan::default() };
-    let layout = Layout::new();
     let service = e2e::measure::MeasureService::start(plan)
         .await
         .expect("start the talk provider");
-    let (mut run, _promised) = talk_session(&layout, &service);
+    let (run, _promised) = talk_session(layout, &service);
     let zo = run.pid().to_string();
     let asked = Instant::now();
     let command = loop {
@@ -8724,9 +8722,41 @@ async fn e2e_exit_ends_the_command_a_helper_waits_for() {
         assert!(asked.elapsed() < TEST_TIMEOUT, "the helper's command never ran");
         std::thread::sleep(Duration::from_millis(20));
     };
+    (service, run, command)
+}
+
+/// A helper's command ends with zo: nobody is left to read what it says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_exit_ends_the_command_a_helper_waits_for() {
+    let layout = Layout::new();
+    let (_service, mut run, command) = helper_in_its_command(&layout).await;
     run.send(b"/exit\r").expect("send /exit");
     assert_eq!(run.exit_code(TEST_TIMEOUT), Some(0));
     assert!(!outlives(command, CHILD_GONE), "the helper's command goes on without zo");
+}
+
+/// The window ends a closed tab by force soon after its SIGHUP, so the helper's
+/// command ends with the signal. It does not wait for the end hooks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_closed_tab_ends_the_command_a_helper_waits_for_before_the_end_hooks() {
+    let layout = Layout::new();
+    let [begun, release] = ["end-hook-begun", "end-hook-release"].map(|name| layout.root.path().join(name));
+    let hook = format!(
+        ": > '{}'; i=0; while [ ! -e '{}' ] && [ \"$i\" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done",
+        begun.display(),
+        release.display()
+    );
+    layout.with_hooks(&serde_json::json!({ "SessionEnd": [hook] }));
+    let (_service, mut run, command) = helper_in_its_command(&layout).await;
+
+    let zo = nix::unistd::Pid::from_raw(i32::try_from(run.pid()).expect("pid fits"));
+    nix::sys::signal::kill(zo, nix::sys::signal::Signal::SIGHUP).expect("close the tab");
+    wait_for_path(&begun, TEST_TIMEOUT);
+
+    assert!(!outlives(command, CHILD_GONE), "the helper's command waits for the end hook");
+    assert_eq!(run.exit_code(Duration::ZERO), None, "the end hook did not hold zo, so this test says nothing");
+    fs::write(&release, b"").expect("let the end hook go");
+    assert_eq!(run.exit_code(TEST_TIMEOUT), Some(0));
 }
 
 /// (e) t-148834 (the person, 12-04: 「비활성화 오래된 모델은 아애 표시
