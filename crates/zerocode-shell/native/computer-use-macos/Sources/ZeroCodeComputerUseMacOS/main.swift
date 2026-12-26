@@ -11535,7 +11535,7 @@ private func pressFace(_ element: AXUIElement) -> ConfirmationTarget.Face {
 
 /// What a key would press (§1.5), read through accessibility: for a Return or
 /// an Enter the focused control's label, its window's default button's and, in
-/// a page, those of the form it may send, a line each; for a Space the focused
+/// a page, those of the form it may send, each apart; for a Space the focused
 /// control's — what a verb's key is held by (`confirmTarget`).
 private func keyPressLabels(_ chord: String, focused: AXUIElement?, window: AXUIElement?) -> String? {
     let read = ConfirmationTarget.keyLabels(chord, focused: focused, window: window,
@@ -11554,7 +11554,7 @@ private func formSends(_ field: AXUIElement) -> String? {
     let said = ConfirmationTarget.formButtons(around: field, role: { deadline.expired() ? nil : stringAttribute($0, kAXRoleAttribute as String) }, parent: axParent,
                                               children: { deadline.expired() ? [] : copyArray($0, kAXChildrenAttribute as String) ?? [] },
                                               same: { CFEqual($0, $1) }, label: keyWords)
-    return said.isEmpty ? nil : said.joined(separator: "\n")
+    return said.isEmpty ? nil : said.joined(separator: ConfirmationTarget.apart)
 }
 
 /// The same for a key posted to `pid`'s process alone — a reflex run's key

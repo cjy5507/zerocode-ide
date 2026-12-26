@@ -54,13 +54,16 @@ final class ConfirmationTargetTests: XCTestCase {
     }
 
     func testAFieldLabelCannotHideTheWindowsDefaultButton() {
-        XCTAssertEqual(ConfirmationTarget.labels(focused: "Delivery address", defaultButton: "Pay"), "Delivery address\nPay")
+        let words = ["payment": ["  order  "]], both = ConfirmationTarget.labels(focused: "Delivery address", defaultButton: "Order")
+        XCTAssertEqual(both, "Delivery address\n\nOrder")
+        XCTAssertEqual(confirmKind(of: both, words: words), "payment", "it is all that the button says")
+        XCTAssertNil(confirmKind(of: "Order\n#1001\nShipped", words: words), "one row of a list says more")
     }
 
     /// A confirm fires what a Return fires there: a field's label cannot hide
     /// the dialog's "Pay", so the person's last step holds it behind them too.
     func testAConfirmIsReadWithTheDefaultButtonItFires() {
-        XCTAssertEqual(ConfirmationTarget.secondaryActionLabels(action: "AXConfirm", label: "Card number", defaultButton: "Pay now"), "Card number\nPay now")
+        XCTAssertEqual(ConfirmationTarget.secondaryActionLabels(action: "AXConfirm", label: "Card number", defaultButton: "Pay now"), "Card number\n\nPay now")
         XCTAssertEqual(confirmKind(of: ConfirmationTarget.secondaryActionLabels(action: "AXConfirm", label: "Card number", defaultButton: "Pay now"),
                                    words: ["payment": ["pay"], "delete": ["delete"]]), "payment")
         XCTAssertEqual(ConfirmationTarget.secondaryActionLabels(action: "AXConfirm", label: nil, defaultButton: "Delete"), "Delete")
@@ -74,7 +77,7 @@ final class ConfirmationTargetTests: XCTestCase {
         let raw = "Name:Delete\nTarget:0x600000c2d0e0\nSelector:(null)"
         XCTAssertEqual(ConfirmationTarget.customActionName(raw), "Delete")
         XCTAssertEqual(ConfirmationTarget.customActionName("Archive"), "Archive")
-        XCTAssertEqual(ConfirmationTarget.secondaryActionLabels(action: raw, label: "Invoice 42", defaultButton: "Send"), "Invoice 42\nDelete")
+        XCTAssertEqual(ConfirmationTarget.secondaryActionLabels(action: raw, label: "Invoice 42", defaultButton: "Send"), "Invoice 42\n\nDelete")
         XCTAssertEqual(confirmKind(of: ConfirmationTarget.secondaryActionLabels(action: raw, label: "Invoice 42", defaultButton: nil),
                                    words: ["delete": ["delete"]]), "delete")
     }
@@ -284,10 +287,10 @@ final class ConfirmationTargetTests: XCTestCase {
             }
         )
         XCTAssertEqual(asked, ["button of order window", "label of search field", "label of order button"])
-        XCTAssertEqual(shown, "Search\nPlace order")
+        XCTAssertEqual(shown, "Search\n\nPlace order")
         let kind = confirmKind(of: shown, words: ["payment": ["pay", "place order"], "delete": ["delete"]])
         XCTAssertEqual(kind, "payment")
-        XCTAssertEqual("\(kind ?? ""): \(shown ?? "")", "payment: Search\nPlace order", "as `confirmation_required` says it")
+        XCTAssertEqual("\(kind ?? ""): \(shown ?? "")", "payment: Search\n\nPlace order", "as `confirmation_required` says it")
         XCTAssertNil(ConfirmationTarget.defaultButtonLabels(focused: nil as String?, window: nil,
                                                             button: { _ in "never" }, label: { $0 }),
                      "no focus and no window: nothing to read")
