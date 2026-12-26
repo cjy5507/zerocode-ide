@@ -28438,6 +28438,7 @@ pub(crate) mod computer_desktop_wait {
     fn a_money_step_allowed_on_its_card_is_pressed_in_an_app() {
         use crate::agent_tools_runtime::call_with_the_persons_last_step;
         use crate::computer_use::confirm::{self, Asking, past_the_gate};
+        use zerocode_core::computer_use::ConfirmKind;
         use zerocode_core::computer_use_protocol::error_code;
         let _hand = ONE_HAND
             .lock()
@@ -28445,38 +28446,47 @@ pub(crate) mod computer_desktop_wait {
         confirm::set_policy(confirm::Policy::default());
         let argv = ["click", "--app", "Mail", "--text", "송금"].map(str::to_string);
         let press = zerocode_core::computer_use::parse_command(&argv).expect("a press");
-        // What the card named, what the helper reads on the control, and how
+        // What the card named, what the control says that the helper finds, and how
         // that press ends. With no window to ask in, a question is a no.
         let (yes, no) = (None, Some(error_code::CONFIRMATION_REFUSED));
         for (card, control, ends) in [
-            (Some("송금하기  50,000원"), "transfer: 송금하기 50,000원", yes),
-            (Some("송금하기"), "transfer: 송금하기 50,000원", no),
-            (Some("송금하기"), "transfer: 모두 송금하기", no),
-            (Some("click --app Mail --x 1 --y 1"), "transfer: 송금하기", no),
-            (Some("내역 삭제"), "delete: 내역 삭제", no),
+            (Some("송금하기  50,000원"), "송금하기 50,000원", yes),
+            (Some("송금하기"), "송금하기 50,000원", no),
+            (Some("송금하기"), "모두 송금하기", no),
+            // Neither says a word of the table.
+            (Some("보내기"), "보내기", yes),
+            (Some("보내기"), "모두 보내기", no),
+            (Some("내역 삭제"), "내역 삭제", no),
             (
                 None,
-                "transfer: 송금하기 50,000원",
+                "송금하기 50,000원",
                 Some(error_code::CONFIRMATION_REQUIRED),
             ),
         ] {
-            let mut sent = Vec::new();
+            let mut pressed = None;
             let (answered, _) = past_the_gate(card.map(str::to_string), || {
                 call_with_the_persons_last_step(&press, Asking::HandBack, &mut |_, params| {
-                    sent.push(params);
-                    if sent.len() > 1 {
-                        return Ok(serde_json::json!({}));
+                    // As the helper does: held where a word of the request's stands
+                    // in what the control says.
+                    let said = zerocode_core::guarded::folded(control);
+                    let stands = |word: &serde_json::Value| said.contains(word.as_str().unwrap());
+                    let held = ConfirmKind::ALL.into_iter().find(|kind| {
+                        let words = params["confirmGuard"][kind.as_str()].as_array();
+                        words.is_some_and(|words| words.iter().any(stands))
+                    });
+                    if let Some(kind) = held {
+                        return Err(crate::computer_use::ComputerUseError::new(
+                            error_code::CONFIRMATION_REQUIRED,
+                            format!("{}: {control}", kind.as_str()),
+                        ));
                     }
-                    Err(crate::computer_use::ComputerUseError::new(
-                        error_code::CONFIRMATION_REQUIRED,
-                        control,
-                    ))
+                    pressed = Some(params["confirmedTarget"].clone());
+                    Ok(serde_json::json!({}))
                 })
             });
             let stopped = answered.err().map(|error| error.code);
             assert_eq!(stopped.as_deref(), ends, "{card:?}: {control}");
-            let pressed = sent.get(1).map(|params| params["confirmedTarget"].clone());
-            let named = (ends == yes).then(|| serde_json::json!("송금하기 50,000원"));
+            let named = (ends == yes).then(|| serde_json::json!(control));
             assert_eq!(pressed, named, "{card:?}: {control}");
         }
     }

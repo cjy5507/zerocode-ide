@@ -32,12 +32,12 @@ use zerocode_core::agent_browser::{self, BROWSER_ASK_MS};
 use zerocode_core::agent_emulator;
 use zerocode_core::card_words::{self, WORD_MAX_CHARS};
 use zerocode_core::computer_flow::{
-    Check, CheckKind, EvidenceLevel, Fingerprint, FlowRecord, FlowSpec, Money, Observed, Policy,
-    Presence, Target, judge, page_host, parse_flow,
+    Check, CheckKind, EvidenceLevel, FLOW_HEADING, FLOW_KEY_MONEY, Fingerprint, FlowRecord,
+    FlowSpec, Money, Observed, Policy, Presence, Target, judge, page_host, parse_flow,
 };
 use zerocode_core::computer_recipe::{
-    Plan, RECIPE_CHECKS, RecipeLine, RecipeStop, RecipeTool, TabBindingError, TabBindings,
-    browser_tab_target, is_tab_alias, preflight, recipe_landing_box, recipe_line_argv,
+    Plan, RECIPE_CHECKS, RECIPE_MARK_MONEY, RecipeLine, RecipeStop, RecipeTool, TabBindingError,
+    TabBindings, browser_tab_target, is_tab_alias, preflight, recipe_landing_box, recipe_line_argv,
     recipe_line_holds_ms, recipe_lines, recipe_step_argv,
 };
 use zerocode_core::computer_use::{
@@ -365,9 +365,9 @@ const MONEY_UNREAD: &str = "nobody read whether this money moved: the person loo
 /// not "run again from it", which it refuses as often as it is asked.
 const MONEY_SPENT: &str = "this step refuses a spent transaction every time: the person says whether that money moved, and what comes next";
 
-/// What to do at a money step the person did not allow: not "run again from
-/// next", which goes on as if they had made the press by hand.
-pub(super) const MONEY_NOT_ALLOWED: &str = "nothing was pressed and the transaction is not spent: tell the person, and do not press it another way — if they still want it made, run again from this step, not from next";
+/// What to do at a money step the person did not allow. `next` is that step
+/// itself: to go on behind it would take the press for made by hand.
+pub(super) const MONEY_NOT_ALLOWED: &str = "nothing was pressed and the transaction is not spent: tell the person, and do not press it another way — if they still want it made, run again from next, this same step";
 
 /// What stands before a Flow's money step (design §1–§4), bound before the
 /// walk from the words the run was given: the transaction, whether it was
@@ -536,8 +536,7 @@ impl MoneyGate {
                             "the person was asked about a press in {shown} and it would go to `{now}` now: nothing was pressed"
                         )));
                     }
-                    allowed =
-                        pressed.or_else(|| (line.tool != RecipeTool::Browser).then_some(said));
+                    allowed = pressed.or(Some(said));
                 }
             }
             self.opens(desk.borrow().now_epoch_ms())?;
@@ -837,6 +836,14 @@ pub fn run(
         command
     });
     let (lines, start, mut decided) = decide(resumed.as_ref().unwrap_or(run.command), run.text)?;
+    if gate.is_none()
+        && let Some(line) = lines.iter().find(|line| line.money)
+    {
+        return Err(Refused::invalid(format!(
+            "step {} is marked `{RECIPE_MARK_MONEY}` and no `- {FLOW_KEY_MONEY}:` line under `{FLOW_HEADING}` names its transaction, so the person could not be asked about it",
+            line.step
+        )));
+    }
     let tabs = RefCell::new(
         TabBindings::prepare(
             &decided.planned,
@@ -1243,14 +1250,13 @@ fn money_place(tool: RecipeTool, argv: &[String], desk: &mut impl Desk) -> Optio
 /// What the control says that a money step presses in a page: the press itself,
 /// sent for its page to say what it would press and not press it
 /// ([`confirm::read_at_the_gate`]). One the page could not press is no question
-/// to ask. `None` for a step that is no press in a page.
+/// to ask. `None` for a click in an app.
 fn money_press(
     line: &RecipeLine,
     argv: &[String],
     step: &mut impl FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
 ) -> Result<Option<String>, Gated> {
-    let verb = argv.first().map_or("", String::as_str);
-    if line.tool != RecipeTool::Browser || !matches!(verb, "click" | "press") {
+    if line.tool != RecipeTool::Browser {
         return Ok(None);
     }
     let (answer, held) = confirm::read_at_the_gate(|| step(line.tool, argv, &line.argv));
@@ -1268,23 +1274,12 @@ fn money_press(
 }
 
 /// What the person's card says a money step presses: what its page's control
-/// says (`pressed`), or the words a click in an app looks for. A step with
-/// neither stands there as the recipe writes it, so that nothing it types is
-/// shown.
+/// says (`pressed`), or the words a click in an app looks for. A control that
+/// says nothing stands there as the recipe writes its step.
 fn money_said(line: &RecipeLine, argv: &[String], pressed: Option<&str>) -> String {
-    let looked_for = || {
-        let clicks = argv.first().is_some_and(|verb| verb == "click");
-        let flags = if clicks {
-            &["--text", "--label"][..]
-        } else {
-            &[]
-        };
-        flags
-            .iter()
-            .find_map(|flag| guarded::flag_value(argv, flag))
-    };
+    let mut flags = ["--text", "--label"].iter();
     pressed
-        .or_else(looked_for)
+        .or_else(|| flags.find_map(|flag| guarded::flag_value(argv, flag)))
         .filter(|said| !said.trim().is_empty())
         .map_or_else(|| line.argv.join(" "), str::to_string)
 }
@@ -1884,7 +1879,10 @@ fn report(
     };
     let next = match (&walked.halted, stopped_at) {
         (Some((_, kind)), Some(at)) => {
-            let next = at + usize::from(kind.resumes_after());
+            let again = stop
+                .as_ref()
+                .is_some_and(|stop| stop["advice"] == MONEY_NOT_ALLOWED);
+            let next = at + usize::from(kind.resumes_after() && !again);
             (next <= lines.len()).then_some(next)
         }
         _ => None,
@@ -4487,6 +4485,7 @@ mod tests {
             assert_eq!(stop["kind"], "persons_last_step", "{report}");
             assert_eq!(stop["code"], code, "{report}");
             assert_eq!(stop["advice"], MONEY_NOT_ALLOWED, "{report}");
+            assert_eq!(report["next"], 3, "{report}");
             assert!(report.get("money").is_none(), "{report}");
             assert_eq!(report["ran"][2]["gate"], 0, "the wait is the person's");
             assert_eq!(
@@ -4507,6 +4506,33 @@ mod tests {
         assert_eq!(*bench.person.cards.borrow(), vec![shown; 3]);
     }
 
+    /// A step marked money with no money line has no gate to stand at: nothing of
+    /// its walk is sent, whether its document is a Flow or a plain recipe.
+    #[test]
+    fn a_step_marked_money_without_its_money_line_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pay.md").display().to_string();
+        let unnamed = money_doc(&FlowSpec {
+            money: None,
+            ..money_flow(Policy::Dry)
+        });
+        let (plain, _) = unnamed.split_once(FLOW_HEADING).expect("a Flow");
+        let given = bench::command(&["--params", PARAMS]);
+        for text in [unnamed.as_str(), plain] {
+            let refused = run(
+                &pay(&given, text, &file, dir.path()),
+                |_, argv, _| panic!("{argv:?} was sent"),
+                |_, _, _| {},
+                |_| {},
+                Bench::new().desk(false, None),
+                || true,
+            )
+            .expect_err(text);
+            assert_eq!(refused.code, error_code::INVALID_ARGUMENT, "{refused:?}");
+            assert!(refused.message.contains("step 3"), "{refused:?}");
+        }
+    }
+
     /// With no window to put the card in, the live desk lets nothing through.
     #[test]
     fn a_card_with_nobody_to_ask_is_a_no() {
@@ -4518,10 +4544,9 @@ mod tests {
     }
 
     /// The card says what the control says, or the words a click in an app looks
-    /// for. Of a step that has neither it shows what the recipe says, never a
-    /// value it types.
+    /// for, and of a control that says nothing what the recipe says of its step.
     #[test]
-    fn the_card_shows_no_value_a_step_types() {
+    fn the_card_says_what_the_control_says() {
         for (step, pressed, shown) in [
             (
                 "zerocode-browser click browser-1 #send",
@@ -4534,29 +4559,19 @@ mod tests {
                 "click browser-1 #send",
             ),
             (
-                "zerocode-browser type browser-1 #pin {{pin}}",
-                None,
-                "type browser-1 #pin {{pin}}",
-            ),
-            (
                 "zerocode-computer click --app Mail --text 송금",
                 None,
                 "송금",
             ),
             (
-                "zerocode-computer type-text --app Mail --text {{pin}}",
+                "zerocode-computer click --app Mail --label 송금",
                 None,
-                "type-text --app Mail --text {{pin}}",
+                "송금",
             ),
         ] {
             let text = format!("{RECIPE_HEADING_STEPS}\n\n1. `{step}`\n");
             let line = recipe_lines(&text).expect(step).remove(0);
-            let argv: Vec<String> = line
-                .argv
-                .iter()
-                .map(|word| word.replace("{{pin}}", "4821"))
-                .collect();
-            assert_eq!(money_said(&line, &argv, pressed), shown, "{step}");
+            assert_eq!(money_said(&line, &line.argv, pressed), shown, "{step}");
         }
     }
 
@@ -4763,7 +4778,7 @@ mod tests {
             "# Pay\n\n{RECIPE_HEADING_STEPS}\n\n\
              1. `zerocode-computer type-text --app Mail --text {{{{recipient}}}}`\n\
              2. `zerocode-computer type-text --app Mail --text {{{{amount}}}}`\n\
-             3. `zerocode-computer click --app Mail --x 1 --y 1`{RECIPE_MARK_SEPARATOR}{RECIPE_MARK_MONEY}\n\n{}",
+             3. `zerocode-computer click --app Mail --text Send`{RECIPE_MARK_SEPARATOR}{RECIPE_MARK_MONEY}\n\n{}",
             spec.written()
         );
         let bench = Bench::new().allowing();
@@ -4816,11 +4831,9 @@ mod tests {
         let (pressed, report) = walk("TXN-3", absent, "seen");
         assert!(pressed, "{report}");
         assert_eq!(report["money"]["state"], "acted", "{report}");
-        // A press at a point has no words to show: the step stands on the card.
-        let point = "click --app Mail --x 1 --y 1";
-        let card = format!("Mail · test · TXN-3 · 50000 → Kim · {point}");
+        let card = "Mail · test · TXN-3 · 50000 → Kim · Send".to_string();
         let last = bench.person.cards.borrow().last().cloned();
-        assert_eq!(last, Some((point.to_string(), card)));
+        assert_eq!(last, Some(("Send".to_string(), card)));
     }
 
     /// A web page leaves a press that says it pays to the person — but not the
@@ -4944,7 +4957,7 @@ mod tests {
         );
         let app = page.replace(
             "zerocode-browser click browser-1 #send",
-            "zerocode-computer click --app Mail --x 1 --y 1",
+            "zerocode-computer click --app Mail --text Send",
         );
         let bench = Bench::new()
             .showing(&[("browser-1", "https://stg.example/pay")])

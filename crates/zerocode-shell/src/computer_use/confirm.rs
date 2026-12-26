@@ -143,23 +143,11 @@ impl Asking {
     }
 
     /// Who answers for this press: the person, where it is a money step's they
-    /// have just been asked about ([`past_the_gate`]) — a walk does not hand
+    /// have just been asked about ([`just_allowed`]) — a walk does not hand
     /// back to them what they allowed.
     #[must_use]
     pub fn at_the_gate(self) -> Self {
-        let asked = |gate: &Gate| {
-            matches!(
-                gate,
-                Gate::Through {
-                    allowed: Some(_),
-                    ..
-                }
-            )
-        };
-        match GATED.try_with(asked) {
-            Ok(true) => Self::Person,
-            _ => self,
-        }
+        if just_allowed() { Self::Person } else { self }
     }
 }
 
@@ -352,6 +340,22 @@ pub(crate) fn went_out() {
             sent.set(true);
         }
     });
+}
+
+/// Whether the press in hand is a money step's that the person has just allowed
+/// on its card ([`past_the_gate`]).
+#[must_use]
+pub fn just_allowed() -> bool {
+    let asked = |gate: &Gate| {
+        matches!(
+            gate,
+            Gate::Through {
+                allowed: Some(_),
+                ..
+            }
+        )
+    };
+    GATED.try_with(asked).unwrap_or(false)
 }
 
 /// Whether the person's yes to the money step in hand is for the press of a

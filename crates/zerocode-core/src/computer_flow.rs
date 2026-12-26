@@ -17,9 +17,9 @@ use serde_json::Value;
 use crate::agent_browser;
 use crate::agent_emulator;
 use crate::computer_recipe::{
-    NumberedLine, RECIPE_CHECKS, RECIPE_MARK_MONEY, RECIPE_MARK_SEPARATOR, RecipeTool, money_step,
-    numbered_code_span, recipe_command_words, recipe_line_text, recipe_lines, recipe_param_name,
-    section,
+    NumberedLine, RECIPE_CHECKS, RECIPE_MARK_MONEY, RECIPE_MARK_SEPARATOR, RecipeLine, RecipeTool,
+    money_step, numbered_code_span, recipe_command_words, recipe_line_text, recipe_lines,
+    recipe_param_name, section,
 };
 use crate::computer_use::{COMPUTER_USE_PROTOCOL_VERSION, parse_command, verb_method};
 use crate::computer_use_protocol::{
@@ -758,7 +758,9 @@ fn parse_flow_legacy(text: &str) -> Result<Option<FlowSpec>, String> {
 /// The money contracts a document keeps before it is walked (design
 /// §1–§4): a `guarded` Flow names its money line; a money line binds to
 /// exactly one step marked `— money`, and has a required event line to
-/// watch that step's outcome.
+/// watch that step's outcome. The person allows one press on the window's
+/// card, so that step is one click on a button that is named there: by its
+/// page, which is asked before it, or by the words the click looks for in an app.
 fn bind_money(spec: &mut FlowSpec, text: &str) -> Result<(), String> {
     let Some(money) = spec.money.as_mut() else {
         if spec.policy == Policy::Guarded {
@@ -769,11 +771,22 @@ fn bind_money(spec: &mut FlowSpec, text: &str) -> Result<(), String> {
         }
         return Ok(());
     };
-    money.step = money_step(&recipe_lines(text)?)?.ok_or_else(|| {
+    let lines = recipe_lines(text)?;
+    money.step = money_step(&lines)?.ok_or_else(|| {
         format!(
             "the `{FLOW_KEY_MONEY}` line names a transaction but no step is marked `{RECIPE_MARK_MONEY}`"
         )
     })?;
+    let RecipeLine { tool, argv, .. } = &lines[money.step - 1];
+    let named = argv
+        .iter()
+        .any(|word| word == "--text" || word == "--label");
+    if argv.first().is_none_or(|verb| verb != "click") || !(named || *tool == RecipeTool::Browser) {
+        return Err(format!(
+            "step {} is marked `{RECIPE_MARK_MONEY}` and is no click on a button it names: the person allows one press on a card that names it, so the money step is a `click` in a page, or a `click` with --text or --label in an app",
+            money.step
+        ));
+    }
     if spec.money_lines().next().is_none() {
         return Err(format!(
             "`{FLOW_HEADING_CHECKS}` has no `{}{FLOW_LIST_SEPARATOR} {FLOW_WORD_REQUIRED}` line: a money step whose outcome nobody watches does not move",
@@ -1788,10 +1801,34 @@ mod tests {
             two.contains('1') && two.contains('3'),
             "two steps carry the mark, named: {two}"
         );
-        let one = parse_flow(&money_document("guarded", None, &[2]))
-            .unwrap()
-            .unwrap();
-        assert_eq!(one.money.as_ref().map(|money| money.step), Some(2));
+        // The person allows one press of a button: a step that is anything else,
+        // or a click in an app that names no button, is no money step.
+        let marked = |step: &str| {
+            let click = "zerocode-browser click browser-1 #send";
+            parse_flow(&money_document("guarded", None, &[3]).replace(click, step))
+        };
+        for step in [
+            "zerocode-browser click browser-1 --text 보내기",
+            "zerocode-computer click --app Bank --text 보내기",
+            "zerocode-computer click --app Bank --label 보내기",
+        ] {
+            let money = marked(step).expect(step).expect(step).money;
+            assert_eq!(money.map(|money| money.step), Some(3), "{step}");
+        }
+        for step in [
+            "zerocode-browser type browser-1 #pin 4821",
+            "zerocode-browser press browser-1 enter",
+            "zerocode-browser goto browser-1 https://bank.example/send",
+            "zerocode-computer click --app Bank --x 1 --y 1",
+            "zerocode-computer press-key --app Bank --key Return",
+            "zerocode-computer type-text --app Bank --text 4821",
+        ] {
+            let refused = marked(step).expect_err(step);
+            assert!(
+                refused.contains("step 3") && refused.contains("click"),
+                "{refused}"
+            );
+        }
         // The money step's outcome is watched by an event line that must pass:
         // a Flow whose only required line is a state, or whose event line is
         // optional, does not watch the money.

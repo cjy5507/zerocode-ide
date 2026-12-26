@@ -2282,7 +2282,7 @@ mod tests {
         let doc = format!(
             "# 송금\n\n{RECIPE_HEADING_STEPS}\n\n\
              1. `zerocode-computer launch --app \"Google Chrome\"`\n\
-             2. `zerocode-computer type --text {{{{amount}}}}` — money\n\n\
+             2. `zerocode-computer click --app \"Google Chrome\" --text 송금` — money\n\n\
              {FLOW_HEADING}\n\n\
              - policy: dry\n\
              - evidence: full\n\

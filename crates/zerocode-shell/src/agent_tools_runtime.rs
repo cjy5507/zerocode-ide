@@ -9326,6 +9326,9 @@ pub(super) fn call_with_confirmation_asker(
     // The person's settings say which kinds are guarded — except on a walk
     // nobody is watching, where every kind is (`Asking::guards`).
     let policy = asking.guards(confirm::policy());
+    // A money step they have just allowed is held whatever its control says, for
+    // that to be what their card said (`confirm::ask`).
+    let money = policy.money_kind("").filter(|_| confirm::just_allowed());
     let refusal = |decision: Decision, kind: ConfirmKind, label: &str| {
         let (code, why) = match decision {
             Decision::TimedOut => (error_code::CONFIRMATION_TIMEOUT, "nobody answered in time"),
@@ -9354,7 +9357,7 @@ pub(super) fn call_with_confirmation_asker(
             .and_then(ConfirmKind::parse)
             .filter(|kind| policy.asks(*kind))
             // A disabled declaration must not suppress a guarded line.
-            .or_else(|| ConfirmKind::among(read?, |kind| policy.asks(kind)))
+            .or_else(|| ConfirmKind::among(read?, |kind| policy.asks(kind)).or(money))
         {
             let label = read
                 .or_else(|| params.get("label")?.as_str())
@@ -9373,7 +9376,11 @@ pub(super) fn call_with_confirmation_asker(
                 decision => return Err(refusal(decision, declared, &label)),
             }
             params["confirmed"] = serde_json::Value::Bool(true);
-        } else if let Some(words) = policy.guard_words() {
+        } else if let Some(mut words) = policy.guard_words() {
+            if let Some(kind) = money {
+                // A space stands in whatever the helper reads a control say.
+                words[kind.as_str()] = serde_json::json!([" "]);
+            }
             params["confirmGuard"] = words;
         }
     }
@@ -9411,6 +9418,9 @@ pub(super) fn call_with_confirmation_asker(
             let Some((kind, label)) = parse_confirmation_required(&error.message) else {
                 return Err(error);
             };
+            // Held by that space, it is still the kind its words say.
+            let said = money.and_then(|_| ConfirmKind::among(&label, |kind| policy.asks(kind)));
+            let kind = said.unwrap_or(kind);
             match ask(kind, &label, verb.verb_name()) {
                 Decision::Allowed => {
                     if computer_use::caller_disconnected() || computer_use::request_expired() {
