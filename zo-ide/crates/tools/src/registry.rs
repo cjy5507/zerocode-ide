@@ -625,7 +625,10 @@ fn forced_onto_wire(name: &str) -> bool {
 /// look for it.
 const COMPUTER_WEB_NOTE: &str = "Web pages: use the work browser, which carries the person's signed-in tabs. \
      A saved procedure runs with Computer recipe_list, then recipe_run; otherwise \
-     `zerocode-browser open <url>`, then fields/fill and click. Do known steps as one batch; \
+     `zerocode-browser open <url> --read`, then each act and the read of what it brought as one command: \
+     `zerocode-browser click <tab> --text \"<words on the page>\" && zerocode-browser read <tab>`, or \
+     `zerocode-browser type <tab> <css> \"<text>\" && zerocode-browser press <tab> enter <css> && zerocode-browser read <tab>` \
+     (a read waits by itself for the page to come); a form is one `fields` and one `fill`. Do known steps as one batch; \
      walk only where the screen decides.";
 
 /// System-prompt section naming every deferred builtin tool. Deferral only

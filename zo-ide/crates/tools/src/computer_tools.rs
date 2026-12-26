@@ -361,7 +361,9 @@ fn work_browser_first(input: &Value, ctx: &ToolContext) -> Option<Result<ToolExe
             "app": app,
             "next": format!(
                 "{app} is the person's own browser: input there pauses whenever they use it. \
-                 For a web page use your own tab, which never meets theirs: {BROWSER_CLI} open <url>, then read, marks, click, type and fill. \
+                 For a web page use your own tab, which never meets theirs: {BROWSER_CLI} open <url> --read, then each act and the read of what it brought as one command: \
+                 {BROWSER_CLI} click <tab> --text \"<words on the page>\" && {BROWSER_CLI} read <tab>, \
+                 or {BROWSER_CLI} type <tab> <css> \"<text>\" && {BROWSER_CLI} press <tab> enter <css> && {BROWSER_CLI} read <tab>; a form is one fields and one fill. \
                  If the person told you to do this in their own browser, send this same request again and it runs there."
             ),
         }))
@@ -680,7 +682,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         name: "Computer",
         description: "Drive desktop apps inside a ZeroCode pane: screenshots/zoom, mouse moves/clicks/drags/scroll, \
             keys/text/waits, app/window management, element/OCR reads, clipboard and programs. \
-            For web pages use zerocode-browser open <url>, then read, marks, click, type and fill; \
+            For web pages use zerocode-browser open <url> --read, then click, type, fill && read; \
             the person's own browser is an app when they ask for it; input there pauses while they use it. \
             Windows without trees (mirrored phones): one batch, not a call per click: \
             left_click {label, ocr: true, foreground: true, after_text: line above} only when the person told you to do that step on their own screen, otherwise hand it to them; \
@@ -3743,7 +3745,7 @@ pub(crate) mod tests {
     #[test]
     fn the_computer_description_routes_web_pages_and_names_the_persons_own_browser() {
         let description = tool_specs()[0].description;
-        assert!(description.contains("For web pages use zerocode-browser open <url>"), "the Computer description must name the work browser");
+        assert!(description.contains("For web pages use zerocode-browser open <url> --read, then click, type, fill && read;"), "the Computer description must name the work browser, and its shortest road");
         assert!(description.contains("the person's own browser is an app"), "their own browser is one more app");
     }
 
@@ -8527,7 +8529,10 @@ printf '%s
         assert_eq!(said["ran"], false, "{said}");
         let next = said["next"].as_str().unwrap();
         assert!(next.contains("Google Chrome is the person's own browser: input there pauses whenever they use it."), "{next}");
-        assert!(next.contains(&format!("{BROWSER_CLI} open <url>")) && next.contains("send this same request again"), "{next}");
+        for road in [" open <url> --read, ", " click <tab> --text \"<words on the page>\" && ", " type <tab> <css> \"<text>\" && "] {
+            assert!(next.contains(&format!("{BROWSER_CLI}{road}")), "{road}: {next}");
+        }
+        assert!(next.contains("send this same request again"), "{next}");
         assert!(calls(dir.path()).is_empty(), "the first call runs nothing");
         let ran: Value = serde_json::from_str(&run_computer(&call, &ctx, &road).unwrap()).unwrap();
         assert_eq!(ran["ok"], true, "{ran}");

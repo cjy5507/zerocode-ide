@@ -879,7 +879,10 @@ fn tool_search_leads_a_computer_answer_with_the_work_browser_when_its_shim_is_in
     assert_eq!(found.matches, ["Computer"]);
     let text = serde_json::to_string_pretty(&found).expect("serializable");
     let first = text.lines().nth(1).expect("a first field");
-    for words in ["work browser", "signed-in", "recipe_list", "recipe_run", "zerocode-browser open", "fill", "batch", "walk"] {
+    for words in [
+        "work browser", "signed-in", "recipe_list", "recipe_run", "zerocode-browser open <url> --read", "click <tab> --text",
+        "type <tab> <css>", "&& zerocode-browser read <tab>", "waits by itself", "fill", "batch", "walk",
+    ] {
         assert!(first.contains(words), "the first line names {words:?}: {first}");
     }
 }
