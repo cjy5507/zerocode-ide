@@ -34773,13 +34773,18 @@ mod browser_look_settle_pin {
             let began = tokio::time::Instant::now();
             arrive_with((0, 0), |_left| {
                 let now = u64::try_from(began.elapsed().as_millis()).unwrap();
-                async move { Ok(json!({ "ok": true, "value": page(now) })) }
+                async move {
+                    Ok(match page(now) {
+                        serde_json::Value::Null => serde_json::Value::Null,
+                        page => json!({ "ok": true, "value": page }),
+                    })
+                }
             })
             .await;
             began.elapsed().as_millis()
         }
         fn page(now: u64, still: u64, asked: serde_json::Value) -> serde_json::Value {
-            json!({ "now": now, "born": 0, "loading": false, "arriving": false, "still": still, "asked": asked })
+            json!({ "now": now, "born": 0, "loading": false, "arriving": false, "bare": false, "still": still, "asked": asked })
         }
         assert_eq!(waited(|now| page(now, 900, json!([]))).await, 0);
         let comes = |now| page(now, 900, json!([[0, (now >= 400).then_some(400)]]));
@@ -34800,6 +34805,24 @@ mod browser_look_settle_pin {
             page
         };
         assert_eq!(waited(framed).await, 500, "a frame's next page, shown");
+        let bare = |now| {
+            let mut page = page(now, 900, json!([]));
+            page["bare"] = (now < 4_000).into();
+            page
+        };
+        assert_eq!(waited(bare).await, 4_000, "a page that shows something at last");
+        let empty = |now| {
+            let mut page = page(now, 900, json!([]));
+            page["bare"] = true.into();
+            page
+        };
+        assert_eq!(waited(empty).await, 5_000, "one that never does");
+        let replaced = |now| match now {
+            0..400 => serde_json::Value::Null,
+            _ => page(now, 900, json!([])),
+        };
+        assert_eq!(waited(replaced).await, 400, "it went while it was asked");
+        assert_eq!(waited(|_| serde_json::Value::Null).await, 3_000);
 
         let began = tokio::time::Instant::now();
         arrive_with((0, 0), |_left| async { Err(PAGE_SEND_FAILED.to_string()) }).await;
