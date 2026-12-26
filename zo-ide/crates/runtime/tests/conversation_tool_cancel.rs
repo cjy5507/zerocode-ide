@@ -437,7 +437,7 @@ async fn a_helper_that_had_answered_when_the_turn_stopped_keeps_its_answer() {
 
     assert!(matches!(outcome, Err(StreamingTurnError::Cancelled)), "{outcome:?}");
     let answered = ("tool-2".to_string(), "the form is sent".to_string(), false);
-    assert_eq!(cancelled_tool_results(runtime.session()), [answered.clone()]);
+    assert_eq!(cancelled_tool_results(runtime.session()), std::slice::from_ref(&answered));
     let mut told = Session::new();
     told.messages = runtime.session().tool_consistent_messages();
     let told = cancelled_tool_results(&told);
