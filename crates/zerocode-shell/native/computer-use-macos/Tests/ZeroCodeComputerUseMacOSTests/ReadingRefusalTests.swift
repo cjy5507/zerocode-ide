@@ -215,7 +215,7 @@ final class ReadingRefusalSourceTests: XCTestCase {
         let asked = try confirming()
         XCTAssertTrue(asked.lowercased().contains("words(record.element, shown: text)"), String(asked))
         XCTAssertTrue(asked.contains("ords($0.element, shown: faceLabel($0.element))"), String(asked))
-        XCTAssertTrue(asked.contains("return [\"AXPress\", \"AXOpen\"].contains(action) ? pressWords(found.element, shown: face.label) : face.label"), String(asked))
+        XCTAssertTrue(asked.contains("RequestContext.current.pressedWords = pressWords(found.element, shown: face.label)\n            return RequestContext.current.pressedWords"), String(asked))
     }
 
     /// So is a Return or a Space on it, a dialog's default button too; a field
@@ -283,6 +283,16 @@ final class ReadingRefusalSourceTests: XCTestCase {
     private func confirming() throws -> Substring {
         let source = try helperSource()
         return source[try XCTUnwrap(source.range(of: "func confirmTarget(method: String,")).upperBound...]
+    }
+
+    /// What is written on a control is read once more in the last moment before
+    /// a press behind the person: its name may leave out the "Pay" on it.
+    func testThePressBehindReadsTheWordsOnTheControlInItsLastMomentToo() throws {
+        let source = try helperSource(), asked = try confirming()
+        XCTAssertTrue(asked.contains("let own = pressWords(element, shown: shown)\n            RequestContext.current.pressedWords = own"), String(asked))
+        let last = try XCTUnwrap(source.range(of: "private func requireBackgroundPress("))
+        XCTAssertTrue(source[last.upperBound...].prefix(2_600).contains("try PressCertainty.requireWords(pressWords(item, shown: face.label), read: read, guards: RequestContext.current.guards)"))
+        XCTAssertTrue(source.contains("context.guards = params[\"pressApproval\"] == nil ? confirmGuardWords(params[\"confirmGuard\"]) ?? [:] : nil"))
     }
 
     /// The question shows all a control says, so a yes behind the person is

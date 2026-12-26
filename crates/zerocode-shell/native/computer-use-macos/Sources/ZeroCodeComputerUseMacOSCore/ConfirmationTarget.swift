@@ -12,9 +12,13 @@ public enum ConfirmationTarget {
         return label
     }
 
+    /// What stands between the words of two controls, an empty line: a word that
+    /// counts only as all a label says is looked for in each (`confirmKind`).
+    public static let apart = "\n\n"
+
     public static func labels(focused: String?, defaultButton: String?) -> String? {
         let labels = [focused, defaultButton].compactMap { $0 }.filter { !$0.isEmpty }
-        return labels.isEmpty ? nil : labels.joined(separator: "\n")
+        return labels.isEmpty ? nil : labels.joined(separator: apart)
     }
 
     /// What an app's own action on a control lands on, for the person's last
@@ -26,7 +30,7 @@ public enum ConfirmationTarget {
         let fired = action == "AXConfirm" ? defaultButton : nil
         let labels = [label, named, fired].compactMap { $0 }
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        return labels.isEmpty ? nil : labels.joined(separator: "\n")
+        return labels.isEmpty ? nil : labels.joined(separator: apart)
     }
 
     /// The name an app gave its own action: macOS spells one as
@@ -37,7 +41,7 @@ public enum ConfirmationTarget {
     }
 
     /// What a Return or an Enter would press (§1.5): the focused control and
-    /// its window's default button, a line each — the default button found
+    /// its window's default button, each apart — the default button found
     /// through `button` first, then the focused control's label and the
     /// button's through `label`, in that order. A verb's key and a reflex
     /// run's key are read alike (t-120197).

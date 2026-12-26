@@ -1259,8 +1259,9 @@ const zcSaid = (el) => {
   };
   return read(el);
 };
-// A control's words as those of the table are looked for in them (`guarded::folded`).
-const zcFolded = (words) => `  ${words.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()}  `;
+// A control's words as those of the table are looked for in them (`guarded::folded`):
+// a charger ("충전기") is no top-up (`guarded::CHARGERS`).
+const zcFolded = (words) => `  ${words.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim()}  `.replace(/충전(?=기|식|지 |소|선 |용|케이블)/g, "");
 // The control a press on an element presses: the one it stands in, or is.
 const zcControls = "button, a, input, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=radio]";
 const zcControl = (element) => {

@@ -29,6 +29,13 @@ final class ConfirmGuardTests: XCTestCase {
         for label in ["Order history", "Your order", "Sort order"] { XCTAssertNil(confirmKind(of: label, words: words), label) }
     }
 
+    /// A top-up is asked about however its button says it; a charger is none.
+    func testATopUpIsAskedAboutAndAChargerIsNot() {
+        let words = ["payment": ["충전"]]
+        for label in ["충전", "충전해요", "충전선물하기", "자동충전 켜기", "충전기 말고 바로충전"] { XCTAssertEqual(confirmKind(of: label, words: words), "payment", label) }
+        for label in ["고속충전기", "무선 충전식 스피커", "충전선 1m", "충전지"] { XCTAssertNil(confirmKind(of: label, words: words), label) }
+    }
+
     /// A chord is read as the helper posts it: its key may stand before its
     /// modifiers.
     func testTheKeyOfAChordIsTheLastPartThatIsNoModifier() {

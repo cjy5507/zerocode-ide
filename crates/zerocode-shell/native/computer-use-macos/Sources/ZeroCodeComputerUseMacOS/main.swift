@@ -159,6 +159,7 @@ final class RequestContext {
 
     func restoreWindow(_ change: () -> Void) throws {
         try requireInput()
+        try OperatorHandHost.refuseALostHold()
         frontEpoch.advance()
         change()
     }
@@ -167,6 +168,9 @@ final class RequestContext {
     var sent = false
     var checkedPress: PressCertainty.Target<AXUIElement>?
     var checkedSecondaryAction: String?
+    /// All that the control to press said as it was asked about, and the words it
+    /// is asked about by: nil once the person allowed it (`requireWords`).
+    var pressedWords: String?, guards: [String: [String]]? = [:]
     /// The agent the window says this request is for: whose pointer it draws.
     var agent: String?
     /// Whether the person's setting lets this request borrow the shared desktop
@@ -1083,6 +1087,7 @@ final class Provider {
             return item
         }
         let context = RequestContext.current
+        context.guards = params["pressApproval"] == nil ? confirmGuardWords(params["confirmGuard"]) ?? [:] : nil
         // Read a confirmation label only on the window the OCR read saw.
         if method == "mouseClick", let target = context.ocrWindow {
             try requireOCRWindow(target, params: params, checkContent: true)
@@ -3330,6 +3335,10 @@ final class Provider {
                     app.pressTarget(window: snapshot.axWindow, item: item, defaultButton: face.defaultButton, label: $0)
                 }
                 try PressCertainty.requireTarget(checked, actual: actual, same: { CFEqual($0, $1) })
+                // Its name may leave out the "Pay" that has come to be written on it.
+                if let read = RequestContext.current.pressedWords {
+                    try PressCertainty.requireWords(pressWords(item, shown: face.label), read: read, guards: RequestContext.current.guards)
+                }
             }
             if action != "AXCancel" {
                 try PressCertainty.requireEnabled(
@@ -11087,6 +11096,14 @@ enum OperatorHandHost {
         }
     }
 
+    /// Refuse a request whose hold was taken back; one that needs none passes.
+    static func refuseALostHold() throws {
+        lock.lock()
+        let token = requests[ObjectIdentifier(Thread.current)]
+        lock.unlock()
+        if let token, let refusal = hand.refusal(for: token) { throw providerError(refusal, acquiring: false) }
+    }
+
     static func revokeForShare() {
         lock.lock()
         let held = Array(requests.values)
@@ -11162,6 +11179,8 @@ enum OperatorHandHost {
     /// action (`acquiring`) or in the middle of one.
     static func providerError(_ refusal: OperatorHand.Refusal, acquiring: Bool) -> ProviderError {
         switch refusal {
+        case .revoked("person_took_control"):
+            return .coded("person_took_control", "the person took control in the middle of this; wait until they hand it back, then look")
         case let .stopped(reason), let .revoked(reason):
             return acquiring
                 ? .coded("stopped", "the operator is stopped (\(reason)); `zerocode-computer resume` lifts it")
@@ -11524,7 +11543,7 @@ private func pressFace(_ element: AXUIElement) -> ConfirmationTarget.Face {
 
 /// What a key would press (§1.5), read through accessibility: for a Return or
 /// an Enter the focused control's label, its window's default button's and, in
-/// a page, those of the form it may send, a line each; for a Space the focused
+/// a page, those of the form it may send, each apart; for a Space the focused
 /// control's — what a verb's key is held by (`confirmTarget`).
 private func keyPressLabels(_ chord: String, focused: AXUIElement?, window: AXUIElement?) -> String? {
     let read = ConfirmationTarget.keyLabels(chord, focused: focused, window: window,
@@ -11543,7 +11562,7 @@ private func formSends(_ field: AXUIElement) -> String? {
     let said = ConfirmationTarget.formButtons(around: field, role: { deadline.expired() ? nil : stringAttribute($0, kAXRoleAttribute as String) }, parent: axParent,
                                               children: { deadline.expired() ? [] : copyArray($0, kAXChildrenAttribute as String) ?? [] },
                                               same: { CFEqual($0, $1) }, label: keyWords)
-    return said.isEmpty ? nil : said.joined(separator: "\n")
+    return said.isEmpty ? nil : said.joined(separator: ConfirmationTarget.apart)
 }
 
 /// The same for a key posted to `pid`'s process alone — a reflex run's key
@@ -11630,6 +11649,7 @@ extension Provider {
         }
         func words(_ element: AXUIElement, shown: String?) -> String? {
             let own = pressWords(element, shown: shown)
+            RequestContext.current.pressedWords = own
             return plain || own == shown ? own : [shown, own].compactMap { $0 }.joined(separator: "\n")
         }
         // Where accessibility names neither a word nor a control - a mirrored
@@ -11686,7 +11706,9 @@ extension Provider {
                 RequestContext.current.checkedSecondaryAction = action
             }
             // A press by its action's name is asked about as a click there is.
-            return ["AXPress", "AXOpen"].contains(action) ? pressWords(found.element, shown: face.label) : face.label
+            guard ["AXPress", "AXOpen"].contains(action) else { return face.label }
+            RequestContext.current.pressedWords = pressWords(found.element, shown: face.label)
+            return RequestContext.current.pressedWords
         case "click":
             let snapshot = try loadSnapshot()
             if let index = try optionalInteger(params, "elementIndex") {

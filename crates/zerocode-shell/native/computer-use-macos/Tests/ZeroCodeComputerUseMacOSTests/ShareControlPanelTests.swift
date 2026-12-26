@@ -141,6 +141,23 @@ extension ShareControlPanelTests {
         XCTAssertNoThrow(try OperatorHandHost.whileHeld {})
     }
 
+    /// Nor does its window come up any further: every step of raising one asks
+    /// this first (`FrontWatchTests` reads that it does). A look that raises a
+    /// window holds no hand, and is not refused. No stop stands, so no `resume`
+    /// is named: it is the person who hands the window back.
+    func testTakeControlRefusesTheNextStepOfARaiseToTheRequestItTookTheHandFrom() throws {
+        XCTAssertThrowsError(try OperatorHandHost.whileHeld {
+            XCTAssertNoThrow(try OperatorHandHost.refuseALostHold())
+            ShareControlPanel.cancelInput()
+            try OperatorHandHost.refuseALostHold()
+        }) {
+            let refused = $0 as? ProviderError
+            XCTAssertEqual(refused?.code, "person_took_control")
+            XCTAssertEqual(refused?.message.contains("resume"), false)
+        }
+        XCTAssertNoThrow(try OperatorHandHost.refuseALostHold())
+    }
+
     func testPanelStateRoadDoesNotWaitForTheProviderLockAndRequiresAuthentication() throws {
         let params: [String: Any] = ["revision": 100, "generation": 0, "takenBack": false]
         let line = try JSONSerialization.data(withJSONObject: ["id": 1, "method": "sharePanel", "params": params])

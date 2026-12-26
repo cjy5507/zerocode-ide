@@ -7,13 +7,18 @@ public let confirmKindOrder = ["payment", "transfer", "delete"]
 
 /// Which kind a control's label answers to under the given words, if any: a
 /// fragment of it folded as the window folds one (`guarded::folded`) - small
-/// letters, a line's end or a hyphen one space, two spaces at both ends - and
-/// the first kind in the order that matches.
+/// letters, a line's end or a hyphen one space, two spaces at both ends, and a
+/// charger ("충전기") no top-up (`guarded::CHARGERS`) - and the first kind in the
+/// order that matches. Of several controls' (`ConfirmationTarget.apart`), each
+/// is a label too.
 public func confirmKind(of label: String?, words: [String: [String]]) -> String? {
     guard let label, !label.isEmpty else { return nil }
-    let shown = "  " + label.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ") + "  "
+    let shown = ([label] + label.components(separatedBy: ConfirmationTarget.apart)).map { one in
+        ("  " + one.lowercased().split { !$0.isLetter && !$0.isNumber }.joined(separator: " ") + "  ")
+            .replacingOccurrences(of: "충전(?=기|식|지 |소|선 |용|케이블)", with: "", options: .regularExpression)
+    }
     return confirmKindOrder.first { kind in
-        (words[kind] ?? []).contains { !$0.isEmpty && shown.contains($0.lowercased()) }
+        (words[kind] ?? []).contains { word in !word.isEmpty && shown.contains { $0.contains(word.lowercased()) } }
     }
 }
 
