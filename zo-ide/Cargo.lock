@@ -71,7 +71,7 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "api"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "base64",
  "bytes",
@@ -351,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "codegraph"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "ignore",
  "rayon",
@@ -376,7 +376,7 @@ checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "commands"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "core-types",
  "runtime",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "core-types"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -527,7 +527,7 @@ checksum = "d7a1e2f27636f116493b8b860f5546edb47c8d8f8ea73e1d2a20be88e28d1fea"
 
 [[package]]
 name = "decision-core"
-version = "1.1.245"
+version = "1.1.246"
 
 [[package]]
 name = "derive_more"
@@ -1368,7 +1368,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "jev-socket"
-version = "1.1.245"
+version = "1.1.246"
 
 [[package]]
 name = "js-sys"
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "judgment-provider"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "serde",
  "serde_json",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "mock-anthropic-service"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "api",
  "serde_json",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "model-prices"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "serde",
  "serde_json",
@@ -1920,7 +1920,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
 name = "plugins"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "nix 0.29.0",
  "serde",
@@ -2335,7 +2335,7 @@ dependencies = [
 
 [[package]]
 name = "runtime"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "anstyle-parse",
  "api",
@@ -2565,7 +2565,7 @@ dependencies = [
 
 [[package]]
 name = "session-corpus"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "core-types",
 ]
@@ -2772,7 +2772,7 @@ dependencies = [
 
 [[package]]
 name = "test-own-process"
-version = "1.1.245"
+version = "1.1.246"
 
 [[package]]
 name = "thiserror"
@@ -2960,7 +2960,7 @@ checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
 
 [[package]]
 name = "tools"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "api",
  "base64",
@@ -3949,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "zerocode-core"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "base64",
  "judgment-provider",
@@ -3972,7 +3972,7 @@ dependencies = [
 
 [[package]]
 name = "zerocode-harness"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "judgment-provider",
  "serde",
@@ -4069,7 +4069,7 @@ checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
 
 [[package]]
 name = "zo-ide"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "api",
  "arboard",
@@ -4108,7 +4108,7 @@ dependencies = [
 
 [[package]]
 name = "zo-telemetry"
-version = "1.1.245"
+version = "1.1.246"
 dependencies = [
  "serde",
  "serde_json",
