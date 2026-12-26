@@ -571,7 +571,7 @@ fn answer_for(body: &str, plan: Plan) -> Answer {
     if text.contains("R23_SLEEP") {
         let has_bash = value["tools"]
             .as_array()
-            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "bash"));
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "Bash"));
         return if has_bash { Answer::Sleep } else { Answer::Program };
     }
     Answer::Text
