@@ -21,9 +21,7 @@ use serde_json::{Value, json};
 use zerocode_core::agent_browser;
 use zerocode_core::computer_flow::{Check, FlowRecord, Observed, Presence};
 use zerocode_core::computer_recipe::{RECIPE_CHECKS, RecipeTool, recipe_saved_words};
-use zerocode_core::computer_use::{
-    ComputerCommand, ConfirmKind, hold_of, parse_command, verb_method,
-};
+use zerocode_core::computer_use::{ComputerCommand, hold_of, parse_command, verb_method};
 use zerocode_core::computer_use_protocol::error_code;
 use zerocode_core::computer_use_protocol::frame::ShotFrame;
 use zerocode_hookd::TeamAnswer;
@@ -474,11 +472,7 @@ impl Desk for ArenaDesk {
     }
 
     // Nothing is pressed here, so nobody is asked (`MoneyGate`).
-    fn says(&mut self, _: &str, _: &str) -> Option<String> {
-        None
-    }
-
-    fn allows(&mut self, _: Option<ConfirmKind>, _: &str) -> Option<Decision> {
+    fn allows(&mut self, _: &str, _: &str) -> Option<Decision> {
         Some(Decision::Refused)
     }
 }
@@ -546,17 +540,10 @@ impl<D: Desk> Desk for Stage<D> {
         }
     }
 
-    fn says(&mut self, label: &str, selector: &str) -> Option<String> {
+    fn allows(&mut self, said: &str, card: &str) -> Option<Decision> {
         match self {
-            Self::Live(desk) => desk.says(label, selector),
-            Self::Arena(desk) => desk.says(label, selector),
-        }
-    }
-
-    fn allows(&mut self, kind: Option<ConfirmKind>, card: &str) -> Option<Decision> {
-        match self {
-            Self::Live(desk) => desk.allows(kind, card),
-            Self::Arena(desk) => desk.allows(kind, card),
+            Self::Live(desk) => desk.allows(said, card),
+            Self::Arena(desk) => desk.allows(said, card),
         }
     }
 }
@@ -676,7 +663,6 @@ mod tests {
         FlowRecord {
             spec: FlowSpec {
                 money: None,
-                confirm: Default::default(),
                 policy: Policy::Dry,
                 evidence: EvidenceLevel::Off,
                 fingerprint: Fingerprint {

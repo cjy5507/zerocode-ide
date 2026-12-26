@@ -879,7 +879,6 @@ mod tests {
                 },
                 checks,
                 money: None,
-                confirm: Default::default(),
                 trigger: None,
             },
             baseline,

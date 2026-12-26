@@ -4577,7 +4577,8 @@ async fn browser_step_at(
         }
         context.finish(argv, &answer, browser_observation.as_ref())
     });
-    if let Some(dir) = dir {
+    // A press only read for the person's card is no step: it comes again.
+    if let Some(dir) = dir.filter(|_| !computer_use::confirm::only_read()) {
         evidence_runtime::leave_browser_evidence(
             app,
             dir,

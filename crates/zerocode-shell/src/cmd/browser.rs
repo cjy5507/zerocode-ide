@@ -1359,8 +1359,12 @@ const zcDoes = (el, parts, row) => {
 // builds, are not asked about. A press nobody can be asked about, a walk's or one
 // behind an act not yet read, is held for any such word on its control, and for
 // whatever a person would have been asked about.
+//
+// A Flow's money step (`asks.every`) is asked about whatever it says, wherever its
+// page is, and even where it presses no control that says a word: a key.
 const zcHeldPress = (pressed, held, asks) => {
   if (!held) return null;
+  const every = Boolean(asks && asks.every);
   const holds = (acts) => (element) => {
     const control = acts ? zcPressed(element, held) : zcControl(element) || element;
     const named = (node, name) => (node.getAttribute ? node.getAttribute(name) : null);
@@ -1377,13 +1381,14 @@ const zcHeldPress = (pressed, held, asks) => {
     ].filter((words) => typeof words === "string" && words.trim());
     // A row with a small "delete" in it is opened by a press on it, not deleted — unless it says nothing else.
     const own = acts ? read(all(zcControls)) : [], parts = own.length ? own : read([]);
-    const said = [...new Set(parts)].join(" ").replace(/\s+/g, " ").trim();
+    const said = (acts ? [...new Set(parts)] : parts).join(" ").replace(/\s+/g, " ").trim();
     const folded = zcFolded(said);
-    const row = held.find((one) => one.words.some((word) => folded.includes(word)) && (!acts || zcDoes(control, parts, one)));
+    const row = every ? held[0] : held.find((one) => one.words.some((word) => folded.includes(word)) && (!acts || zcDoes(control, parts, one)));
     return row && { element: pressed[0], control, said, kind: row.kind };
   };
   const each = pressed.filter(Boolean);
-  const found = (!asks && each.map(holds(false)).find(Boolean)) || each.map(holds(true)).find(Boolean);
+  const found = (!asks && each.map(holds(false)).find(Boolean)) || each.map(holds(true)).find(Boolean)
+    || (every && { said: "", kind: held[0].kind });
   const shown = ({ said }) => [...said].slice(0, 80).join("");
   if (asks) {
     const key = Symbol.for("zerocode.asked");
@@ -1397,7 +1402,7 @@ const zcHeldPress = (pressed, held, asks) => {
       return same ? null : zcFail("held_changed");
     }
     const host = location.hostname.replace(/^\[|\]$/g, "");
-    if (asks.own.includes(host) || host.endsWith(".localhost")) return null;
+    if (!every && (asks.own.includes(host) || host.endsWith(".localhost"))) return null;
   }
   return found ? zcEncode({ ok: false, code: "held_press", kind: found.kind, said: shown(found), site: location.hostname || location.protocol }) : null;
 };
@@ -3679,36 +3684,6 @@ pub(crate) async fn automate_count(
             let script = automation_script(&request, BROWSER_COUNT_BODY);
             let reply = page_json(&pane, script, BROWSER_CALLBACK_DEADLINE).await?;
             Ok::<_, String>(find_tally(&page_value(reply)?))
-        },
-    )
-    .await
-}
-
-/// What a control says of itself, read as a press reads it before it goes out
-/// (`zcHeldPress`, told to hold whatever it says) — and never pressed.
-const BROWSER_SAID_BODY: &str = r#"
-const selected = zcSelect(request.selector);
-if (selected.code || selected.hidden) return zcFail(selected.code || "element_not_visible");
-return zcHeldPress([selected.element], [{ kind: "payment", words: [""] }]);
-"#;
-
-/// What the control `selector` names on this page says, for the person's card
-/// about a recipe's money step.
-pub(crate) async fn automate_said(
-    app: &AppHandle,
-    state: &AppState,
-    label: &str,
-    selector: &str,
-) -> Result<String, BrowserRefusal> {
-    send_after_checks(
-        checked_selector(selector),
-        || browser_pane_of(app, state, label),
-        |(), pane| async move {
-            let request = serde_json::json!({ "selector": selector });
-            let script = automation_script(&request, BROWSER_SAID_BODY);
-            let reply = page_json(&pane, script, BROWSER_CALLBACK_DEADLINE).await?;
-            let said = reply["said"].as_str().map(str::to_string);
-            said.ok_or_else(|| page_failure(&reply))
         },
     )
     .await

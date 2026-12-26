@@ -28431,9 +28431,9 @@ pub(crate) mod computer_desktop_wait {
     }
 
     /// A Flow's money step in an app goes out on the yes its own card was given:
-    /// the control that card named is pressed without another question. One that
-    /// says something else is asked about in its own words, one that deletes too,
-    /// and a step nobody was asked about is handed back as ever.
+    /// a control that says what the card said is pressed without another question.
+    /// One that says anything more is asked about in its own words, one that
+    /// deletes too, and a step nobody was asked about is handed back as ever.
     #[test]
     fn a_money_step_allowed_on_its_card_is_pressed_in_an_app() {
         use crate::agent_tools_runtime::call_with_the_persons_last_step;
@@ -28449,11 +28449,11 @@ pub(crate) mod computer_desktop_wait {
         // that press ends. With no window to ask in, a question is a no.
         let (yes, no) = (None, Some(error_code::CONFIRMATION_REFUSED));
         for (card, control, ends) in [
-            (Some("송금"), "transfer: 송금하기 50,000원", yes),
-            (Some("송금"), "payment: 모두 결제", no),
+            (Some("송금하기  50,000원"), "transfer: 송금하기 50,000원", yes),
+            (Some("송금하기"), "transfer: 송금하기 50,000원", no),
+            (Some("송금하기"), "transfer: 모두 송금하기", no),
             (Some("click --app Mail --x 1 --y 1"), "transfer: 송금하기", no),
-            (Some("→"), "transfer: 송금하기", no),
-            (Some("내역"), "delete: 내역 삭제", no),
+            (Some("내역 삭제"), "delete: 내역 삭제", no),
             (
                 None,
                 "transfer: 송금하기 50,000원",
@@ -30250,14 +30250,7 @@ pub(crate) mod computer_desktop_wait {
         fn pages(&mut self) -> Vec<(String, String)> {
             Vec::new()
         }
-        fn says(&mut self, _: &str, _: &str) -> Option<String> {
-            None
-        }
-        fn allows(
-            &mut self,
-            _: Option<zerocode_core::computer_use::ConfirmKind>,
-            _: &str,
-        ) -> Option<crate::computer_use::confirm::Decision> {
+        fn allows(&mut self, _: &str, _: &str) -> Option<crate::computer_use::confirm::Decision> {
             Some(crate::computer_use::confirm::Decision::Refused)
         }
     }
@@ -42573,6 +42566,14 @@ fn a_scheduled_flow_with_no_agent_is_walked_through_the_windows_own_door() {
             "a press goes to its page by another road:\n{press}"
         );
     }
+    // A Flow's money step is asked about on a card that stands as long as a
+    // press in a page's: what its walk keeps its time for.
+    let desk = include_str!("computer_use/recipe_run.rs");
+    let desk = block_after(desk, "impl Desk for LiveDesk {");
+    assert!(
+        desk.contains("confirm::ask_within(BROWSER_ASK_MS, kind, card, verb)"),
+        "{desk}"
+    );
     // A money step whose page never answered may have paid: the browser's door
     // tells the walk of every act it does not know to be unsent.
     let answered = block_after(shipped_backend(), "async fn answer_browser_command(");

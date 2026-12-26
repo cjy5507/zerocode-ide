@@ -33,7 +33,6 @@ const RUNTIME = await readFile(resolve(UI, "../crates/zerocode-shell/src/browser
 const FIND_INSTALL = RUNTIME.match(/const BROWSER_FIND_INSTALL: &str = r##"([\s\S]*?)"##;/)[1];
 const HELPERS = DOOR.match(/const BROWSER_AUTOMATION_HELPERS: &str = r#"([\s\S]*?)"#;/)[1];
 const CLICK_BODY = DOOR.match(/const CLICK_BODY: &str = r#"([\s\S]*?)"#;/)[1];
-const SAID_BODY = DOOR.match(/const BROWSER_SAID_BODY: &str = r#"([\s\S]*?)"#;/)[1];
 // The wait's body is written inline in `automate_wait`; it is the raw string
 // right after the door's own words about the picker.
 const WAIT_BODY = DOOR.match(/could see\. A page whose only visible match stands behind a hidden\n\s*\/\/ twin used to time this wait out with the control on screen\.\n\s*r#"([\s\S]*?)"#,/)[1];
@@ -201,30 +200,6 @@ await test("a_held_press_finds_a_split_phrase_and_wire_is_not_wireless", async (
     for (const selector of ["#two", "#dash", "#wire", "#less", "#order", "#history"]) said.push(JSON.parse(await told.evaluate(script({ selector, held }, CLICK_BODY))).kind ?? "pressed");
     assert(said.join() === "payment,payment,transfer,pressed,payment,pressed", "what each is held by", said);
     return said.join(" ");
-  } finally { await told.close(); }
-});
-
-/* What the person's card about a recipe's money step shows of the control it presses, whatever that control is made of:
- * read, and never pressed. */
-await test("what_a_control_says_is_read_for_the_persons_card_and_not_pressed", async () => {
-  const told = await browser.newPage();
-  try {
-    await told.setContent(`<button type=button id=text>50,000원 <b>송금하기</b></button><button type=button id=icon aria-label="송금하기"><svg width=9 height=9></svg></button>
-      <input type=button id=value value="송금하기"><a id=link href="#paid">송금하기</a><button type=button id=twice aria-label="송금하기">송금하기</button>
-      <button type=button id=bare style="width:20px;height:20px"></button><button type=button id=gone hidden>송금하기</button>`);
-    await told.evaluate(() => { window.pressed = 0; for (const kind of ["pointerdown", "mousedown", "click"]) document.addEventListener(kind, () => { window.pressed += 1; }, true); });
-    const said = {};
-    for (const id of ["text", "icon", "value", "link", "twice", "bare", "gone", "none"]) {
-      const answer = JSON.parse(await told.evaluate(script({ selector: `#${id}` }, SAID_BODY)));
-      said[id] = answer.said ?? answer.code;
-    }
-    const pressed = await told.evaluate(() => window.pressed);
-    assert(pressed === 0, "a control read for the card was pressed", pressed);
-    assert(JSON.stringify(said) === JSON.stringify({
-      text: "50,000원 송금하기", icon: "송금하기", value: "송금하기", link: "송금하기", twice: "송금하기", bare: "",
-      gone: "element_not_visible", none: "element_not_found",
-    }), "what the card would show", said);
-    return "read, none pressed";
   } finally { await told.close(); }
 });
 
@@ -4581,6 +4556,8 @@ const guarded = await readFile(resolve(UI, "../crates/zerocode-core/src/guarded.
 const ASKED_WORDS = [["payment", "PAYMENT_WORDS"], ["transfer", "TRANSFER_WORDS"], ["delete", "DELETE_WORDS"]].map(([kind, name]) => ({ kind, words: rustList(guarded, name) }));
 const OWN_HOSTS = rustList(await readFile(resolve(UI, "../crates/zerocode-core/src/localhost_label.rs"), "utf8"), "LOOPBACK_HOSTS");
 const asksOf = (allowed = null) => ({ held: ASKED_WORDS, asks: { allowed, own: OWN_HOSTS } });
+// A recipe's money step, whatever its control says and wherever its page is.
+const everyOf = (allowed = null) => ({ held: ASKED_WORDS, asks: { allowed, every: true } });
 const TILL = `<!doctype html><title>till</title>
   <button id="pay"><span id="words">지금 결제하기</span></button>
   <div id="drop" role="button" tabindex="0">모두 삭제</div>
@@ -4636,36 +4613,80 @@ await test("an_agents_press_that_pays_or_deletes_waits_for_the_person_on_every_r
 });
 
 await test("a_yes_presses_nothing_once_the_control_the_person_was_asked_about_has_changed", async () => {
-  const till = await openTill();
-  try {
-    const press = (allowed, selector = "#pay") => evalJson(till, script({ selector, ...asksOf(allowed) }, CLICK_BODY));
-    const says = (words) => till.evaluate((words) => { document.getElementById("words").textContent = words; }, words);
-    const changes = {
-      "says more": () => says("전부 결제하기"),
-      "says something else": () => says("취소"),
-      "another in its place": () => till.evaluate(() => { document.getElementById("pay").outerHTML = document.getElementById("pay").outerHTML; }),
-      "a new page": () => till.reload(),
-      // A second question about it holds the new words: the yes was to the first.
-      "says more, and is asked about again": async () => { await says("전부 결제하기"); assert((await press(null)).said === "전부 결제하기", "the second was not held"); },
-    };
-    for (const [what, change] of Object.entries(changes)) {
+  const changed = async (asks) => {
+    const till = await openTill();
+    try {
+      const press = (allowed, selector = "#pay") => evalJson(till, script({ selector, ...asks(allowed) }, CLICK_BODY));
+      const says = (words) => till.evaluate((words) => { document.getElementById("words").textContent = words; }, words);
+      const changes = {
+        "says more": () => says("전부 결제하기"),
+        "says something else": () => says("취소"),
+        "another in its place": () => till.evaluate(() => { document.getElementById("pay").outerHTML = document.getElementById("pay").outerHTML; }),
+        "a new page": () => till.reload(),
+        // A second question about it holds the new words: the yes was to the first.
+        "says more, and is asked about again": async () => { await says("전부 결제하기"); assert((await press(null)).said === "전부 결제하기", "the second was not held"); },
+      };
+      for (const [what, change] of Object.entries(changes)) {
+        await till.reload();
+        assert((await press(null)).code === "held_press", "it was not held", what);
+        await change();
+        const now = await press("지금 결제하기");
+        assert(now.code === "held_changed" && await wentOn(till) === "", `${what}: pressed all the same`, now);
+      }
+      // The clock of an offer goes on while the person reads: a yes that never came in time for it would be no yes.
+      await says("결제하기 04:59");
+      await press(null);
+      await says("결제하기 04:51");
+      const later = await press("결제하기 04:59");
+      assert(later.ok && await wentOn(till) === "pay click", "a clock in its words made a yes useless", later);
       await till.reload();
-      assert((await press(null)).code === "held_press", "it was not held", what);
-      await change();
-      const now = await press("지금 결제하기");
-      assert(now.code === "held_changed" && await wentOn(till) === "", `${what}: pressed all the same`, now);
+      await press(null);
+      const other = await press("지금 결제하기", "#drop");
+      assert(other.code === "held_changed" && await wentOn(till) === "", "a yes to one control pressed another", other);
+      return Object.keys(changes).join(", ");
+    } finally { await till.close(); }
+  };
+  return `an agent's press and a money step: ${await changed(asksOf)}; ${await changed(everyOf)}`;
+});
+
+/* A recipe's money step is read for the person's card with nothing pressed (`confirm::read_at_the_gate`): whatever its
+ * control says, on this machine's own pages too, and a key that no button takes. Their yes presses it once. */
+await test("a_money_step_is_read_unpressed_whatever_it_says_and_goes_once_on_a_yes", async () => {
+  const till = await openTill("http://localhost:4321/", `<!doctype html><title>till</title>
+    <button id="next"><b id="words">다음</b></button>
+    <button id="icon" aria-label="보내기"><svg width="9" height="9"></svg></button>
+    <input id="value" type="button" value="확인">
+    <a id="link" href="#paid">계속</a>
+    <button id="bare" style="width: 20px; height: 20px"></button>
+    <input id="amount">
+    <script>
+      window.went = [];
+      for (const kind of ["pointerdown", "mousedown", "keydown", "click"]) document.addEventListener(kind, (event) => window.went.push(event.target.closest("button, input, a").id + " " + kind));
+    </script>`);
+  try {
+    const at = await till.evaluate(() => { const r = document.getElementById("words").getBoundingClientRect(); return { x: (r.left + r.width / 2) * devicePixelRatio, y: (r.top + r.height / 2) * devicePixelRatio }; });
+    const click = (selector) => (allowed) => script({ selector, ...everyOf(allowed) }, CLICK_BODY);
+    const { writes, ...enter } = pagePress("enter");
+    const roads = {
+      "a selector": [click("#words"), "다음", "next click"],
+      "its words": [(allowed) => twin.namedScript({ words: "다음" }, ASKED_WORDS, everyOf(allowed).asks), "다음", "next click"],
+      "a point": [(allowed) => script({ ...at, ...everyOf(allowed) }, rustBody("POINT_PRESS_BODY")), "다음", "next click"],
+      "an icon": [click("#icon"), "보내기", "icon click"],
+      "a button's value": [click("#value"), "확인", "value click"],
+      "a link": [click("#link"), "계속", "link click"],
+      "no words": [click("#bare"), "", "bare click"],
+      "a key": [(allowed) => keyRequest({ selector: "#amount", writes, press: enter, ...everyOf(allowed) }), "", "amount keydown"],
+    };
+    for (const [road, [press, said, heard]] of Object.entries(roads)) {
+      const held = await evalJson(till, press(null));
+      assert(held.code === "held_press" && held.said === said && held.site === "localhost" && await wentOn(till) === "", `${road}: pressed before the person was asked`, held);
+      const allowed = await evalJson(till, press(said));
+      const went = await wentOn(till);
+      assert(allowed.ok && went.split(",").at(-1) === heard, `${road}: a yes did not press it`, { allowed, went });
+      const again = await evalJson(till, press(said));
+      assert(again.code === "held_changed" && await wentOn(till) === "", `${road}: one yes pressed twice`, again);
     }
-    // The clock of an offer goes on while the person reads: a yes that never came in time for it would be no yes.
-    await says("결제하기 04:59");
-    await press(null);
-    await says("결제하기 04:51");
-    const later = await press("결제하기 04:59");
-    assert(later.ok && await wentOn(till) === "pay click", "a clock in its words made a yes useless", later);
-    await till.reload();
-    await press(null);
-    const other = await press("지금 결제하기", "#drop");
-    assert(other.code === "held_changed" && await wentOn(till) === "", "a yes to one control pressed another", other);
-    return Object.keys(changes).join(", ");
+    return Object.keys(roads).join(", ");
   } finally { await till.close(); }
 });
 
