@@ -49,7 +49,7 @@ use super::{
     REFUSAL_CONTEXT_CLEANED_WARN, STEERING_ECHO_PREFIX,
     TRUNCATION_CONTINUATION_REMINDER,
 };
-use super::tool::ToldCall;
+use super::tool::{is_fan_out_tool, ToldCall};
 use crate::message_stream::types::WireModel;
 use crate::conversation::error::ToolTextKind;
 use crate::message_stream::ToolResultBody;
@@ -3613,6 +3613,9 @@ where
             let (output, kind, cancelled) = outcome;
             let p = &prepared[idx];
             if cancelled {
+                if self.hook_abort_signal.is_aborted() {
+                    self.keep_answers_of_helpers(wave, prepared, precomputed)?;
+                }
                 self.mark_streaming_tool_cancelled(iterations, p, render_tx, id_gen, message_count_before).await?;
             }
             // A hook behind the call may change its result or refuse it: the
@@ -3626,6 +3629,34 @@ where
                 ).await?;
             }
             precomputed.insert(idx, PrecomputedStreamingToolResult { output, kind, tool_start, finished, cancelled, rendered });
+        }
+        Ok(())
+    }
+
+    /// The helpers of a wave that had answered when the turn was stopped keep their
+    /// answers. Told that they were interrupted, the model has finished work done
+    /// again, and a form is sent twice. A read can be read again. An answer that a hook
+    /// of the person's has still to judge is not kept; its card does not stand yet.
+    fn keep_answers_of_helpers(
+        &mut self,
+        wave: &[usize],
+        prepared: &[PreparedStreamingTool],
+        ended: &mut HashMap<usize, PrecomputedStreamingToolResult>,
+    ) -> Result<(), StreamingTurnError> {
+        for idx in wave {
+            let p = &prepared[*idx];
+            let Some(PrecomputedStreamingToolResult { output, kind, cancelled: false, rendered: true, .. }) =
+                ended.remove(idx).filter(|_| is_fan_out_tool(&p.tool_name))
+            else {
+                continue;
+            };
+            let text = merge_hook_feedback(p.pre_hook_result.messages(), output.text, false);
+            let text = merge_hook_context(p.pre_hook_result.additional_context_messages(), text);
+            let answer =
+                tool_result_message(&p.tool_use_id, &p.tool_name, text, kind.is_error(), output.images, kind);
+            self.session
+                .push_message(answer)
+                .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
         }
         Ok(())
     }
