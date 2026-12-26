@@ -4773,6 +4773,7 @@ const LEADS_OR_CHOOSES = `
 const NAMES_NO_ACT = `
   <a href="/goods/6">아이폰 고속 충전기 20W 12,900원 무료배송</a>
   <button>무선 고속충전기 20W</button>
+  <button>무선 충전식 스피커 담기</button>
   <button>Order history</button>`;
 const ACTS = `
   <button>검색어 삭제</button>
@@ -4784,6 +4785,7 @@ const ACTS = `
   <button>구매확정</button>
   <button>구입하기</button>
   <button>포인트충전</button>
+  <button>충전선물하기</button>
   <button>Order</button>
   <button aria-expanded="false">Buy now</button>
   <button aria-expanded="false">송금</button>

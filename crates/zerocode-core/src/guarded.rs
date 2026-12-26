@@ -21,36 +21,16 @@
 use serde::{Deserialize, Serialize};
 
 /// Words a control carries when pressing it pays, in the five languages the
-/// window speaks. "충전" stands with what follows it where it is an act: a
-/// charger ("충전기") pays nothing. "order" counts only as all the label says
-/// ([`folded`]): "Order history" is no payment.
+/// window speaks. "충전" is a top-up however the button goes on, and no word of
+/// goods ([`CHARGERS`]). "order" counts only as all the label says ([`folded`]):
+/// "Order history" is no payment.
 pub const PAYMENT_WORDS: &[&str] = &[
     "결제",
     "구매",
     "구입하기",
     "주문",
     "납부",
-    "충전 ",
-    "충전하",
-    "충전해",
-    "충전합",
-    "충전할",
-    "충전받",
-    "충전금",
-    "충전권",
-    "충전신청",
-    "충전요청",
-    "충전등록",
-    "충전시작",
-    "충전확인",
-    "충전진행",
-    "충전계속",
-    "충전완료",
-    "충전승인",
-    "충전실행",
-    "충전예약",
-    "충전취소",
-    "충전추가",
+    "충전",
     "채우기",
     "지불",
     "구독",
@@ -96,6 +76,11 @@ pub const PAYMENT_WORDS: &[&str] = &[
     "suscribir",
     "donar",
 ];
+
+/// What follows "충전" where it names goods and no top-up: a charger ("충전기")
+/// pays nothing. Goods that are missing here are asked about once more; a list
+/// of the acts let through the ones it had forgotten (2026-12-26).
+pub const CHARGERS: [&str; 7] = ["기", "식", "지 ", "소", "선 ", "용", "케이블"];
 
 /// Words a control carries when pressing it moves money to someone. "wire"
 /// and "wires" stand with a space on each side ([`folded`]): neither is a part
@@ -236,7 +221,8 @@ impl ConfirmKind {
 /// A label as the table's words are looked for in it: small letters, every run
 /// of what is no letter or digit — a line's end, a no-break space, a hyphen —
 /// one space, and two at both ends: a word with one on each side counts only
-/// whole, and a word with two only as all the label says.
+/// whole, and a word with two only as all the label says. The "충전" of
+/// [`CHARGERS`] is left out.
 #[must_use]
 pub fn folded(label: &str) -> String {
     let words: Vec<String> = label
@@ -244,7 +230,10 @@ pub fn folded(label: &str) -> String {
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
         .collect();
-    format!("  {}  ", words.join(" "))
+    let shown = format!("  {}  ", words.join(" "));
+    CHARGERS.iter().fold(shown, |shown, goods| {
+        shown.replace(&format!("충전{goods}"), goods)
+    })
 }
 
 /// Which kind a control's label answers to, if any — the table's order is

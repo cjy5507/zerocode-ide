@@ -270,6 +270,27 @@ fn the_helpers_stop_reasons_are_the_cores() {
     );
 }
 
+/// A charger is no top-up to any reader of the guarded words: the page's and
+/// the helper's leave out what the core's does.
+#[test]
+fn the_page_and_the_helper_leave_out_the_cores_chargers() {
+    let goods = format!("충전(?={})", zerocode_core::guarded::CHARGERS.join("|"));
+    for (reader, source) in [
+        ("page", include_str!("../../src/cmd/browser.rs")),
+        (
+            "helper",
+            include_str!(
+                "../../native/computer-use-macos/Sources/ZeroCodeComputerUseMacOSCore/ConfirmGuard.swift"
+            ),
+        ),
+    ] {
+        assert!(
+            source.contains(&goods),
+            "the {reader} leaves out no `{goods}`"
+        );
+    }
+}
+
 /// Who lifts a stop is one pair of words on both sides (t-66753 A): the
 /// window writes them on the helper's `resume`, the helper reads them, and
 /// only the person's word lifts the person's chord.
