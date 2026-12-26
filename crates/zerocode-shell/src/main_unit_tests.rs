@@ -30199,6 +30199,16 @@ pub(crate) mod computer_desktop_wait {
         fn pages(&mut self) -> Vec<(String, String)> {
             Vec::new()
         }
+        fn says(&mut self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn allows(
+            &mut self,
+            _: Option<zerocode_core::computer_use::ConfirmKind>,
+            _: &str,
+        ) -> Option<crate::computer_use::confirm::Decision> {
+            Some(crate::computer_use::confirm::Decision::Refused)
+        }
     }
 
     /// `recipe-save --flow-check` (t-93871): an agent that walked a task and

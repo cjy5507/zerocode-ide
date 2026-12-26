@@ -33,6 +33,7 @@ const RUNTIME = await readFile(resolve(UI, "../crates/zerocode-shell/src/browser
 const FIND_INSTALL = RUNTIME.match(/const BROWSER_FIND_INSTALL: &str = r##"([\s\S]*?)"##;/)[1];
 const HELPERS = DOOR.match(/const BROWSER_AUTOMATION_HELPERS: &str = r#"([\s\S]*?)"#;/)[1];
 const CLICK_BODY = DOOR.match(/const CLICK_BODY: &str = r#"([\s\S]*?)"#;/)[1];
+const SAID_BODY = DOOR.match(/const BROWSER_SAID_BODY: &str = r#"([\s\S]*?)"#;/)[1];
 // The wait's body is written inline in `automate_wait`; it is the raw string
 // right after the door's own words about the picker.
 const WAIT_BODY = DOOR.match(/could see\. A page whose only visible match stands behind a hidden\n\s*\/\/ twin used to time this wait out with the control on screen\.\n\s*r#"([\s\S]*?)"#,/)[1];
@@ -200,6 +201,30 @@ await test("a_held_press_finds_a_split_phrase_and_wire_is_not_wireless", async (
     for (const selector of ["#two", "#dash", "#wire", "#less", "#order", "#history"]) said.push(JSON.parse(await told.evaluate(script({ selector, held }, CLICK_BODY))).kind ?? "pressed");
     assert(said.join() === "payment,payment,transfer,pressed,payment,pressed", "what each is held by", said);
     return said.join(" ");
+  } finally { await told.close(); }
+});
+
+/* What the person's card about a recipe's money step shows of the control it presses, whatever that control is made of:
+ * read, and never pressed. */
+await test("what_a_control_says_is_read_for_the_persons_card_and_not_pressed", async () => {
+  const told = await browser.newPage();
+  try {
+    await told.setContent(`<button type=button id=text>50,000원 <b>송금하기</b></button><button type=button id=icon aria-label="송금하기"><svg width=9 height=9></svg></button>
+      <input type=button id=value value="송금하기"><a id=link href="#paid">송금하기</a><button type=button id=twice aria-label="송금하기">송금하기</button>
+      <button type=button id=bare style="width:20px;height:20px"></button><button type=button id=gone hidden>송금하기</button>`);
+    await told.evaluate(() => { window.pressed = 0; for (const kind of ["pointerdown", "mousedown", "click"]) document.addEventListener(kind, () => { window.pressed += 1; }, true); });
+    const said = {};
+    for (const id of ["text", "icon", "value", "link", "twice", "bare", "gone", "none"]) {
+      const answer = JSON.parse(await told.evaluate(script({ selector: `#${id}` }, SAID_BODY)));
+      said[id] = answer.said ?? answer.code;
+    }
+    const pressed = await told.evaluate(() => window.pressed);
+    assert(pressed === 0, "a control read for the card was pressed", pressed);
+    assert(JSON.stringify(said) === JSON.stringify({
+      text: "50,000원 송금하기", icon: "송금하기", value: "송금하기", link: "송금하기", twice: "송금하기", bare: "",
+      gone: "element_not_visible", none: "element_not_found",
+    }), "what the card would show", said);
+    return "read, none pressed";
   } finally { await told.close(); }
 });
 

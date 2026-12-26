@@ -94,14 +94,18 @@ Read this when a look shows no progress, an action must be undone, the person mu
     `budget` (the next step would outlast the call;
     nothing is cut short), `stopped`, `money_step` (the step marked
     `— money`: a `dry` Flow rehearses up to it and never presses it; a
-    `guarded` Flow presses it only after the person confirms the
-    transaction the card names — `recipe-run --name <n> --start <next>
-    --confirm <txn> --params …`; the Flow's ledger beside the recipe keeps
-    every transaction, and one already acting or acted is refused
-    `flow_txn_seen`; one left `acting` was pressed, may have been, or was
-    left to the person, and nobody read whether the money moved — the person
-    looks at the account, never press it again yourself).
-    Do that step with a lone command (or wait for the
+    `guarded` Flow presses it only on the person's yes — `recipe-run
+    --name <n> --start <next> --confirm <txn> --params …` asks them about
+    that transaction on the window's card, for up to 100 seconds: let that
+    command run three minutes. A no (`confirmation_refused`) or no answer
+    (`confirmation_timeout`) presses nothing and stops as
+    `persons_last_step`: tell the person, and do not press it another way.
+    The Flow's ledger beside the recipe keeps every transaction, and one
+    already acting or acted is refused `flow_txn_seen`; one left `acting`
+    was pressed, may have been, or was left to the person, and nobody read
+    whether the money moved — the person looks at the account, never press
+    it again yourself).
+    Do any other step with a lone command (or wait for the
     person), look, then `recipe-run --name <n> --start <next>`.
     If the answer never comes (the call timed out), `evidence --json` lists
     the steps it ran — resume after the last one, never from the start.

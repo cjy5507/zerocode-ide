@@ -23,7 +23,7 @@ use zerocode_core::computer_use_protocol::error_code;
 /// The ledger's extension, beside its recipe: `<slug>.ledger.jsonl`.
 pub const LEDGER_EXTENSION: &str = "ledger.jsonl";
 /// The flag a desktop money step names its app by, and the witness aims at.
-const APP_FLAG: &str = "--app";
+pub(super) const APP_FLAG: &str = "--app";
 /// The desktop witness: the check verb the Flow already judges, asked with
 /// no wait by the walk (`FLOW_BASELINE_PROBE_MS`); and the browser's.
 const DESKTOP_WITNESS: [&str; 1] = ["wait-for"];
@@ -255,10 +255,10 @@ pub fn transaction(money: &Money, values: &Map<String, Value>) -> Result<Transac
     })
 }
 
-/// Who confirms this transaction (§4): `--confirm <txn>` is the person's
-/// word when it names this transaction, and a mistake
-/// (`flow_confirm_unbound`) when it names another; without it, an auto cap
-/// covers the amount or nobody has confirmed yet (`None`: the walk stops
+/// Who confirms this transaction (§4): the person, when `--confirm <txn>`
+/// names it — whoever typed that, they are asked at the money step — and a
+/// mistake (`flow_confirm_unbound`) when it names another; without it, an auto
+/// cap covers the amount or nobody has confirmed yet (`None`: the walk stops
 /// at the money step for the person).
 pub fn confirmation(
     confirm: &Confirm,
@@ -276,7 +276,7 @@ pub fn confirmation(
 }
 
 /// The value after `flag` among a step's words.
-fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+pub(super) fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
     argv.windows(2)
         .find(|pair| pair[0] == flag)
         .map(|pair| pair[1].as_str())

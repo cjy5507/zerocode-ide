@@ -21,11 +21,14 @@ use serde_json::{Value, json};
 use zerocode_core::agent_browser;
 use zerocode_core::computer_flow::{Check, FlowRecord, Observed, Presence};
 use zerocode_core::computer_recipe::{RECIPE_CHECKS, RecipeTool, recipe_saved_words};
-use zerocode_core::computer_use::{ComputerCommand, hold_of, parse_command, verb_method};
+use zerocode_core::computer_use::{
+    ComputerCommand, ConfirmKind, hold_of, parse_command, verb_method,
+};
 use zerocode_core::computer_use_protocol::error_code;
 use zerocode_core::computer_use_protocol::frame::ShotFrame;
 use zerocode_hookd::TeamAnswer;
 
+use super::confirm::Decision;
 use super::recipe_run::Desk;
 use crate::agent_tools_runtime::{browser_refused, browser_said, computer_refused, computer_said};
 use crate::cmd::browser::WAIT_TIMED_OUT;
@@ -469,6 +472,15 @@ impl Desk for ArenaDesk {
     fn pages(&mut self) -> Vec<(String, String)> {
         self.pages.clone()
     }
+
+    // Nothing is pressed here, so nobody is asked (`MoneyGate`).
+    fn says(&mut self, _: &str, _: &str) -> Option<String> {
+        None
+    }
+
+    fn allows(&mut self, _: Option<ConfirmKind>, _: &str) -> Option<Decision> {
+        Some(Decision::Refused)
+    }
 }
 
 /// Where a walk's desks come from: one per round, fresh — a closure that
@@ -531,6 +543,20 @@ impl<D: Desk> Desk for Stage<D> {
         match self {
             Self::Live(desk) => desk.pages(),
             Self::Arena(desk) => desk.pages(),
+        }
+    }
+
+    fn says(&mut self, label: &str, selector: &str) -> Option<String> {
+        match self {
+            Self::Live(desk) => desk.says(label, selector),
+            Self::Arena(desk) => desk.says(label, selector),
+        }
+    }
+
+    fn allows(&mut self, kind: Option<ConfirmKind>, card: &str) -> Option<Decision> {
+        match self {
+            Self::Live(desk) => desk.allows(kind, card),
+            Self::Arena(desk) => desk.allows(kind, card),
         }
     }
 }

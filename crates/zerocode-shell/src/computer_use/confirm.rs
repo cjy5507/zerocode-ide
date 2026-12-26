@@ -61,6 +61,14 @@ impl Policy {
         }
     }
 
+    /// Whether a recipe's money step is asked about: as a payment or a transfer
+    /// is, whichever its control says it makes — and where it says neither, while
+    /// either of the two is.
+    #[must_use]
+    pub fn asks_about_money(self, said: Option<ConfirmKind>) -> bool {
+        said.map_or(self.payment || self.transfer, |kind| self.asks(kind))
+    }
+
     /// The words the helper matches, for the kinds that ask — nothing when
     /// none does, so an unguarded request carries nothing extra.
     #[must_use]
@@ -706,13 +714,17 @@ pub fn close(id: &str) {
 /// is a refusal — a press is never let through on silence.
 #[must_use]
 pub fn ask(kind: ConfirmKind, label: &str, verb: &str) -> Decision {
+    ask_within(COMPUTER_CONFIRM_TIMEOUT_MS, kind, label, verb)
+}
+
+/// [`ask`], with a card that stands `limit_ms` at most.
+#[must_use]
+pub(crate) fn ask_within(limit_ms: u64, kind: ConfirmKind, label: &str, verb: &str) -> Decision {
     if crate::computer_use::caller_disconnected() || crate::computer_use::request_expired() {
         return Decision::TimedOut;
     }
-    let timeout_ms = crate::computer_use::remaining_request_ms()
-        .map_or(COMPUTER_CONFIRM_TIMEOUT_MS, |left| {
-            COMPUTER_CONFIRM_TIMEOUT_MS.min(left)
-        });
+    let timeout_ms =
+        crate::computer_use::remaining_request_ms().map_or(limit_ms, |left| limit_ms.min(left));
     let ask = Ask {
         id: next_id(),
         kind,
@@ -791,6 +803,11 @@ mod tests {
             transfer: true,
             delete: false,
         };
+        // A recipe's money step whose control says neither a payment nor a
+        // transfer is asked about while either is.
+        assert!(only_transfer.asks_about_money(None) && !none.asks_about_money(None));
+        assert!(only_transfer.asks_about_money(Some(ConfirmKind::Transfer)));
+        assert!(!only_transfer.asks_about_money(Some(ConfirmKind::Payment)));
         let words = only_transfer.guard_words().expect("one kind");
         assert!(words.get("payment").is_none() && words.get("transfer").is_some());
         assert!(

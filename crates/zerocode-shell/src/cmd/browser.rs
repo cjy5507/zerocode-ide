@@ -825,7 +825,7 @@ const HELD_CHANGED: &str = "held_changed";
 /// How much of what such a control said its refusal repeats, and the card.
 const HELD_PRESS_SAID_CHARS: usize = 80;
 /// The longest a site's name is: the card cuts none, whose end says whose it is.
-const SITE_NAME_CHARS: usize = 253;
+pub(crate) const SITE_NAME_CHARS: usize = 253;
 
 const fn kind_said(kind: zerocode_core::computer_use::ConfirmKind) -> &'static str {
     use zerocode_core::computer_use::ConfirmKind;
@@ -1377,7 +1377,7 @@ const zcHeldPress = (pressed, held, asks) => {
     ].filter((words) => typeof words === "string" && words.trim());
     // A row with a small "delete" in it is opened by a press on it, not deleted — unless it says nothing else.
     const own = acts ? read(all(zcControls)) : [], parts = own.length ? own : read([]);
-    const said = (acts ? [...new Set(parts)] : parts).join(" ").replace(/\s+/g, " ").trim();
+    const said = [...new Set(parts)].join(" ").replace(/\s+/g, " ").trim();
     const folded = zcFolded(said);
     const row = held.find((one) => one.words.some((word) => folded.includes(word)) && (!acts || zcDoes(control, parts, one)));
     return row && { element: pressed[0], control, said, kind: row.kind };
@@ -3679,6 +3679,36 @@ pub(crate) async fn automate_count(
             let script = automation_script(&request, BROWSER_COUNT_BODY);
             let reply = page_json(&pane, script, BROWSER_CALLBACK_DEADLINE).await?;
             Ok::<_, String>(find_tally(&page_value(reply)?))
+        },
+    )
+    .await
+}
+
+/// What a control says of itself, read as a press reads it before it goes out
+/// (`zcHeldPress`, told to hold whatever it says) — and never pressed.
+const BROWSER_SAID_BODY: &str = r#"
+const selected = zcSelect(request.selector);
+if (selected.code || selected.hidden) return zcFail(selected.code || "element_not_visible");
+return zcHeldPress([selected.element], [{ kind: "payment", words: [""] }]);
+"#;
+
+/// What the control `selector` names on this page says, for the person's card
+/// about a recipe's money step.
+pub(crate) async fn automate_said(
+    app: &AppHandle,
+    state: &AppState,
+    label: &str,
+    selector: &str,
+) -> Result<String, BrowserRefusal> {
+    send_after_checks(
+        checked_selector(selector),
+        || browser_pane_of(app, state, label),
+        |(), pane| async move {
+            let request = serde_json::json!({ "selector": selector });
+            let script = automation_script(&request, BROWSER_SAID_BODY);
+            let reply = page_json(&pane, script, BROWSER_CALLBACK_DEADLINE).await?;
+            let said = reply["said"].as_str().map(str::to_string);
+            said.ok_or_else(|| page_failure(&reply))
         },
     )
     .await

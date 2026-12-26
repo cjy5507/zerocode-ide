@@ -4284,6 +4284,16 @@ pub(super) fn goal_road_over(
         fn pages(&mut self) -> Vec<(String, String)> {
             vec![("browser-9".into(), "https://flights.example/search".into())]
         }
+        fn says(&mut self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn allows(
+            &mut self,
+            _: Option<zerocode_core::computer_use::ConfirmKind>,
+            _: &str,
+        ) -> Option<crate::computer_use::confirm::Decision> {
+            Some(crate::computer_use::confirm::Decision::Refused)
+        }
     }
 
     let home = tempfile::tempdir().expect("a zo home");
