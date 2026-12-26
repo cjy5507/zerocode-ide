@@ -3964,6 +3964,8 @@ const TAIL_OUTPUT_BYTES: usize = MAX_OUTPUT_BYTES / 3 * 2;
 /// How the line begins that stands where a stream was cut in memory
 /// ([`render_capped`]), with the empty line before it.
 pub(crate) const CUT_IN_MEMORY: &str = "\n\n[output cut in the middle: ";
+/// What that line says where it would name the spill, when there is none.
+const NOT_KEPT: &str = ", and the whole was not kept";
 
 /// A spill stops growing here; past it the file is removed and the run keeps
 /// only its in-memory head and tail, as before. Sixty-four MiB is far past any
@@ -4215,7 +4217,7 @@ fn render_capped(head: &[u8], tail: &[u8], total: usize, whole: Option<&str>) ->
     let head_keep = MAX_OUTPUT_BYTES.saturating_sub(TAIL_OUTPUT_BYTES);
     let head_slice = &head[..head_keep.min(head.len())];
     let rest = whole.map_or_else(
-        || String::from(", and the whole was not kept"),
+        || String::from(NOT_KEPT),
         |path| format!("; {}", whole_output_pointer(path)),
     );
     format!(
@@ -4226,9 +4228,12 @@ fn render_capped(head: &[u8], tail: &[u8], total: usize, whole: Option<&str>) ->
 }
 
 /// A text that was cut in memory, in three: what stands before the cut, the
-/// line there with the empty lines around it, and what stands after.
-pub(crate) fn sides_of_the_cut(text: &str) -> Option<(&str, &str, &str)> {
-    let (before, rest) = text.split_at(text.find(CUT_IN_MEMORY)?);
+/// line there with the empty lines around it, and what stands after. The line
+/// is known by the spill of its own run, `whole`: one that the run printed, out
+/// of an old record, names another.
+pub(crate) fn sides_of_the_cut<'a>(text: &'a str, whole: Option<&str>) -> Option<(&'a str, &'a str, &'a str)> {
+    let named = text.find(whole.unwrap_or(NOT_KEPT))?;
+    let (before, rest) = text.split_at(text[..named].rfind(CUT_IN_MEMORY)?);
     let end = "]\n\n";
     let (line, after) = rest.split_at(rest.find(end)? + end.len());
     Some((before, line, after))
@@ -4330,11 +4335,12 @@ mod truncation_tests {
     /// is shown has one cut all the same: it begins as the run began, the line
     /// there says how much it printed and where all of it is, and from there it
     /// goes on without a gap to the end, where an error stands. A `!` line of a
-    /// command file, which has no first line to say it, is shown the same.
+    /// command file, which has no first line to say it, is shown the same. That
+    /// the run itself prints such a line, out of an old record, changes nothing.
     #[test]
     fn a_run_past_the_cap_is_shown_its_own_end() {
         let output = execute_bash(BashCommandInput {
-            command: String::from("seq 1 40000; echo 'error: the last word'"),
+            command: format!("echo '{CUT_IN_MEMORY}7 bytes in all; whole output: /old.log.]\n\n'; seq 1 40000; echo 'error: the last word'"),
             timeout: Some(20_000),
             description: None,
             run_in_background: Some(false),
@@ -4349,11 +4355,11 @@ mod truncation_tests {
         let capped =
             crate::truncate_tool_output(&envelope, "bash", &crate::TruncationConfig::default()).content;
         let capped = capped.strip_prefix(&output.first_line()).expect("the first line");
-        for view in [capped, &crate::cut_inline_output(&output.stdout)] {
-            let (head, line, end) = sides_of_the_cut(view).expect("the line at the cut");
+        for view in [capped.trim_end(), &crate::cut_inline_output(&output)] {
+            let (head, line, end) = sides_of_the_cut(view, Some(&path)).expect("the line at the cut");
             assert!(line.contains(&format!("{} bytes in all; whole output: {path}", whole.len())), "{line}");
-            assert!(whole.starts_with(head) && whole.ends_with(end), "a gap that nothing names");
-            assert!(end.ends_with("40000\nerror: the last word\n"), "the last line is there");
+            assert!(whole.starts_with(head) && whole.trim_end().ends_with(end), "a gap that nothing names");
+            assert!(end.ends_with("40000\nerror: the last word"), "the last line is there");
             assert!(head.len().min(end.len()) > 9_000 && view.chars().count() <= 30_000, "{} and {}", head.len(), end.len());
         }
     }

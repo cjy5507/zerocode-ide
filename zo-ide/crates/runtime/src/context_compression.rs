@@ -871,8 +871,9 @@ fn compress_bash(raw: &str) -> CompressionOutcome {
         return CompressionOutcome::pick_smaller(raw, view);
     }
 
-    let stdout = compact_log_text(&parsed.stdout);
-    let stderr = compact_log_text(&parsed.stderr);
+    let whole = parsed.raw_output_path.as_deref();
+    let stdout = compact_bash_stream(&parsed.stdout, whole);
+    let stderr = compact_bash_stream(&parsed.stderr, whole);
 
     let mut view = parsed.first_line();
     if !stdout.is_empty() {
@@ -906,19 +907,16 @@ fn dedicated_read_view(parsed: &BashCommandOutput) -> Option<String> {
     ))
 }
 
-pub(crate) fn compact_bash_stream(text: &str) -> String {
+/// Strip ANSI escapes and collapse long runs of identical lines. The collapse
+/// leaves an explicit `⟨repeated ×N⟩` marker, so the information (how many
+/// times the line occurred) is preserved. The log of a test run becomes its
+/// results and failures. `whole` is the run's spill, had it been cut in memory.
+pub(crate) fn compact_bash_stream(text: &str, whole: Option<&str>) -> String {
     if text.is_empty() {
         return String::new();
     }
     let stripped = strip_ansi(text);
-    compact_cargo_test_log(&stripped).unwrap_or_else(|| collapse_repeats(&stripped))
-}
-
-/// Strip ANSI escapes and collapse long runs of identical lines. The collapse
-/// leaves an explicit `⟨repeated ×N⟩` marker, so the information (how many
-/// times the line occurred) is preserved.
-fn compact_log_text(text: &str) -> String {
-    compact_bash_stream(text)
+    compact_cargo_test_log(&stripped, whole).unwrap_or_else(|| collapse_repeats(&stripped))
 }
 
 /// Whether the model reads this run as the fold of a test log: its results and
@@ -927,10 +925,10 @@ fn compact_log_text(text: &str) -> String {
 pub fn folds_a_test_log(run: &BashCommandOutput) -> bool {
     [&run.stdout, &run.stderr]
         .into_iter()
-        .any(|stream| compact_cargo_test_log(&strip_ansi(stream)).is_some())
+        .any(|stream| compact_cargo_test_log(&strip_ansi(stream), run.raw_output_path.as_deref()).is_some())
 }
 
-fn compact_cargo_test_log(text: &str) -> Option<String> {
+fn compact_cargo_test_log(text: &str, whole: Option<&str>) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     if lines.is_empty() || !looks_like_cargo_test_log(&lines) {
         return None;
@@ -964,7 +962,8 @@ fn compact_cargo_test_log(text: &str) -> Option<String> {
         view.push('\n');
     }
 
-    if let Some(failures) = cargo_failures_section(&lines) {
+    let cut = crate::bash::sides_of_the_cut(text, whole).map(|(before, ..)| before.lines().count());
+    if let Some(failures) = cargo_failures_section(&lines, cut) {
         if !view.ends_with('\n') {
             view.push('\n');
         }
@@ -1025,13 +1024,11 @@ fn cargo_test_status(line: &str) -> Option<&'static str> {
 /// What the failed tests printed and the list of their names. `failures:`
 /// stands before each of the two, and the names are indented under theirs. When
 /// the list comes first, what they printed lost its beginning: the text begins
-/// in it (`| tail`), or was cut in memory there ([`crate::bash::CUT_IN_MEMORY`]).
-fn cargo_failures_section(lines: &[&str]) -> Option<String> {
+/// in it (`| tail`), or was cut in memory there, before the line `cut`.
+fn cargo_failures_section(lines: &[&str], cut: Option<usize>) -> Option<String> {
     let mut start = lines.iter().position(|line| line.trim() == "failures:")?;
     if lines.get(start + 1).is_some_and(|line| line.starts_with("    ")) {
-        let cut = lines[..start].iter().rposition(|line| line.starts_with(crate::bash::CUT_IN_MEMORY.trim_start()));
-        // With the empty line before it, which is part of how the line is known.
-        start = cut.map_or(0, |line| line.saturating_sub(1));
+        start = cut.filter(|cut| *cut < start).unwrap_or(0);
     }
     let mut out = String::new();
     for line in &lines[start..] {
@@ -1662,19 +1659,22 @@ mod tests {
     }
 
     /// What the failed tests printed is shown also when the line that opens it
-    /// is gone: to a `| tail` that began after it, or to the cut in memory.
+    /// is gone: to a `| tail` that began after it, or to the cut in memory. A
+    /// failed test that printed the line of an old cut has not lost its beginning.
     #[test]
     fn a_test_log_without_the_opening_of_its_failures_shows_what_is_left_of_them() {
         let left = "expected true at the end\n\nfailures:\n    gamma::fails\n\n\
             test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
         let next = "\nrunning 1 test\ntest delta::passes ... ok\n\n\
             test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
-        let cut = format!("{}200000 bytes in all]\n\n", crate::bash::CUT_IN_MEMORY);
-        for (stdout, kept, gone) in [
-            (format!("{left}{next}"), String::from(left), "delta::passes ... ok"),
-            (format!("running 2 tests\ntest alpha::passes ... ok{cut}{left}"), format!("{cut}{left}"), "alpha::passes ... ok"),
+        let cut = format!("{}200000 bytes in all; whole output: /spill.log.]\n\n", crate::bash::CUT_IN_MEMORY);
+        for (stdout, whole, kept, gone) in [
+            (format!("{left}{next}"), None, String::from(left), "delta::passes ... ok"),
+            (format!("thread panicked{cut}{left}{next}"), None, format!("thread panicked{cut}{left}"), "delta::passes ... ok"),
+            (format!("running 2 tests\ntest alpha::passes ... ok{cut}{left}"), Some("/spill.log"), format!("{cut}{left}"), "alpha::passes ... ok"),
         ] {
-            let view = compress_tool_output(&bash_envelope(&stdout, ""), "bash", None).content;
+            let run = BashCommandOutput { stdout, raw_output_path: whole.map(String::from), ..BashCommandOutput::default() };
+            let view = compress_tool_output(&serde_json::to_string_pretty(&run).unwrap(), "bash", None).content;
             let kept = kept.split("test result:").next().unwrap_or_default();
             assert!(view.contains(kept) && !view.contains(gone), "{view}");
         }
@@ -1690,7 +1690,7 @@ mod tests {
         );
         let expected = collapse_repeats(&strip_ansi(&text));
 
-        assert_eq!(compact_log_text(&text), expected);
+        assert_eq!(compact_bash_stream(&text, None), expected);
     }
 
     #[test]

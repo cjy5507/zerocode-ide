@@ -202,14 +202,15 @@ pub fn truncate_tool_output(
     }
 }
 
-/// What a `!` line of a command file puts into a prompt: what it printed, held
-/// to the ceiling of a tool's result. No copy of it is kept, so the cut names
-/// the command as the way to the rest; one that was cut in memory already says
-/// where all of it is.
+/// What a `!` line of a command file puts into a prompt: what it printed, less
+/// the newlines at its end, held to the ceiling of a tool's result. No copy of
+/// it is kept, so the cut names the command as the way to the rest; one that
+/// was cut in memory already says where all of it is.
 #[must_use]
-pub fn cut_inline_output(output: &str) -> String {
+pub fn cut_inline_output(run: &BashCommandOutput) -> String {
+    let output = run.stdout.trim_end_matches('\n');
     if output.chars().count() > RESULT_MAX_CHARS {
-        if let Some(cut) = cut_beside_the_line(output, RESULT_MAX_CHARS, 2) {
+        if let Some(cut) = cut_beside_the_line(output, run.raw_output_path.as_deref(), RESULT_MAX_CHARS, 2) {
             return cut;
         }
     }
@@ -220,9 +221,10 @@ pub fn cut_inline_output(output: &str) -> String {
 /// there stays, which says how much the run printed and where all of it is.
 /// Cut elsewhere it lost that line, and the count at the new cut was of what
 /// memory held. The head has `head_thirds` of three parts of the room. `None`
-/// for a text that memory held whole.
-fn cut_beside_the_line(text: &str, limit: usize, head_thirds: usize) -> Option<String> {
-    let (before, line, after) = sides_of_the_cut(text)?;
+/// for a text that memory held whole. `whole` is the run's spill, which tells
+/// its own line from one it printed.
+fn cut_beside_the_line(text: &str, whole: Option<&str>, limit: usize, head_thirds: usize) -> Option<String> {
+    let (before, line, after) = sides_of_the_cut(text, whole)?;
     let room = limit.checked_sub(line.chars().count())?;
     let head = take_chars(before, room / 3 * head_thirds);
     let end = take_last_chars(after, room - head.chars().count());
@@ -404,8 +406,9 @@ fn digest_bash_over_cap(output: &str, limit: usize) -> Option<String> {
         return Some(header);
     }
 
-    let stdout = compact_bash_stream(&parsed.stdout);
-    let stderr = compact_bash_stream(&parsed.stderr);
+    let whole = parsed.raw_output_path.as_deref();
+    let stdout = compact_bash_stream(&parsed.stdout, whole);
+    let stderr = compact_bash_stream(&parsed.stderr, whole);
     if stdout.is_empty() && stderr.is_empty() {
         return Some(append_within_limit(header, "(no output)", limit));
     }
@@ -441,14 +444,14 @@ fn digest_bash_over_cap(output: &str, limit: usize) -> Option<String> {
     let mut view = String::with_capacity(limit.min(output.len()));
     view.push_str(&header);
     if !stdout.is_empty() {
-        view.push_str(&render_bash_stream_window("stdout", &stdout, stdout_budget));
+        view.push_str(&render_bash_stream_window("stdout", &stdout, whole, stdout_budget));
     }
     if !stderr.is_empty() {
         if !view.ends_with('\n') {
             view.push('\n');
         }
         view.push_str(stderr_separator);
-        view.push_str(&render_bash_stream_window("stderr", &stderr, stderr_budget));
+        view.push_str(&render_bash_stream_window("stderr", &stderr, whole, stderr_budget));
     }
 
     debug_assert!(view.chars().count() <= limit);
@@ -568,13 +571,13 @@ fn split_stream_budget(total: usize, stdout: &str, stderr: &str) -> (usize, usiz
     }
 }
 
-fn render_bash_stream_window(stream_name: &str, text: &str, budget: usize) -> String {
+fn render_bash_stream_window(stream_name: &str, text: &str, whole: Option<&str>, budget: usize) -> String {
     let total_chars = text.chars().count();
     if total_chars <= budget {
         return text.to_string();
     }
 
-    if let Some(cut) = cut_beside_the_line(text, budget, 1) {
+    if let Some(cut) = cut_beside_the_line(text, whole, budget, 1) {
         return cut;
     }
 
@@ -1006,6 +1009,20 @@ mod tests {
             assert!(view.contains("a line of the long one 3999\n"), "the end of the long one");
             let shown = view.chars().count();
             assert!(shown > RESULT_MAX_CHARS - 100 && shown <= RESULT_MAX_CHARS, "{shown}");
+        }
+    }
+
+    /// A run that memory held whole is cut in the ordinary way also when it
+    /// printed the line of another run's cut, out of an old record: that line
+    /// says where that run's output is.
+    #[test]
+    fn the_line_of_another_runs_cut_is_only_what_this_run_printed() {
+        let printed = unique_lines("before", 1_200) + crate::bash::CUT_IN_MEMORY
+            + "200000 bytes in all; whole output: /old.log.]\n\n" + &unique_lines("after", 1_800);
+        let run = BashCommandOutput { stdout: printed, ..BashCommandOutput::default() };
+        let view = truncate_tool_output(&serde_json::to_string(&run).expect("json"), "bash", &default_config()).content;
+        for view in [view, cut_inline_output(&run)] {
+            assert!(view.contains("before 0\n") && view.contains("after 1799") && view.contains(" middle elided: "));
         }
     }
 
