@@ -8,6 +8,9 @@
 //! else: a prompt that grows with whatever another product happens to have
 //! installed is not one anybody can reason about.
 //!
+//! A skill may keep a text for zo alone, `SKILL.zo.md` beside its `SKILL.md`:
+//! where one stands, zo reads it in the other's place, front matter and all.
+//!
 //! This module never downloads, synthesizes, or persists a skill, and never
 //! makes a model call. It only *reads* metadata for the prompt index / skill
 //! search and hands the `Skill` tool a path to load a body on demand.
@@ -65,8 +68,8 @@ impl SkillSource {
 pub struct SkillCandidate {
     /// Directory slug (`<root>/<dir_name>/SKILL.md`) — the invocation name.
     pub dir_name: String,
-    /// Path to the `SKILL.md` body. Canonicalized when ancestor discovery is
-    /// off.
+    /// Path to the body: the skill's `SKILL.zo.md`, or its `SKILL.md` where it
+    /// keeps none for zo. Canonicalized when ancestor discovery is off.
     pub skill_md: PathBuf,
     /// The trusted source this candidate was discovered under.
     pub source: SkillSource,
@@ -193,10 +196,10 @@ fn push_candidates_in_root(
     };
 
     for dir in dirs {
-        let skill_md = dir.join("SKILL.md");
-        if !skill_md.is_file() {
+        let texts = ["SKILL.zo.md", "SKILL.md"].map(|text| dir.join(text));
+        let Some(skill_md) = texts.into_iter().find(|text| text.is_file()) else {
             continue;
-        }
+        };
         let Some(dir_name) = dir.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
@@ -287,6 +290,22 @@ mod tests {
         for root in [zo, common, elsewhere] {
             std::fs::remove_dir_all(root).expect("cleanup temp root");
         }
+    }
+
+    /// The text a skill keeps for zo stands in its `SKILL.md`'s place.
+    #[test]
+    fn a_skills_text_for_zo_is_read_in_its_skill_mds_place() {
+        let root = temp_root("skills-for-zo");
+        for file in ["both/SKILL.md", "both/SKILL.zo.md", "plain/SKILL.md"] {
+            let file = root.join(file);
+            std::fs::create_dir_all(file.parent().expect("a skill's folder")).expect("skill dir");
+            std::fs::write(file, "---\nname: a\n---\n").expect("skill");
+        }
+        let mut candidates = Vec::new();
+        super::push_candidates_in_root(&SkillSource::GlobalZo, &root, &mut candidates);
+        let read: Vec<PathBuf> = candidates.into_iter().map(|skill| skill.skill_md).collect();
+        assert_eq!(read, [root.join("both/SKILL.zo.md"), root.join("plain/SKILL.md")]);
+        std::fs::remove_dir_all(root).expect("cleanup temp root");
     }
 
     /// The switch reads as a switch: only an affirmative word turns it on, and
