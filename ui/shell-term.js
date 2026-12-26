@@ -10577,7 +10577,8 @@ async function closeTerminalTab(tab, road, hand = handNow()) {
     dropTab(tab.id);
     return true;
   }
-  for (const term of terms) await closeTermAndView(term, road, hand);
+  // Side by side: each pane's program may take its time to leave.
+  await Promise.all(terms.map((term) => closeTermAndView(term, road, hand)));
   // A newly opened leaf is not part of this close's snapshot either.
   return !tabs.includes(tab);
 }

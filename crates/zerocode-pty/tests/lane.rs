@@ -165,6 +165,38 @@ fn a_finished_child_reports_its_exit_code_and_ends() {
     assert_eq!(code, Some(3));
 }
 
+/// Claude Code takes most of a second to leave: a lane that only asks lets it
+/// finish what it writes, and [`PtyLane::kill`] cuts it off.
+#[cfg(unix)]
+#[test]
+fn a_child_asked_to_leave_finishes_and_a_killed_one_is_cut_off() {
+    let leaves_slowly =
+        "trap 'sleep 0.8; echo SAVED; exit 5' HUP; echo READY; while :; do sleep 0.05; done";
+    let ready = || {
+        let args = ["-c".to_string(), leaves_slowly.to_string()];
+        let mut lane = PtyLane::spawn("/bin/sh", &args, None, &[], 5, 40).expect("spawn");
+        assert!(pump_until(&mut lane, |lane| lane
+            .terminal()
+            .grid()
+            .visible_text()
+            .contains("READY")));
+        lane
+    };
+
+    let mut asked = ready();
+    asked.hang_up().expect("hang up");
+    assert!(pump_until(&mut asked, |lane| lane
+        .terminal()
+        .grid()
+        .visible_text()
+        .contains("SAVED")));
+
+    let mut killed = ready();
+    killed.kill().expect("kill");
+    pump_for(&mut killed, Duration::from_millis(1_200));
+    assert!(!killed.terminal().grid().visible_text().contains("SAVED"));
+}
+
 #[cfg(unix)]
 #[test]
 fn resizing_a_live_lane_resizes_the_grid_too() {

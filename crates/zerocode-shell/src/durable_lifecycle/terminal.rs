@@ -49,8 +49,14 @@ pub(crate) fn close(
     term: u32,
     held: &HeldTerminal,
 ) -> Result<ExitState, String> {
-    close_with_budget(journal, epoch, term, held, crate::cmd::HAND_OVER_EXIT_WAIT)
+    let wait = crate::cmd::HAND_OVER_EXIT_WAIT;
+    close_with_budget(journal, epoch, term, held, LEAVE_WAIT, wait)
 }
+
+/// How long a closed pane's program has to leave by itself before it is ended
+/// by force. Claude Code takes 0.8 s, and a zo that is renewing a login writes
+/// the new one first.
+const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long the close alone has to end a pane's process group, and how long
 /// the signals after it have: the release sweep's own clock for a tree its
@@ -67,14 +73,15 @@ pub(crate) fn close_group(
     term: u32,
     held: &HeldTerminal,
 ) -> Result<ExitState, String> {
-    let state = close_with_budget(journal, epoch, term, held, GROUP_WAIT)?;
+    let at_once = std::time::Duration::ZERO;
+    let state = close_with_budget(journal, epoch, term, held, at_once, GROUP_WAIT)?;
     if state != ExitState::Unconfirmed {
         return Ok(state);
     }
     if let Some(witness) = prepare(journal, epoch, term, held)?.witness {
         end_group(&witness);
     }
-    close_with_budget(journal, epoch, term, held, GROUP_WAIT)
+    close_with_budget(journal, epoch, term, held, at_once, GROUP_WAIT)
 }
 
 /// End every process standing in the group `witness` names, each by its pid
@@ -103,11 +110,26 @@ fn end_group(witness: &ExitWitness) {
     });
 }
 
+fn end_program(
+    held: &HeldTerminal,
+    by_force: bool,
+) -> Result<(), zerocode_lane::PtyTransportError> {
+    let mut pty = lock_pty(held);
+    // A refusal on a process already reaped is not a failed kill.
+    match pty.try_wait() {
+        Ok(Some(_)) => Ok(()),
+        _ if by_force => pty.kill(),
+        _ => pty.hang_up(),
+    }
+}
+
+/// The program has `leave` to go by itself, and the whole close has `wait`.
 fn close_with_budget(
     journal: &TerminalExitJournal,
     epoch: &str,
     term: u32,
     held: &HeldTerminal,
+    leave: std::time::Duration,
     wait: std::time::Duration,
 ) -> Result<ExitState, String> {
     let record = prepare(journal, epoch, term, held)?;
@@ -115,19 +137,16 @@ fn close_with_budget(
     if record.state == ExitState::Gone {
         return Ok(ExitState::Gone);
     }
-    let signal = {
-        let mut pty = lock_pty(held);
-        // A refusal on a process already reaped is not a failed kill.
-        match pty.try_wait() {
-            Ok(Some(_)) => Ok(()),
-            _ => pty.kill(),
-        }
-    };
-    if signal.is_err() {
+    let refused = || {
         journal
             .observe(identity, ExitState::Failed, crate::now_epoch_ms())
-            .map_err(|e| e.to_string())?;
-        return Ok(ExitState::Failed);
+            .map(|_| ExitState::Failed)
+            .map_err(|e| e.to_string())
+    };
+    // A program that outlasted an earlier close has had its time.
+    let mut by_force = leave.is_zero() || record.state == ExitState::Unconfirmed;
+    if end_program(held, by_force).is_err() {
+        return refused();
     }
     // Record signal delivery, never an invented exit. A crash at this point
     // leaves precisely the intent and uncertainty the next window can read.
@@ -148,6 +167,12 @@ fn close_with_budget(
                 .observe(identity, state, crate::now_epoch_ms())
                 .map_err(|e| e.to_string())?;
             return Ok(state);
+        }
+        if !by_force && !child_left && began.elapsed() >= leave {
+            by_force = true;
+            if end_program(held, by_force).is_err() {
+                return refused();
+            }
         }
         std::thread::sleep(crate::cmd::HAND_OVER_EXIT_POLL);
     }
@@ -202,8 +227,11 @@ pub(crate) mod tests {
     pub(crate) struct Control {
         identity: String,
         signals: usize,
+        forced: usize,
         pub(crate) refused: bool,
         ended: bool,
+        /// Leaves only by force.
+        deaf: bool,
         pub(crate) stays_alive: bool,
     }
     struct Transport {
@@ -236,6 +264,15 @@ pub(crate) mod tests {
             Ok(self.control.lock().unwrap().ended.then_some(0))
         }
         fn kill(&mut self) -> Result<(), PtyTransportError> {
+            self.signal(true)
+        }
+        fn hang_up(&mut self) -> Result<(), PtyTransportError> {
+            self.signal(false)
+        }
+    }
+
+    impl Transport {
+        fn signal(&self, by_force: bool) -> Result<(), PtyTransportError> {
             let mut control = self.control.lock().unwrap();
             let record = self
                 .journal
@@ -248,13 +285,14 @@ pub(crate) mod tests {
                 "never signal an observed exit"
             );
             control.signals += 1;
+            control.forced += usize::from(by_force);
             if control.refused {
                 return Err(zerocode_pty::PtyError::Io(std::io::Error::other(
                     "synthetic kill refusal",
                 ))
                 .into());
             }
-            control.ended = !control.stays_alive;
+            control.ended = !control.stays_alive && (by_force || !control.deaf);
             Ok(())
         }
     }
@@ -323,8 +361,9 @@ pub(crate) mod tests {
         let journal = journal(root.path());
         let (held, control) = terminal(&journal);
         control.lock().unwrap().stays_alive = true;
+        let zero = std::time::Duration::ZERO;
         assert_eq!(
-            close_with_budget(&journal, "test-epoch", 7, &held, std::time::Duration::ZERO).unwrap(),
+            close_with_budget(&journal, "test-epoch", 7, &held, zero, zero).unwrap(),
             ExitState::Unconfirmed
         );
         assert_eq!(lock_pty(&held).try_wait().unwrap(), None);
@@ -333,6 +372,40 @@ pub(crate) mod tests {
             journal.read(&state.identity).unwrap().unwrap().state,
             ExitState::Unconfirmed
         );
+    }
+
+    #[test]
+    fn a_program_is_asked_to_leave_and_ended_by_force_only_when_it_stays() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = journal(root.path());
+        let close = |held: &HeldTerminal, leave: u64, wait: u64| {
+            let [leave, wait] = [leave, wait].map(std::time::Duration::from_millis);
+            close_with_budget(&journal, "test-epoch", 7, held, leave, wait).unwrap()
+        };
+        let counted = |control: &Arc<Mutex<Control>>| {
+            let control = control.lock().unwrap();
+            (control.signals, control.forced)
+        };
+
+        let (leaves, control) = terminal(&journal);
+        assert_eq!(close(&leaves, 10_000, 10_000), ExitState::Gone);
+        assert_eq!(
+            counted(&control),
+            (1, 0),
+            "a program that leaves was forced"
+        );
+
+        let (stays, control) = terminal(&journal);
+        control.lock().unwrap().deaf = true;
+        assert_eq!(close(&stays, 1, 10_000), ExitState::Gone);
+        assert_eq!(counted(&control), (2, 1));
+
+        let (asked_again, control) = terminal(&journal);
+        control.lock().unwrap().deaf = true;
+        assert_eq!(close(&asked_again, 10_000, 0), ExitState::Unconfirmed);
+        assert_eq!(counted(&control), (1, 0));
+        assert_eq!(close(&asked_again, 10_000, 10_000), ExitState::Gone);
+        assert_eq!(counted(&control), (2, 1), "it was given its time twice");
     }
 
     #[test]

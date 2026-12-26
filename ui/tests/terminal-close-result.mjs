@@ -99,6 +99,22 @@ export async function testTerminalCloseResult(browser, origin, ok) {
     ok("partial close has no unhandled script error", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 
+  const both = await scene(browser, origin, true);
+  try {
+    const closing = await both.page.evaluate(async () => {
+      const answers = [];
+      window.__ANSWER__.close_term = () => new Promise((done) => answers.push(done));
+      const tab = tabs.find((one) => one.id === window.__CLOSE_SCENE__.tab);
+      const closed = closeTerminalTab(tab, "close-tab", "person");
+      await new Promise((done) => setTimeout(done));
+      const asked = answers.length;
+      window.__ANSWER__.close_term = () => null;
+      for (const done of answers) done(null);
+      return { asked, closed: await closed };
+    });
+    ok("a tab's panes leave side by side", closing.asked === 2 && closing.closed, JSON.stringify(closing));
+  } finally { await both.page.close(); }
+
   const pending = await scene(browser, origin, false);
   try {
     await pending.page.evaluate(() => {

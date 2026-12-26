@@ -58,8 +58,14 @@ pub trait PtyTransport: Send {
     /// Exit code when finished, or `None` while still running.
     fn try_wait(&mut self) -> Result<Option<u32>, PtyTransportError>;
 
-    /// Ask the hosted program to terminate.
+    /// End the hosted program, by force when it does not leave at once.
     fn kill(&mut self) -> Result<(), PtyTransportError>;
+
+    /// Ask the hosted program to leave and use no force. A transport that
+    /// cannot only ask ends it.
+    fn hang_up(&mut self) -> Result<(), PtyTransportError> {
+        self.kill()
+    }
 
     /// Local process id for resource accounting.
     ///
@@ -197,6 +203,10 @@ impl PtyTransport for PtyHandle {
         self.transport.kill()
     }
 
+    fn hang_up(&mut self) -> Result<(), PtyTransportError> {
+        self.transport.hang_up()
+    }
+
     fn pid(&self) -> Option<u32> {
         self.transport.pid()
     }
@@ -273,6 +283,10 @@ impl PtyTransport for PtyLane {
 
     fn kill(&mut self) -> Result<(), PtyTransportError> {
         PtyLane::kill(self).map_err(PtyTransportError::from)
+    }
+
+    fn hang_up(&mut self) -> Result<(), PtyTransportError> {
+        PtyLane::hang_up(self).map_err(PtyTransportError::from)
     }
 
     fn pid(&self) -> Option<u32> {

@@ -1,8 +1,8 @@
 //! What a released worker's pane leaves running, ended by the pids the window
 //! itself started for it (t-94842).
 //!
-//! `worker-release` closes the pane: the window hangs up its own child and
-//! kills it a fifth of a second later (`zerocode_pty`). What that child started
+//! `worker-release` closes the pane: the window hangs up its own child and,
+//! when it stays, kills it (`durable_lifecycle`). What that child started
 //! and put out of the pane's way — a tool's command in a process group of its
 //! own, a server it detached, anything that ignores the hang-up — is not the
 //! child, and outlives it under launchd: the memory a person sees the window
