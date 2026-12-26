@@ -28430,6 +28430,57 @@ pub(crate) mod computer_desktop_wait {
         assert!(sent[1].get("confirmGuard").is_none());
     }
 
+    /// A Flow's money step in an app goes out on the yes its own card was given:
+    /// the control that card named is pressed without another question. One that
+    /// says something else is asked about in its own words, one that deletes too,
+    /// and a step nobody was asked about is handed back as ever.
+    #[test]
+    fn a_money_step_allowed_on_its_card_is_pressed_in_an_app() {
+        use crate::agent_tools_runtime::call_with_the_persons_last_step;
+        use crate::computer_use::confirm::{self, Asking, past_the_gate};
+        use zerocode_core::computer_use_protocol::error_code;
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        confirm::set_policy(confirm::Policy::default());
+        let argv = ["click", "--app", "Mail", "--text", "송금"].map(str::to_string);
+        let press = zerocode_core::computer_use::parse_command(&argv).expect("a press");
+        // What the card named, what the helper reads on the control, and how
+        // that press ends. With no window to ask in, a question is a no.
+        let (yes, no) = (None, Some(error_code::CONFIRMATION_REFUSED));
+        for (card, control, ends) in [
+            (Some("송금"), "transfer: 송금하기 50,000원", yes),
+            (Some("송금"), "payment: 모두 결제", no),
+            (Some("click --app Mail --x 1 --y 1"), "transfer: 송금하기", no),
+            (Some("→"), "transfer: 송금하기", no),
+            (Some("내역"), "delete: 내역 삭제", no),
+            (
+                None,
+                "transfer: 송금하기 50,000원",
+                Some(error_code::CONFIRMATION_REQUIRED),
+            ),
+        ] {
+            let mut sent = Vec::new();
+            let (answered, _) = past_the_gate(card.map(str::to_string), || {
+                call_with_the_persons_last_step(&press, Asking::HandBack, &mut |_, params| {
+                    sent.push(params);
+                    if sent.len() > 1 {
+                        return Ok(serde_json::json!({}));
+                    }
+                    Err(crate::computer_use::ComputerUseError::new(
+                        error_code::CONFIRMATION_REQUIRED,
+                        control,
+                    ))
+                })
+            });
+            let stopped = answered.err().map(|error| error.code);
+            assert_eq!(stopped.as_deref(), ends, "{card:?}: {control}");
+            let pressed = sent.get(1).map(|params| params["confirmedTarget"].clone());
+            let named = (ends == yes).then(|| serde_json::json!("송금하기 50,000원"));
+            assert_eq!(pressed, named, "{card:?}: {control}");
+        }
+    }
+
     fn ocr_window(id: u32) -> serde_json::Value {
         serde_json::json!({
             "id": id, "pid": 4243, "started": 1_800_000_000_123_456_u64,

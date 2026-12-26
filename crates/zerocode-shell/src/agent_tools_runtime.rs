@@ -9305,6 +9305,7 @@ pub(super) fn call_with_confirmation_asker(
     use zerocode_core::computer_use::{ConfirmKind, parse_confirmation_required};
     use zerocode_core::computer_use_protocol::{NOT_DELIVERED, delivery_of_refusal, error_code};
 
+    let asking = asking.at_the_gate();
     // Models often send a chord to press-key. Use the hotkey provider path,
     // including its accessibility shortcuts and keyboard safety checks.
     let ran_as_hotkey = command.method == zerocode_core::computer_use::ComputerMethod::PressKey

@@ -503,8 +503,9 @@ impl MoneyGate {
     /// they are asked here, on the window's own card, once all that would refuse
     /// the step without them has been read — and after their yes it is read
     /// again: a page goes on while a person reads, and what they allowed is what
-    /// they were shown. Then the ledger's lines, on disk before the hand. Beside
-    /// what it came to, the time the person took.
+    /// they were shown. Then the ledger's lines, on disk before the hand. It comes
+    /// to what the control says that they allowed, if they were asked; beside it,
+    /// the time they took.
     fn through(
         &self,
         line: &RecipeLine,
@@ -512,9 +513,10 @@ impl MoneyGate {
         desk: &RefCell<impl Desk>,
         caller_waits: &impl Fn() -> bool,
         mut probe: impl FnMut(&[Check]) -> BTreeMap<usize, Observed>,
-    ) -> (Result<(), Gated>, u64) {
+    ) -> (Result<Option<String>, Gated>, u64) {
         let mut person_ms = 0;
         let passed = self.before(line, &mut probe).and_then(|by| {
+            let mut allowed = None;
             if self.asks {
                 let disagrees = |why| (error_code::FLOW_PAGE_DISAGREES, why, RecipeStop::StepFailed);
                 let says = || money_control(line, argv, &mut *desk.borrow_mut());
@@ -538,9 +540,11 @@ impl MoneyGate {
                     if !caller_waits() {
                         return Err(self.not_allowed(Decision::TimedOut));
                     }
+                    allowed = Some(said);
                 }
             }
-            self.opens(by, desk.borrow().now_epoch_ms())
+            self.opens(by, desk.borrow().now_epoch_ms())?;
+            Ok(allowed)
         });
         (passed, person_ms)
     }
@@ -1147,7 +1151,13 @@ fn stop_for(tool: RecipeTool, code: &str, check: bool) -> RecipeStop {
         // Browser and emulator checks are judged in the oracle pass;
         // a refusal in the ordinary steps means that step failed.
         (RecipeTool::Browser | RecipeTool::Emulator, _) => RecipeStop::StepFailed,
-        (_, error_code::CONFIRMATION_REQUIRED) => RecipeStop::PersonsLastStep,
+        // Theirs too once they were asked about it and did not allow it.
+        (
+            _,
+            error_code::CONFIRMATION_REQUIRED
+            | error_code::CONFIRMATION_REFUSED
+            | error_code::CONFIRMATION_TIMEOUT,
+        ) => RecipeStop::PersonsLastStep,
         // A password field: the person types it, then the walk goes on.
         (_, error_code::SECURE_INPUT) => RecipeStop::PersonsTurn,
         (_, error_code::STOPPED | error_code::BUDGET_EXCEEDED | error_code::PERSON_ASKED) => {
@@ -1638,6 +1648,7 @@ fn walk_lines(
             // spent, the person's own time aside, is the step's `gate` ms,
             // beside its four phases.
             let mut gate_ms = None;
+            let mut allowed = None;
             if let Some(gate) = gate.filter(|_| line.money) {
                 let gating = elapsed();
                 let (passed, person_ms) =
@@ -1652,10 +1663,13 @@ fn walk_lines(
                         )
                     });
                 gate_ms = Some(elapsed().saturating_sub(gating + person_ms));
-                if let Err((code, message, kind)) = passed {
-                    let mut report = refused_report(n, argv, code, message);
-                    report["gate"] = json!(gate_ms);
-                    return (finish(report, phases), Some(kind));
+                match passed {
+                    Ok(said) => allowed = said,
+                    Err((code, message, kind)) => {
+                        let mut report = refused_report(n, argv, code, message);
+                        report["gate"] = json!(gate_ms);
+                        return (finish(report, phases), Some(kind));
+                    }
                 }
             }
             let seed = region.and_then(|region| desk.borrow_mut().picture(region));
@@ -1671,7 +1685,7 @@ fn walk_lines(
             }
             let mut send = || step(tool, argv, &recipe_line_argv(tool, &line.argv, framed));
             let (answer, sent) = crate::run_evidence::observing(observed, || match gate_ms {
-                Some(_) => super::confirm::past_the_gate(send),
+                Some(_) => confirm::past_the_gate(allowed, send),
                 None => (send(), false),
             });
             phases.act = elapsed().saturating_sub(acting);
@@ -4844,18 +4858,20 @@ mod tests {
         };
         let gone = || refused(error_code::ELEMENT_NOT_FOUND);
         let left = || refused(error_code::CONFIRMATION_REQUIRED);
+        let denied = || refused(error_code::CONFIRMATION_REFUSED);
         let late = || refused(error_code::ACTION_TIMEOUT);
         // The step, how it is answered, where the walk stops, and what it says
         // to do. Only a step told to be run again leaves its transaction open.
         type Row<'a> = (&'a str, &'a dyn Fn() -> TeamAnswer, usize, &'a str);
         let theirs = RecipeStop::PersonsLastStep.advice();
         let again = RecipeStop::StepFailed.advice();
-        let rows: [Row; 7] = [
+        let rows: [Row; 8] = [
             ("#receipt", &held, 4, theirs),
             ("#send", &held, 3, theirs),
             ("#send", &unheard, 3, MONEY_UNREAD),
             ("#send", &nowhere, 3, again),
             ("Mail", &left, 3, theirs),
+            ("Mail", &denied, 3, MONEY_NOT_ALLOWED),
             ("Mail", &late, 3, MONEY_UNREAD),
             ("Mail", &gone, 3, again),
         ];
@@ -4897,12 +4913,15 @@ mod tests {
             .expect("walked");
             let states: Vec<State> = bank.ledger_lines().iter().map(|line| line.state).collect();
             let mut wanted = vec![State::Confirmed, State::Acting];
-            if advice == again {
+            if [again, MONEY_NOT_ALLOWED].contains(&advice) {
                 wanted.push(State::Failed);
             }
             assert_eq!(states, wanted, "row {row}: {report}");
             assert_eq!(report["stoppedAt"], stopped_at, "row {row}: {report}");
             assert_eq!(report["stop"]["advice"], advice, "row {row}: {report}");
+            let persons = [theirs, MONEY_NOT_ALLOWED].contains(&advice);
+            let kind = report["stop"]["kind"] == RecipeStop::PersonsLastStep.as_str();
+            assert!(!persons || kind, "row {row}: {report}");
         }
     }
 

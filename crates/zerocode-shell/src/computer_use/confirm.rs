@@ -15,7 +15,7 @@ use serde_json::Value;
 use zerocode_core::agent_browser::BROWSER_ASK_MS;
 use zerocode_core::computer_use::{COMPUTER_CONFIRM_TIMEOUT_MS, ConfirmKind, handoff_ms};
 use zerocode_core::computer_use_protocol::error_code;
-use zerocode_core::guarded::COMMIT_WORDS;
+use zerocode_core::guarded::{COMMIT_WORDS, folded};
 use zerocode_core::handoff_code::{CodeLimits, OneTimeCode, reason_names_a_secret};
 use zerocode_core::localhost_label::LOOPBACK_HOSTS;
 
@@ -138,6 +138,17 @@ impl Asking {
             },
         }
     }
+
+    /// Who answers for this press: the person, where it is a money step's they
+    /// have just been asked about ([`past_the_gate`]) — a walk does not hand
+    /// back to them what they allowed.
+    #[must_use]
+    pub fn at_the_gate(self) -> Self {
+        match GATED.try_with(|(allowed, _)| allowed.is_some()) {
+            Ok(true) => Self::Person,
+            _ => self,
+        }
+    }
 }
 
 tokio::task_local! {
@@ -149,9 +160,10 @@ tokio::task_local! {
     static UNREAD: Option<Unread>;
     /// How an agent's own press stands with the person ([`may_ask`]).
     static ASKS: std::cell::RefCell<Asks>;
-    /// There while a Flow's money step runs ([`past_the_gate`]): whether the
-    /// browser's door has sent its page an act ([`went_out`]).
-    static GATED: std::cell::Cell<bool>;
+    /// There while a Flow's money step runs ([`past_the_gate`]): what the
+    /// control says whose press the person has just allowed on the step's card,
+    /// and whether the browser's door has sent its page an act ([`went_out`]).
+    static GATED: (Option<String>, std::cell::Cell<bool>);
 }
 
 /// How an agent's own browser press stands with the person.
@@ -275,15 +287,29 @@ pub(crate) async fn may_ask<T>(
 
 /// Run `step`, a Flow's money step its gate has let through: the transaction
 /// is confirmed and the ledger says so, so the page does not hold it back.
-/// Beside its answer, whether the browser's door sent the page an act: one
-/// whose answer never came may still have paid.
-pub fn past_the_gate<T>(step: impl FnOnce() -> T) -> (T, bool) {
-    GATED.sync_scope(false.into(), || (step(), GATED.with(std::cell::Cell::get)))
+/// `allowed` is what its control says on the card the person said yes to, where
+/// they were asked. Beside its answer, whether the browser's door sent the page
+/// an act: one whose answer never came may still have paid.
+pub fn past_the_gate<T>(allowed: Option<String>, step: impl FnOnce() -> T) -> (T, bool) {
+    GATED.sync_scope((allowed, false.into()), || {
+        (step(), GATED.with(|(_, sent)| sent.get()))
+    })
 }
 
 /// The browser's door has sent a page an act, or cannot say that it has not.
 pub(crate) fn went_out() {
-    let _ = GATED.try_with(|sent| sent.set(true));
+    let _ = GATED.try_with(|(_, sent)| sent.set(true));
+}
+
+/// Whether the person's yes to the money step in hand is for the press of a
+/// control that says `label`: their card named it.
+fn allowed_at_the_gate(label: &str) -> bool {
+    let named = |(allowed, _): &(Option<String>, _)| {
+        let words = folded(allowed.as_deref().unwrap_or_default());
+        let words = words.trim();
+        !words.is_empty() && folded(label).contains(words)
+    };
+    GATED.try_with(named).unwrap_or(false)
 }
 
 /// Tell a browser press which controls it is not to press by itself
@@ -714,6 +740,11 @@ pub fn close(id: &str) {
 /// is a refusal — a press is never let through on silence.
 #[must_use]
 pub fn ask(kind: ConfirmKind, label: &str, verb: &str) -> Decision {
+    // Their yes to a money step stands for the control its card named. One that
+    // says something else, or deletes, is asked about in its own words.
+    if kind != ConfirmKind::Delete && allowed_at_the_gate(label) {
+        return Decision::Allowed;
+    }
     ask_within(COMPUTER_CONFIRM_TIMEOUT_MS, kind, label, verb)
 }
 
@@ -928,11 +959,12 @@ mod tests {
         };
         let stepping = || tauri::async_runtime::block_on(may_ask(None, async { told() })).0;
         assert!(stepping()["held"].is_array());
-        assert_eq!(past_the_gate(stepping), (serde_json::json!({}), false));
-        let (unwatched, _) = holding_here(policy(), || past_the_gate(stepping));
+        let through = || past_the_gate(None, stepping);
+        assert_eq!(through(), (serde_json::json!({}), false));
+        let (unwatched, _) = holding_here(policy(), through);
         assert!(unwatched["held"].is_array(), "{unwatched}");
         went_out();
-        assert!(past_the_gate(went_out).1 && !past_the_gate(|| ()).1);
+        assert!(past_the_gate(None, went_out).1 && !past_the_gate(None, || ()).1);
     }
 
     /// The card of a command whose caller has left goes away by itself, and a
