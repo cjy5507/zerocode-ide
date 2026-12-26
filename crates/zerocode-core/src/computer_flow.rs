@@ -2224,7 +2224,8 @@ mod tests {
                 document("dry")
             ),
             money_document("guarded", None, &[3]),
-            money_document("guarded", None, &[2]),
+            money_document("guarded", None, &[2])
+                .replace("type browser-1 #amount {{amount}}", "click browser-1 #pay"),
             money_document("guarded", Some(FLOW_CONFIRM_PERSON), &[3]),
             emulator("find", "--text", "완료"),
             emulator("foreground", "--app", "com.example.app"),
