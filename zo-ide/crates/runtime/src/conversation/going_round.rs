@@ -45,7 +45,7 @@ const LONGER_THAN_A_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 /// these tools of zo's own put into their answers: times, marks, the hash of a cut answer with its times in it.
 static NOTE: LazyLock<Regex> = LazyLock::new(|| pattern(r#",?\s*"description":\s*"(?:[^"\\]|\\.)*""#));
 const TELL_THE_TIME: [&str; 6] = ["Computer", "Jev", "REPL", "SendMessage", "WebSearch", "glob_search"];
-const TIMES: &str = r"duration\w+|elapsedMs|waitedMs|(?:look_|at_epoch_)?ms|uptimeSecs|sentAt|snapshotId|sha256";
+const TIMES: &str = r"duration\w+|\w+Ms|(?:\w+_)?ms|uptimeSecs|sentAt|snapshotId|sha256";
 static TIME: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r#""(?:{TIMES})":\s*"?[^",\s}}]+"?"#)));
 static OUTPUT_FILE: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"{}[\\/]+[\w.-]+", crate::bash::RAW_SPILLS)));
 
@@ -299,6 +299,7 @@ mod tests {
             ("Computer", [r#"{"snapshotId": "a-1", "waitedMs": 40}"#, r#"{"snapshotId": "a-2", "waitedMs": 41}"#]),
             ("Computer", [r#"{"steps": [{"n": 1, "ms": 501}]}"#, r#"{"steps": [{"n": 1, "ms": 502}]}"#]),
             ("Computer", [r#"{"look_ms": 80, "at_epoch_ms": 1}"#, r#"{"look_ms": 95, "at_epoch_ms": 2}"#]),
+            ("Computer", [r#"{"queue": {"resolveMs": 131}}"#, r#"{"queue": {"resolveMs": 127}}"#]),
         ] {
             assert_eq!(told(tool, "{}", one), told(tool, "{}", other), "{tool}");
             let carried = json!({"name": tool, "input": {}}).to_string();
