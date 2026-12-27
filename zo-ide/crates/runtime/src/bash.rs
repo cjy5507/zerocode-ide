@@ -137,6 +137,10 @@ pub struct BashCommandOutput {
         skip_serializing_if = "Option::is_none"
     )]
     pub safety_warning: Option<String>,
+    /// The run printed a test log, and the model is shown all of it but the names
+    /// of the tests that passed. A log stored without this was shown as its fold.
+    #[serde(rename = "logAsPrinted", default, skip_serializing_if = "std::ops::Not::not")]
+    pub log_as_printed: bool,
 }
 
 /// What every plain-text view of a run opens with.
@@ -1008,6 +1012,7 @@ pub fn execute_bash_with_tasks(
                 persisted_output_size: None,
                 sandbox_status: Some(sandbox_status),
                 safety_warning: low_disk,
+                log_as_printed: false,
             });
         }
 
@@ -1037,6 +1042,7 @@ pub fn execute_bash_with_tasks(
             persisted_output_size: None,
             sandbox_status: Some(sandbox_status),
             safety_warning: low_disk,
+            log_as_printed: false,
         });
     }
 
@@ -1286,6 +1292,7 @@ async fn execute_bash_async(
         persisted_output_size: None,
         sandbox_status: Some(sandbox_status),
         safety_warning: None,
+        log_as_printed: false,
     })
 }
 

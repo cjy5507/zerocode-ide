@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use runtime::{
     auto_format::{self, FormatOutcome},
-    context_compression::{compress_tool_output, compression_enabled, folds_a_test_log},
+    context_compression::{compress_tool_output, compression_enabled, holds_a_test_log},
     permission_enforcer::{EnforcementResult, PermissionEnforcer},
     truncate_tool_output, TruncationConfig,
 };
@@ -339,13 +339,19 @@ pub(crate) fn finish_successful_tool_output(
     raw: String,
     artifact_dir: Option<&Path>,
 ) -> String {
-    let enriched = maybe_enrich_file_tool_result(ctx, canonical_ref, input, raw);
-    let shell_run = shell_run(canonical_ref, &enriched);
+    let mut enriched = maybe_enrich_file_tool_result(ctx, canonical_ref, input, raw);
+    let mut shell_run = shell_run(canonical_ref, &enriched);
     // A shell read the read tool answered is that tool's result, and was
     // shortened as one (`run_bash_as_dedicated_read`). What it left out is read
     // again, as after any read that was cut.
     if shell_run.as_ref().is_some_and(is_a_dedicated_read) {
         return enriched;
+    }
+
+    // Said before the text is measured: it is measured as it will be shown.
+    if let Some(run) = shell_run.as_mut().filter(|run| holds_a_test_log(run)) {
+        run.log_as_printed = true;
+        enriched = serde_json::to_string_pretty(run).unwrap_or(enriched);
     }
 
     // The model-facing view first: a result the model reads as text is
@@ -365,17 +371,7 @@ pub(crate) fn finish_successful_tool_output(
     // With the wire's own pass switched off the envelope would go out as it
     // is, however long: the view is stored instead.
     if compression_enabled() && measured.is_some_and(|text| text.chars().count() <= limit) {
-        // A long test log fits because its fold is short, and the fold leaves
-        // lines out: the log is kept, and the model told where.
-        let kept = shell_run
-            .as_ref()
-            .filter(|run| enriched.chars().count() > limit && folds_a_test_log(run))
-            .and_then(runtime::BashCommandOutput::printed)
-            .and_then(|log| crate::artifacts::keep_cut_output(artifact_dir, &log));
-        return match kept {
-            Some(sha256) => embed_recovery_notice(enriched, &recovery_notice(&sha256)),
-            None => enriched,
-        };
+        return enriched;
     }
     let truncated = truncate_tool_output(text.unwrap_or(&enriched), canonical_ref, global_truncation_config());
     // A read that was cut is read again, as its note says: the file is there,
@@ -1561,40 +1557,48 @@ mod auto_format_guard_tests {
         let _ = std::fs::remove_dir_all(&artifact_dir);
     }
 
-    /// A test log whose fold fits is not cut, and the fold still leaves lines
-    /// out: the model is told where the log is.
+    /// One call prints what several commands print, and the model reads what
+    /// stands before and after a test log. Of the log it is spared the names of
+    /// the tests that passed. What is too long all the same is cut and kept like
+    /// any other run: it is measured as it is shown.
     #[test]
-    fn a_long_test_log_the_model_reads_folded_can_be_asked_for() {
+    fn a_test_log_is_shown_with_what_was_printed_beside_it() {
         use runtime::context_compression::wire_tool_output;
 
-        let artifact_dir = unique_temp_path("folded-test-log");
+        let artifact_dir = unique_temp_path("test-log-beside-others");
         // The bash call spawns from the process cwd, which the tests that
         // move it change only while they hold `env_lock` (t-47231).
         let _guard = crate::tests::env_lock()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ctx = crate::ToolContext::new();
-        // Under the cap as text, over it as JSON.
-        let command = "echo 'running 1330 tests'; i=0; while [ $i -lt 1330 ]; do printf 'test pass_%04d ... ok\n' \"$i\"; i=$((i+1)); done; echo 'test result: ok. 1330 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'";
+        let failed = "test fail_case ... FAILED\n\nfailures:\n\n---- fail_case stdout ----\nexpected true\n\ntest result: FAILED. 1400 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let shown = |before: &str| {
+            let command = format!(
+                "{before}; echo 'running 1401 tests'; i=0; while [ $i -lt 1400 ]; do printf 'test pass_%04d ... ok\\n' \"$i\"; i=$((i+1)); done; printf '%s' '{failed}'; echo 'the last commit'; exit 1"
+            );
+            let content = super::execute_tool_with_context_and_artifact_dir(
+                &ctx,
+                None,
+                "bash",
+                &serde_json::json!({ "command": command, "timeout": 20000 }),
+                Some(&artifact_dir),
+            )
+            .expect("bash dispatch succeeds even with failing tests");
+            wire_tool_output(&content, "bash", false)
+        };
+        let log = format!("running 1401 tests\n1400 passed tests collapsed\n{failed}the last commit\n");
 
-        let content = super::execute_tool_with_context_and_artifact_dir(
-            &ctx,
-            None,
-            "bash",
-            &serde_json::json!({ "command": command, "timeout": 20000 }),
-            Some(&artifact_dir),
-        )
-        .expect("bash dispatch succeeds");
+        let fits = shown("echo '12K target'");
+        assert!(fits.ends_with(&format!("\n12K target\n{log}")), "{fits}");
 
-        let run: runtime::BashCommandOutput =
-            serde_json::from_str(&content).expect("the result is still the run's own");
-        assert_eq!(run.stdout.lines().count(), 1332);
-        let shown = wire_tool_output(&content, "bash", false);
-        assert!(shown.contains("1330 passed tests collapsed") && !shown.contains("pass_0700"), "{shown}");
-        let log = std::fs::read_to_string(artifact_dir.join(extract_notice_sha(&shown)))
-            .expect("the notice resolves");
+        let cut = shown("seq 1 8000");
+        let cap = super::global_truncation_config().limit_for("bash");
+        let (text, notice) = cut.split_once("[full output preserved").expect("the way back");
+        assert!(text.chars().count() <= cap + 1 && text.trim_end().ends_with(log.trim_end()), "{text}");
+        let whole = std::fs::read_to_string(artifact_dir.join(extract_notice_sha(notice))).expect("the notice resolves");
         let _ = std::fs::remove_dir_all(&artifact_dir);
-        assert!(log.contains("test pass_0700 ... ok\n"), "{log}");
+        assert!(whole.contains("\n4000\n") && whole.contains("test pass_0700 ... ok\n"), "all it printed is kept");
     }
 
     /// What was cut can be asked for by line: a run is kept as what it printed,
@@ -1768,55 +1772,6 @@ mod auto_format_guard_tests {
             "nor does the wire's view say so: {model_view}"
         );
         assert!(!artifact_dir.exists(), "and no copy is kept");
-    }
-
-    #[test]
-    fn over_cap_cargo_test_bash_model_view_keeps_failures_and_recovery_notice() {
-        use runtime::context_compression::wire_tool_output;
-
-        let artifact_dir = unique_temp_path("cargo-test-bash-artifacts");
-        std::fs::create_dir_all(&artifact_dir).expect("create artifact dir");
-        // The bash call spawns from the process cwd, which the tests that
-        // move it change only while they hold `env_lock` (t-47231).
-        let _guard = crate::tests::env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ctx = crate::ToolContext::new();
-        let command = "echo 'running 1401 tests'; i=0; while [ $i -lt 1400 ]; do printf 'test pass_%04d ... ok\n' \"$i\"; i=$((i+1)); done; printf 'test fail_case ... FAILED\n\nfailures:\n\n---- fail_case stdout ----\nthread '\''fail_case'\'' panicked at crates/demo.rs:42:9:\nexpected true\n\nfailures:\n    fail_case\n\ntest result: FAILED. 1400 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n'; exit 1";
-        let input = serde_json::json!({ "command": command, "timeout": 20 });
-
-        let session_content = super::execute_tool_with_context_and_artifact_dir(
-            &ctx,
-            None,
-            "bash",
-            &input,
-            Some(&artifact_dir),
-        )
-        .expect("bash dispatch succeeds even with failing tests");
-        let model_view = wire_tool_output(&session_content, "bash", false);
-
-        assert!(model_view.contains("test result: FAILED. 1400 passed; 1 failed"));
-        assert!(model_view.contains("failures:"));
-        assert!(model_view.contains("---- fail_case stdout ----"));
-        assert!(model_view.contains("retrieve_tool_output"));
-        let summary = model_view.find("test result: FAILED").expect("summary kept");
-        let failure = model_view.find("---- fail_case stdout ----").expect("failure detail kept");
-        assert!(summary < failure, "summary should lead failure details");
-        let digest_body = model_view
-            .split("[full output preserved")
-            .next()
-            .unwrap_or(&model_view);
-        let cargo_section_start = digest_body.find("[cargo test]").expect("cargo digest marker kept");
-        let summary_in_cargo_digest = summary - cargo_section_start;
-        assert!(
-            summary_in_cargo_digest < digest_body[cargo_section_start..].chars().count() / 2,
-            "summary should land in the cargo digest front half"
-        );
-        if let Some(pass_noise) = model_view.find("test pass_0000 ... ok") {
-            assert!(summary < pass_noise, "summary must precede passing noise");
-        }
-        let sha = extract_notice_sha(&model_view);
-        assert!(artifact_dir.join(sha).exists(), "artifact notice must resolve");
     }
 
     /// A tool FAILURE took an early return that skipped the cap and the

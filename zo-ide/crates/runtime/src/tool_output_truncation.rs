@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use crate::bash::{sides_of_the_cut, BashCommandOutput};
-use crate::context_compression::compact_bash_stream;
+use crate::context_compression::{is_failed_test, stream_view};
 use crate::file_ops::{ReadFileOutput, TextFilePayload};
 
 /// The cap of a result whose tool names none, and of the text a read hands
@@ -408,8 +408,9 @@ fn digest_bash_over_cap(output: &str, limit: usize) -> Option<String> {
     }
 
     let whole = parsed.raw_output_path.as_deref();
-    let stdout = compact_bash_stream(&parsed.stdout, whole);
-    let stderr = compact_bash_stream(&parsed.stderr, whole);
+    let show = stream_view(&parsed);
+    let stdout = show(&parsed.stdout);
+    let stderr = show(&parsed.stderr);
     if stdout.is_empty() && stderr.is_empty() {
         return Some(append_within_limit(header, "(no output)", limit));
     }
@@ -436,14 +437,18 @@ fn digest_bash_over_cap(output: &str, limit: usize) -> Option<String> {
 
     // One character for the line break between the two streams: a stdout that
     // did not end its last line is given one.
-    let stream_budget_total = limit
+    let mut stream_budget_total = limit
         .saturating_sub(header.chars().count())
         .saturating_sub(stderr_separator.chars().count())
         .saturating_sub(stream_count - 1);
-    let (stdout_budget, stderr_budget) = split_stream_budget(stream_budget_total, &stdout, &stderr);
-
     let mut view = String::with_capacity(limit.min(output.len()));
     view.push_str(&header);
+    if parsed.log_as_printed && stdout.chars().count() + stderr.chars().count() > stream_budget_total {
+        let failed = failed_tests(&stdout, &stderr, stream_budget_total / 4);
+        stream_budget_total -= failed.chars().count();
+        view.push_str(&failed);
+    }
+    let (stdout_budget, stderr_budget) = split_stream_budget(stream_budget_total, &stdout, &stderr);
     if !stdout.is_empty() {
         view.push_str(&render_bash_stream_window("stdout", &stdout, whole, stdout_budget));
     }
@@ -457,6 +462,29 @@ fn digest_bash_over_cap(output: &str, limit: usize) -> Option<String> {
 
     debug_assert!(view.chars().count() <= limit);
     Some(view)
+}
+
+/// What opens the list of [`failed_tests`].
+const FAILED_TESTS: &str = "[failed tests in what was kept of this output, which is cut below]\n";
+
+/// The rows of the failed tests of a log that is cut: the cut may take them, and
+/// they are what a test run is asked for. As many as fit in `room` characters,
+/// and how many more there are; nothing where no test failed or no row fits.
+fn failed_tests(stdout: &str, stderr: &str, room: usize) -> String {
+    let mut rows = stdout.lines().chain(stderr.lines()).filter(|line| is_failed_test(line)).map(str::trim).peekable();
+    let mut named = String::from(FAILED_TESTS);
+    while let Some(row) = rows.next_if(|row| named.chars().count() + row.chars().count() < room) {
+        named.push_str(row);
+        named.push('\n');
+    }
+    if named.len() == FAILED_TESTS.len() {
+        return String::new();
+    }
+    let more = rows.count();
+    if more > 0 {
+        let _ = writeln!(named, "… and {more} more");
+    }
+    named
 }
 
 /// Case- and separator-insensitive match for the `WebFetch` tool (accepts
@@ -1015,14 +1043,16 @@ mod tests {
 
     /// What one side of the cut leaves of its room goes to the other: a run that
     /// ends in one line, over and over, is shown so much more of its beginning.
+    /// That it names its own spill in what it printed makes no second cut.
     #[test]
     fn a_cut_run_fills_its_room_from_the_side_that_has_more() {
         let line = format!("{}200000 bytes in all; whole output: /spill.log — Read it with offset/limit.]\n\n", crate::bash::CUT_IN_MEMORY);
-        let (much, little) = (unique_lines("a line of its own", 2_000), "the same line\n".repeat(4_000));
+        let (much, little) = (unique_lines("a line about /spill.log", 2_000), "the same line\n".repeat(4_000));
         for stdout in [format!("{much}{line}{little}"), format!("{little}{line}{much}")] {
             let run = BashCommandOutput { stdout, raw_output_path: Some("/spill.log".into()), ..BashCommandOutput::default() };
             let view = truncate_tool_output(&serde_json::to_string(&run).expect("json"), "bash", &default_config()).content;
             assert_eq!(view.chars().count(), RESULT_MAX_CHARS, "{}", &view[..200]);
+            assert!(view.contains(&line) && !view.contains(" middle elided: "));
         }
     }
 
@@ -1255,27 +1285,85 @@ mod tests {
         assert!(empty.content.contains("(no output)"));
     }
 
+    /// The passed tests of a log are their number before the log is measured: 900
+    /// of them take no room from the one that failed, nor from what else the call
+    /// printed.
     #[test]
-    fn over_cap_cargo_test_digest_is_failure_first_before_windowing() {
+    fn the_passed_tests_of_a_long_log_take_no_room_from_the_rest() {
         let mut cfg = default_config();
         cfg.tool_overrides.insert("bash".to_string(), 800);
-        let mut stdout = String::from("running 901 tests\n");
+        let failed = "test fail_case ... FAILED\n\nfailures:\n\n---- fail_case stdout ----\nexpected true\n\n\
+            test result: FAILED. 900 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let mut stdout = String::from("12K\ttarget\nrunning 901 tests\n");
         for n in 0..900 {
             let _ = writeln!(stdout, "test pass_{n:04} ... ok");
         }
-        stdout.push_str("test fail_case ... FAILED\n\n");
-        stdout.push_str("failures:\n\n---- fail_case stdout ----\nexpected true\n\n");
-        stdout.push_str("test result: FAILED. 900 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n");
+        stdout.push_str(failed);
 
-        let result = truncate_tool_output(&bash_envelope(&stdout, "", None), "bash", &cfg);
+        let log = BashCommandOutput { stdout, log_as_printed: true, ..BashCommandOutput::default() };
+        let view = truncate_tool_output(&serde_json::to_string(&log).unwrap(), "bash", &cfg).content;
 
-        let summary = result.content.find("test result: FAILED").expect("summary kept");
-        let failure = result.content.find("---- fail_case stdout ----").expect("failure kept");
-        assert!(summary < failure);
-        assert!(summary < result.content.chars().count() / 2, "summary should be in the front half");
-        if let Some(pass_noise) = result.content.find("test pass_0000 ... ok") {
-            assert!(summary < pass_noise, "summary must precede passing noise");
+        assert!(view.ends_with(&format!("\n12K\ttarget\nrunning 901 tests\n900 passed tests collapsed\n{failed}")), "{view}");
+    }
+
+    /// A test that failed with many words takes the end of the text, what was
+    /// compiled its beginning, and the row of another failed test is in neither.
+    #[test]
+    fn a_log_that_is_cut_names_its_failed_tests_first() {
+        let program = |name: &str, said: usize| {
+            let said = unique_lines("it said", said);
+            format!(
+                "running 2 tests\ntest {name}::fails ... FAILED\ntest {name}::passes ... ok\n\nfailures:\n\n\
+                 ---- {name}::fails stdout ----\n{said}\ntest result: FAILED. 1 passed; 1 failed; 0 ignored\n\n"
+            )
+        };
+        let cut = |stdout: String| {
+            let log = BashCommandOutput { stdout, log_as_printed: true, ..BashCommandOutput::default() };
+            let view = truncate_tool_output(&serde_json::to_string(&log).unwrap(), "bash", &default_config()).content;
+            assert!(view.contains("stdout middle elided") && view.chars().count() <= RESULT_MAX_CHARS, "{view}");
+            view
+        };
+        let compiled = unique_lines("   Compiling a crate", 600);
+
+        let view = cut(format!("{compiled}{}{}", program("first", 60), program("second", 3_000)));
+        let named = "test first::fails ... FAILED\ntest second::fails ... FAILED\n";
+        assert!(view.starts_with(&format!("[bash]\n{FAILED_TESTS}{named}   Compiling a crate 0\n")), "{view}");
+        assert_eq!(view.matches("test first::fails ... FAILED").count(), 1, "the row itself is in the part that was cut out: {view}");
+
+        let mut all_fail = String::new();
+        for n in 0..1_000 {
+            let _ = writeln!(all_fail, "test every_test_of_a_broken_place::number_{n:04} ... FAILED");
         }
+        let view = cut(format!("{compiled}running 1000 tests\n{all_fail}test result: FAILED. 0 passed; 1000 failed\n"));
+        let (list, _) = view.split_once(" more\n").expect("the list says how many are not in it");
+        let (rows, more) = list.rsplit_once("\n… and ").expect("after the rows it has room for");
+        assert_eq!(rows.matches("... FAILED").count() + more.parse::<usize>().unwrap(), 1_000, "{list}");
+        assert!(list.chars().count() <= RESULT_MAX_CHARS / 4 + 30, "{list}");
+
+        // `cargo test -q` writes a dot for a test that passed and a row for one that failed.
+        let said = unique_lines("it said", 3_000);
+        let view = cut(format!(
+            "{compiled}running 2 tests\n.\nlast::fails --- FAILED\n\nfailures:\n\n\
+             ---- last::fails stdout ----\n{said}\ntest result: FAILED. 1 passed; 1 failed\n"
+        ));
+        assert!(view.starts_with(&format!("[bash]\n{FAILED_TESTS}last::fails --- FAILED\n")), "{view}");
+    }
+
+    /// `cargo test | grep '[.] ok'` prints no result, so it holds no log: the names
+    /// are what was asked for.
+    #[test]
+    fn a_long_list_of_tests_is_cut_as_a_list() {
+        let mut names = String::new();
+        for n in 0..2_000 {
+            let _ = writeln!(names, "test pass_{n:04} ... {}", if n == 1 { "FAILED" } else { "ok" });
+        }
+
+        let view = truncate_tool_output(&bash_envelope(&names, "", None), "bash", &default_config()).content;
+
+        for shown in ["test pass_0000 ... ok\n", "test pass_1999 ... ok\n", "stdout middle elided"] {
+            assert!(view.contains(shown), "{shown} is missing: {view}");
+        }
+        assert!(!view.contains("collapsed") && !view.contains("failed tests"), "{view}");
     }
 
     // WebFetch head+tail digest
