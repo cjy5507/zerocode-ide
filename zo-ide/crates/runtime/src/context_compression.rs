@@ -13,7 +13,8 @@
 //! - `grep_search` / `glob_search` file lists: render paths relative to the
 //!   workspace root, stated once in the header (reconstructible — lossless).
 //! - `bash` stdout/stderr additionally strip ANSI escapes and collapse runs of
-//!   identical lines into `… ⟨repeated ×N⟩` markers (information-preserving).
+//!   identical lines into `… ⟨repeated ×N⟩` markers (information-preserving),
+//!   and runs of passed tests into their number.
 //!
 //! Guarantees:
 //! - **Fail-open**: anything that does not parse as the expected envelope is
@@ -113,6 +114,8 @@ pub fn compression_enabled() -> bool {
 /// A result has one view. The request that carries it first and every later
 /// one send the same text, so nothing a request already carried is rewritten:
 /// the prompt cache keeps its prefix, and the model the thinking behind it.
+/// The view is made anew at each sending, by the next version of zo as well: a
+/// new way to show a result is for results stored from then on, which say so.
 #[must_use]
 pub fn wire_tool_output(output: &str, tool_name: &str, is_error: bool) -> String {
     if is_error || !compression_enabled() {
@@ -871,8 +874,9 @@ fn compress_bash(raw: &str) -> CompressionOutcome {
         return CompressionOutcome::pick_smaller(raw, view);
     }
 
-    let stdout = compact_log_text(&parsed.stdout);
-    let stderr = compact_log_text(&parsed.stderr);
+    let show = stream_view(&parsed);
+    let stdout = show(&parsed.stdout);
+    let stderr = show(&parsed.stderr);
 
     let mut view = parsed.first_line();
     if !stdout.is_empty() {
@@ -906,25 +910,33 @@ fn dedicated_read_view(parsed: &BashCommandOutput) -> Option<String> {
     ))
 }
 
-pub(crate) fn compact_bash_stream(text: &str) -> String {
-    if text.is_empty() {
-        return String::new();
-    }
+/// How the streams of `run` are shown, sent whole or cut at the result cap: the
+/// names of passed tests are left out of a test log only. In a run without one
+/// they are what was asked for (`cargo test | grep '[.] ok'`).
+pub(crate) fn stream_view(run: &BashCommandOutput) -> fn(&str) -> String {
+    if run.log_as_printed { compact_bash_stream } else { compact_stored_stream }
+}
+
+/// One stream of a run as the model reads it: without ANSI escapes, a long run
+/// of identical lines as the line and an explicit `⟨repeated ×N⟩`, a long run of
+/// passed tests as their number. Every other line stays. A shell text holds what
+/// several commands printed, and no line of it says which of them it is from.
+fn compact_bash_stream(text: &str) -> String {
+    collapse_repeats(&collapse_passed_tests(&strip_ansi(text)))
+}
+
+/// One stream of a run stored before [`BashCommandOutput::log_as_printed`]: of a
+/// test log only its results, its FAILED rows and its first failures were shown.
+/// Down to [`cargo_failures_section`] nothing may change what it shows: the
+/// conversations that hold such a log have sent it ([`wire_tool_output`]).
+fn compact_stored_stream(text: &str) -> String {
     let stripped = strip_ansi(text);
     compact_cargo_test_log(&stripped).unwrap_or_else(|| collapse_repeats(&stripped))
 }
 
-/// Strip ANSI escapes and collapse long runs of identical lines. The collapse
-/// leaves an explicit `⟨repeated ×N⟩` marker, so the information (how many
-/// times the line occurred) is preserved.
-fn compact_log_text(text: &str) -> String {
-    compact_bash_stream(text)
-}
-
-/// Whether the model reads this run as the fold of a test log: its results and
-/// failures, without the names of the tests that passed and what they printed.
+/// Whether this run printed the log of a cargo test run.
 #[must_use]
-pub fn folds_a_test_log(run: &BashCommandOutput) -> bool {
+pub fn holds_a_test_log(run: &BashCommandOutput) -> bool {
     [&run.stdout, &run.stderr]
         .into_iter()
         .any(|stream| compact_cargo_test_log(&strip_ansi(stream)).is_some())
@@ -1022,6 +1034,12 @@ fn cargo_test_status(line: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `line` is the row of a failed test, `name --- FAILED` in the log of
+/// `cargo test -q`.
+pub(crate) fn is_failed_test(line: &str) -> bool {
+    cargo_test_status(line) == Some("FAILED") || line.trim_end().ends_with(" --- FAILED")
+}
+
 fn cargo_failures_section(lines: &[&str]) -> Option<String> {
     let start = lines.iter().position(|line| line.trim() == "failures:")?;
     let mut out = String::new();
@@ -1033,6 +1051,22 @@ fn cargo_failures_section(lines: &[&str]) -> Option<String> {
         out.push('\n');
     }
     (!out.trim().is_empty()).then_some(out)
+}
+
+/// Each run of more than [`REPEAT_COLLAPSE_THRESHOLD`] passed tests as their
+/// number, and all else as it is.
+fn collapse_passed_tests(text: &str) -> String {
+    let passed = |line: &str| cargo_test_status(line) == Some("ok");
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(text.len());
+    for run in lines.chunk_by(|a, b| passed(a) == passed(b)) {
+        if run.len() > REPEAT_COLLAPSE_THRESHOLD && passed(run[0]) {
+            let _ = writeln!(out, "{} passed tests collapsed", run.len());
+        } else {
+            out.extend(run.iter().copied());
+        }
+    }
+    out
 }
 
 /// Collapse runs of > [`REPEAT_COLLAPSE_THRESHOLD`] identical lines into the
@@ -1620,36 +1654,59 @@ mod tests {
         assert_eq!(out.content.matches("spinner tick").count(), 1);
     }
 
+    /// One call prints what several commands print. A test log in it is shown as
+    /// it was printed, each failing program with its own words, and so is all
+    /// that stands beside it. Four passed tests in a row are their number, three
+    /// are themselves.
     #[test]
-    fn cargo_test_log_is_failure_first_and_collapses_passing_noise() {
-        let mut stdout = String::from("running 4 tests\n");
-        stdout.push_str("test alpha::passes ... ok\n");
-        stdout.push_str("test beta::passes ... ok\n");
-        stdout.push_str("test gamma::fails ... FAILED\n");
-        stdout.push_str("test delta::ignored ... ignored\n\n");
-        stdout.push_str("failures:\n\n");
-        stdout.push_str("---- gamma::fails stdout ----\n");
-        stdout.push_str("thread 'gamma::fails' panicked at crates/demo.rs:42:9:\nexpected true\n\n");
-        stdout.push_str("failures:\n    gamma::fails\n\n");
-        stdout.push_str("test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n");
-        let raw = bash_envelope(&stdout, "");
+    fn a_test_log_is_shown_as_it_was_printed_but_for_its_passed_tests() {
+        let four = "test alpha::one ... ok\ntest alpha::two ... ok\ntest alpha::three ... ok\ntest alpha::four ... ok\n";
+        let first = format!(
+            "running 6 tests\n{four}test zeta::later ... ignored\ntest gamma::fails ... FAILED\n\nfailures:\n\n\
+            ---- gamma::fails stdout ----\nexpected true\n\nfailures:\n    gamma::fails\n\n\
+            test result: FAILED. 4 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        );
+        let second = first.replace("gamma", "beta").replace("test alpha::four ... ok\n", "");
+        let run = BashCommandOutput {
+            stdout: format!("12K\ttarget\nwarning: unused variable: `x`\n{first}{second}the last commit\n"),
+            stderr: String::from("error: 2 targets failed:\n"),
+            log_as_printed: true,
+            ..BashCommandOutput::default()
+        };
 
-        let out = compress_tool_output(&raw, "bash", None);
+        let view = compress_tool_output(&serde_json::to_string_pretty(&run).unwrap(), "bash", None).content;
 
-        assert!(out.was_compressed);
-        let summary = out.content.find("test result: FAILED").expect("summary kept");
-        let failure_detail = out
-            .content
-            .find("---- gamma::fails stdout ----")
-            .expect("failure detail kept");
-        let collapsed = out
-            .content
-            .find("2 passed tests collapsed")
-            .expect("passing noise collapsed");
-        assert!(summary < failure_detail, "summary leads failure details");
-        assert!(failure_detail < collapsed, "collapse marker follows failures");
-        assert!(!out.content.contains("test alpha::passes ... ok"));
-        assert!(out.compressed_chars < out.original_chars);
+        let stdout = run.stdout.replace(four, "4 passed tests collapsed\n");
+        assert_eq!(view, format!("[bash]\n{stdout}── stderr ──\n{}", run.stderr));
+    }
+
+    /// A log stored before [`BashCommandOutput::log_as_printed`] goes out as it
+    /// always has. The words are those of zo 1.1.248, letter for letter: the
+    /// conversations that hold such a log have sent them.
+    #[test]
+    fn a_test_log_stored_by_an_older_zo_is_shown_as_it_was_sent() {
+        let result = "test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let printed = "---- gamma::fails stdout ----\nexpected true at the end\n\n";
+        let names = "failures:\n    gamma::fails\n\n";
+        let first = format!(
+            "running 3 tests\ntest alpha::passes ... ok\ntest gamma::fails ... FAILED\ntest zeta::later ... ignored\n\n\
+            failures:\n\n{printed}{names}{result}"
+        );
+        let second = first.replace("gamma", "beta");
+        for (stdout, sent) in [
+            (
+                format!("12K\ttarget\n\n{first}{second}the last commit\n"),
+                format!("{result}{result}test gamma::fails ... FAILED\ntest beta::fails ... FAILED\nfailures:\n\n{printed}{names}2 passed tests collapsed\n"),
+            ),
+            // `| tail`, once behind a program that passed
+            (
+                format!("test alpha::passes ... ok\n\n{result}expected true at the end\n\n{names}{result}"),
+                format!("{result}{result}{names}1 passed tests collapsed\n"),
+            ),
+        ] {
+            let view = compress_tool_output(&bash_envelope(&stdout, ""), "bash", None).content;
+            assert_eq!(view, format!("[bash]\n[cargo test]\n{sent}"));
+        }
     }
 
     #[test]
@@ -1662,7 +1719,7 @@ mod tests {
         );
         let expected = collapse_repeats(&strip_ansi(&text));
 
-        assert_eq!(compact_log_text(&text), expected);
+        assert_eq!(compact_bash_stream(&text), expected);
     }
 
     #[test]

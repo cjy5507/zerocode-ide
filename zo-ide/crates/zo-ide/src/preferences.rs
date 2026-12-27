@@ -23,7 +23,6 @@ const HELPER_MODEL_KEY: &str = "helperModel";
 const ADVISOR_MODEL_KEY: &str = "advisorModel";
 const ADVISOR_MAX_CALLS_PER_TURN_KEY: &str = "advisorMaxCallsPerTurn";
 const WORKSPACE_TRUST_KEY: &str = "workspaceTrust";
-const TOOL_DIGEST_KEY: &str = "toolDigest";
 /// Whether the interactive front shows thinking cells (t-5872). Absent means
 /// the front's own default (`tui::thinking::SHOW_BY_DEFAULT`); `/thinking`
 /// toggles the running session without writing here.
@@ -76,9 +75,6 @@ pub struct Preferences {
     /// meaning today. Kept as the raw string so an unrecognized value keeps
     /// the gate instead of failing the whole settings load.
     pub workspace_trust: Option<String>,
-    /// Raw `toolDigest` value (`off` turns the over-cap fold off; anything
-    /// else keeps the default on). Parsed by `tools::ToolDigestMode`.
-    pub tool_digest: Option<String>,
     /// `showThinking`, when the document says one way or the other.
     pub show_thinking: Option<bool>,
     /// `buildsAtOnce`, when the document gives a count above none.
@@ -179,12 +175,6 @@ pub fn load_from_path(path: &Path) -> Preferences {
             .and_then(Effort::from_token),
         workspace_trust: object
             .get(WORKSPACE_TRUST_KEY)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
-        tool_digest: object
-            .get(TOOL_DIGEST_KEY)
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())

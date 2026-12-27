@@ -71,7 +71,7 @@ const PERSON_ONLY_TEXT: &str = "# Clarifying questions";
 /// sent that line.
 const SKILL_LINE_WORDS: &str = "read artifact-design with Skill";
 /// The line a background command starts with while the task tools reach it.
-const TASK_TOOLS_LINE: &str = "Poll output with TaskOutput(task_id), stop with TaskStop.";
+const TASK_TOOLS_LINE: &str = "TaskOutput(task_id) reads its output, TaskStop ends it.";
 
 /// A catalog overlay that declares `harness` for the measured model.
 fn overlay(harness: Value) -> String {

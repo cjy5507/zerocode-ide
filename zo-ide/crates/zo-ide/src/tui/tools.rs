@@ -1080,11 +1080,9 @@ impl ToolOutcomeKind {
         if !not_run && is_error && name == ASK_USER_QUESTION_TOOL && raw == DISMISSED_WITHOUT_ANSWER {
             return Self::Interrupted;
         }
-        if !not_run && name.eq_ignore_ascii_case("bash") && raw.trim_start().starts_with('{') {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
-                if let Some(code) = runtime::message_stream::anthropic::tools::stored_bash_exit_code(&value) {
-                    return Self::from_evidence(is_error, false, raw, Some(code));
-                }
+        if !not_run && name.eq_ignore_ascii_case("bash") {
+            if let Some(code) = runtime::message_stream::anthropic::tools::stored_exit_code(raw) {
+                return Self::from_evidence(is_error, false, raw, Some(code));
             }
         }
         Self::from_evidence(is_error, not_run, raw, None)

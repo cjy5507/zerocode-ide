@@ -272,7 +272,7 @@ pub fn notification_header(task_id: &str, reach: TaskReach) -> String {
 pub(crate) fn started_line(task_id: &str, pid: u32, reach: TaskReach, files: &str) -> String {
     match reach {
         TaskReach::TaskTools => format!(
-            "Started background task {task_id} (pid {pid}). Poll output with TaskOutput(task_id), stop with TaskStop."
+            "Started background task {task_id} (pid {pid}). TaskOutput(task_id) reads its output, TaskStop ends it."
         ),
         TaskReach::Completion => format!(
             "Started background task {task_id} (pid {pid}). Its output comes back to you when it exits."
@@ -289,6 +289,37 @@ pub(crate) fn moved_advice(pid: u32, reach: TaskReach, files: &str) -> String {
         TaskReach::Completion => "Its output comes back to you when it exits.".to_string(),
         TaskReach::Files => format!("It is pid {pid} and ends when you do. {files}"),
     }
+}
+
+/// What opens the notice [`still_running`] writes.
+pub(crate) const STILL_RUNNING_PREFIX: &str = "[system: Still running in the background";
+
+/// What a fold tells the model again: the `commands` it started in the
+/// background that run on, by task id and by what was typed. The line that
+/// started each may be gone with the summary, and a server nobody remembers is
+/// started twice. They are named as of the fold, so the notice stays true
+/// beside the word of a later end. A helper reads the files `output` names.
+/// `None` where none runs.
+pub(crate) fn still_running<'a>(
+    commands: impl Iterator<Item = (&'a str, &'a str, Option<&'a Capture>)>,
+    reach: TaskReach,
+) -> Option<String> {
+    let mut list = String::new();
+    for (task_id, command, output) in commands {
+        let command = core_types::text::elide_middle(command, BACKGROUND_TASK_LIMITS.notice_tail_chars);
+        let command = command.split_whitespace().collect::<Vec<_>>().join(" ");
+        let _ = write!(list, "\n- {task_id}: {command}");
+        if let (TaskReach::Files, Some(output)) = (reach, output) {
+            let _ = write!(list, " — {}", output.pointer());
+        }
+    }
+    let road = match reach {
+        TaskReach::TaskTools => " TaskOutput(task_id) reads one, TaskStop ends one.",
+        TaskReach::Completion => " The output of each comes back to you when it exits.",
+        TaskReach::Files => "",
+    };
+    (!list.is_empty())
+        .then(|| format!("{STILL_RUNNING_PREFIX} when this conversation was compacted.{road}]{list}"))
 }
 
 #[must_use]
@@ -456,7 +487,7 @@ mod tests {
     fn the_start_and_the_notice_name_only_the_road_the_session_reaches() {
         assert_eq!(
             started_line("task-1", 4242, TaskReach::TaskTools, "FILES"),
-            "Started background task task-1 (pid 4242). Poll output with TaskOutput(task_id), stop with TaskStop."
+            "Started background task task-1 (pid 4242). TaskOutput(task_id) reads its output, TaskStop ends it."
         );
         let started = started_line("task-1", 4242, TaskReach::Completion, "FILES");
         assert!(started.starts_with("Started background task task-1 (pid 4242). "), "{started}");
@@ -471,6 +502,42 @@ mod tests {
         for text in [started, notice, to_files, moved] {
             assert!(!text.contains("TaskOutput") && !text.contains("TaskStop"), "{text}");
         }
+    }
+
+    /// After a fold every command that runs on stands in one line. The task
+    /// tools are named only to a session that has them, the files of a
+    /// command's output only to a helper. Where none runs nothing is said.
+    #[test]
+    fn a_command_that_runs_on_is_told_in_one_line() {
+        let long = format!("python3 <<'PY'\n{}PY", "print(1)\n".repeat(100));
+        let told = |reach| {
+            still_running([("task-1", "npm run dev", None), ("task-2", long.as_str(), None)].into_iter(), reach)
+                .expect("two run")
+        };
+        let to_tools = told(TaskReach::TaskTools);
+        let lines: Vec<&str> = to_tools.lines().collect();
+        assert_eq!(
+            lines[..2],
+            [
+                "[system: Still running in the background when this conversation was compacted. \
+                 TaskOutput(task_id) reads one, TaskStop ends one.]",
+                "- task-1: npm run dev",
+            ]
+        );
+        assert_eq!(lines.len(), 3, "{to_tools}");
+        assert!(lines[2].starts_with("- task-2: python3 <<'PY' print(1) "), "{to_tools}");
+        assert!(lines[2].ends_with(" PY") && lines[2].len() < long.len(), "{to_tools}");
+        for reach in [TaskReach::Completion, TaskReach::Files] {
+            let told = told(reach);
+            assert!(told.starts_with(STILL_RUNNING_PREFIX) && told.ends_with(lines[2]), "{told}");
+            assert!(!told.contains("TaskOutput") && !told.contains("TaskStop"), "{told}");
+        }
+        let (output, ..) = Capture::open().expect("the files of its output");
+        for (reach, end) in [(TaskReach::TaskTools, "npm run dev".to_string()), (TaskReach::Files, output.pointer())] {
+            let told = still_running([("task-1", "npm run dev", Some(&output))].into_iter(), reach).expect("one runs");
+            assert!(told.ends_with(&end), "{told}");
+        }
+        assert_eq!(still_running(std::iter::empty(), TaskReach::TaskTools), None);
     }
 
     #[test]

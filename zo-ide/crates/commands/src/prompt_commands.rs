@@ -858,7 +858,7 @@ fn inline_output(output: &runtime::BashCommandOutput, command: &str, line_limit_
         {
             format!("[!{command}: {}]", slow_line_notice(limit))
         }
-        _ => runtime::cut_inline_output(output.stdout.trim_end_matches('\n')),
+        _ => runtime::cut_inline_output(output),
     }
 }
 

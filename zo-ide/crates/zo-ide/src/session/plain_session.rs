@@ -514,7 +514,9 @@ pub fn replay_items_from(messages: &[core_types::session::ConversationMessage]) 
                                         name, output, *is_error, message.decline.is_some_and(core_types::session::DeclineKind::is_tool_verdict),
                                     );
                                     *outcome = Some(verdict);
-                                    *error_slot = verdict != crate::tui::tools::ToolOutcomeKind::Succeeded;
+                                    // The record's own mark, as the live row had it: a command
+                                    // that failed carries none, and is drawn from its exit.
+                                    *error_slot = *is_error;
                                 }
                             }
                         }
@@ -631,19 +633,6 @@ fn preferences_behind_the_catalog(ephemeral: bool) -> crate::preferences::Prefer
         }
     }
     crate::preferences::for_new_conversations()
-}
-
-/// Over-cap tool results are folded by the provider's fast model unless the
-/// `toolDigest` setting or `ZO_TOOL_DIGEST` says off (the env wins). The
-/// process default is off, so only a session that booted here ever dials the
-/// digester — never a unit test or a hermetic harness by accident.
-fn configure_tool_digest_from(preferences: &crate::preferences::Preferences) {
-    tools::configure_tool_digest(tools::ToolDigestMode::from_setting(
-        std::env::var(tools::TOOL_DIGEST_ENV)
-            .ok()
-            .as_deref()
-            .or(preferences.tool_digest.as_deref()),
-    ));
 }
 
 /// What a conversation's opening model and effort are chosen from.
@@ -954,7 +943,6 @@ impl PlainSession {
             && prepared.is_none()
             && options.resume.is_none();
         let persisted_preferences = preferences_behind_the_catalog(ephemeral);
-        configure_tool_digest_from(&persisted_preferences);
         crate::runtime_support::log_boot_stage("open/preferences", opened);
         let cwd = options.cwd;
         let (mut session, handle, resumed, ephemeral_root) = if let Some(prepared) = prepared {

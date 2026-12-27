@@ -74,8 +74,8 @@ DEAD_BINARY = (running("unittests src/lib.rs (target/debug/deps/y-0123)") +
                "running 12 tests\n\nerror: test failed, to rerun pass `-p y --lib`\n\nCaused by:\n"
                "  process didn't exit successfully: `target/debug/deps/y-0123` (signal: 11, SIGSEGV: invalid memory reference)\n")
 # What a failed test may print of a libtest run it reads, shaped as crates/zerocode-core/src/evidence_digest/run_log/
-# tests.rs:30 and zo-ide/crates/tools/src/tool_digest.rs:404 hold theirs: a failures list and a FAILED result (then
-# another target's start), or a FAILED result alone. Neither is the summary of the target that printed it.
+# tests.rs:30 holds its own: a failures list and a FAILED result (then another target's start), or a FAILED result
+# alone. Neither is the summary of the target that printed it.
 STDOUT_LIST = ("assertion `left == right` failed\nfailures:\n    store::tests::a_kind_is_stated\n\n"
                "test result: FAILED. 10 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s\n\n"
                "running 4 tests\ntest tests::it_reads ... ok\n"

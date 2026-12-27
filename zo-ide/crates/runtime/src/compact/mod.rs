@@ -1240,7 +1240,7 @@ const PENDING_TASKS_MAX_CHARS: usize = 24_000;
 
 /// Bound the accumulating anchor sections so the running summary cannot grow to
 /// dominate the context window over a long session. Only the union-accumulating
-/// sections are trimmed; `intent`/`current_work` are single latest-state strings
+/// sections are trimmed; `intent`/`current_work` are single strings
 /// and `vault_ranges` is location metadata, not prose — both left intact.
 /// Applied once per round in [`apply_compaction`], AFTER the raw originals are
 /// sealed to the vault, so nothing trimmed here is unrecoverable (it stays

@@ -125,7 +125,9 @@ down = config.get('unreachable')
 if down and verb == down['verb'] and (verb == 'check' or (base/'started').exists()):
     spent = int((base/'unreachable').read_text()) if (base/'unreachable').exists() else 0
     if down['times'] is None or spent < down['times']:
-        (base/'unreachable').write_text(str(spent + 1))
+        # In one step: `refused_asks` reads it meanwhile, and a file being written is empty first.
+        fresh = base/f'unreachable.{os.getpid()}'
+        fresh.write_text(str(spent + 1)); fresh.replace(base/'unreachable')
         print('orchestration: could not reach the window', file=sys.stderr)
         sys.exit(1)
 def message(event):

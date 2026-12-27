@@ -247,7 +247,7 @@ pub use mcp_stdio::{
 };
 pub use mcp_ws::{connect_mcp_ws, McpWsProcess};
 pub use model_inventory::{
-    connected_model_inventory, tier_assignments_of, tier_descriptors_of, model_inventory_from_authorized_providers,
+    connected_model_inventory, tier_assignments_of, tier_descriptors_of,
 };
 pub use model_router::{
     agent_preference_adjustment, agent_stats_for_route, completion_ceiling_for, completion_loop_step,

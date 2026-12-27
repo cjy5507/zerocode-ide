@@ -3,11 +3,11 @@
 //! A session's client is built in one order (`zo-ide`'s
 //! `build_provider_client`): the model catalog the person edits is asked
 //! first, then the providers the person declared themselves, then the name.
-//! Whatever asks "is this the session's provider?" — the fast model a probe
-//! may ask, the family a helper's model must belong to — has to read in that
+//! Whatever asks "is this the session's provider?" — the login the Advisor is
+//! asked on, the family a helper's model must belong to — has to read in that
 //! order and give the same answer, down to *which* built-in provider it is.
 //! An answer that only tells "a person's own" from "built-in" and then reads
-//! the name sends a session the catalog put on Google to `OpenAI`'s fast model.
+//! the name takes a session the catalog put on Google for one of `OpenAI`'s.
 //!
 //! [`ModelHome`] is that one reading. It names no model and builds no client.
 //!

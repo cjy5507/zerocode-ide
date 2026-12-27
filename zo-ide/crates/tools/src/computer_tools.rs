@@ -361,7 +361,9 @@ fn work_browser_first(input: &Value, ctx: &ToolContext) -> Option<Result<ToolExe
             "app": app,
             "next": format!(
                 "{app} is the person's own browser: input there pauses whenever they use it. \
-                 For a web page use your own tab, which never meets theirs: {BROWSER_CLI} open <url>, then read, marks, click, type and fill. \
+                 For a web page use your own tab, which never meets theirs: {BROWSER_CLI} open <url> --read, then each act and the read of what it brought as one command: \
+                 {BROWSER_CLI} click <tab> --text \"<words on the page>\" && {BROWSER_CLI} read <tab>, \
+                 or {BROWSER_CLI} type <tab> <css> \"<text>\" && {BROWSER_CLI} press <tab> enter <css> && {BROWSER_CLI} read <tab>; a form is one fields and one fill. \
                  If the person told you to do this in their own browser, send this same request again and it runs there."
             ),
         }))
@@ -680,7 +682,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         name: "Computer",
         description: "Drive desktop apps inside a ZeroCode pane: screenshots/zoom, mouse moves/clicks/drags/scroll, \
             keys/text/waits, app/window management, element/OCR reads, clipboard and programs. \
-            For web pages use zerocode-browser open <url>, then read, marks, click, type and fill; \
+            For web pages use zerocode-browser open <url> --read, then click, type, fill && read; \
             the person's own browser is an app when they ask for it; input there pauses while they use it. \
             Windows without trees (mirrored phones): one batch, not a call per click: \
             left_click {label, ocr: true, foreground: true, after_text: line above} only when the person told you to do that step on their own screen, otherwise hand it to them; \
@@ -2158,17 +2160,20 @@ fn looks_carry_marks() -> bool {
 /// painting (`observe --settle`: on the eye's repaints, or by looking until
 /// the table's settle), then looks once; nothing changed says
 /// `changed: false`. It looks at `app`'s window when the acts were in one.
+/// Once the turn is stopped nobody is shown a look, so none is taken: the
+/// window would take what the act did for seen.
 fn look_after(road: &ComputerRoad, ctx: &ToolContext, settle: bool, target: Option<&ComputerTarget>) -> Value {
     look_after_execution(road, ctx, settle, target).value
 }
 
 fn look_after_execution(road: &ComputerRoad, ctx: &ToolContext, settle: bool, target: Option<&ComputerTarget>) -> ComputerLook {
     let words = if settle { LOOK_AFTER_ARGV } else { FRAME_LOOK_ARGV };
-    let mut answer =
-        look_execution(road, ctx, words, target).unwrap_or_else(|error| ComputerLook {
-            value: json!({ "error": ToolError::from(error).to_string() }),
-            surface: None,
-        });
+    let looked = if check_turn(ctx.turn_stop().as_ref()).is_ok() {
+        look_execution(road, ctx, words, target).map_err(|error| ToolError::from(error).to_string())
+    } else {
+        Err("the turn was stopped before this look".to_string())
+    };
+    let mut answer = looked.unwrap_or_else(|error| ComputerLook { value: json!({ "error": error }), surface: None });
     if !settle {
         answer.value["waited_for_settle"] = Value::Bool(false);
     }
@@ -3120,7 +3125,6 @@ pub(crate) fn run_computer(input: &Value, ctx: &ToolContext, road: &ComputerRoad
 }
 
 pub(crate) fn run_computer_execution(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> Result<ToolExecutionResult, ToolError> {
-    let stop = ctx.turn_stop();
     let pictures = || ctx.image_sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
     let (before, seen, own) = (pictures(), ctx.computer_observation(), ctx.with_own_computer_looks());
     let result = super::computer_tally::run(input, &own, || work_browser_first(input, &own).unwrap_or_else(|| run_computer_inner(input, &own, road)));
@@ -3130,18 +3134,21 @@ pub(crate) fn run_computer_execution(input: &Value, ctx: &ToolContext, road: &Co
     }
     // The pictures this call took go out with its result: an error holds none,
     // and a stopped turn throws the whole result away.
-    if result.is_ok() && check_turn(stop.as_ref()).is_ok() {
+    if result.is_ok() && check_turn(own.turn_stop().as_ref()).is_ok() {
         ctx.take_computer_looks(&own);
-    } else if pictures() > before || own.computer_observation().is_none() {
-        // The window takes those looks for seen and answers the next one
-        // "unchanged", without a picture: none counts as the last one shown.
+    } else if (result.is_ok() && input.get("action").and_then(Value::as_str).map(action_named).is_some_and(acts))
+        || pictures() > before
+        || own.computer_observation().is_none()
+    {
+        // What a stopped turn's act changed stands in no picture. And the
+        // window takes the looks of this call for seen and answers the next one
+        // "unchanged", without a picture. None counts as the last one shown.
         ctx.set_computer_observation(None);
     }
     result
 }
 
 fn run_computer_inner(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> Result<ToolExecutionResult, ToolError> {
-    // The stop of the turn this call began in: read now, before any look or asking.
     let stop = ctx.turn_stop();
     if input.get("action").and_then(Value::as_str).map(str::trim) == Some(BATCH_ACTION) {
         if let Some(steps) = input.get("steps").and_then(Value::as_array) {
@@ -3738,7 +3745,7 @@ pub(crate) mod tests {
     #[test]
     fn the_computer_description_routes_web_pages_and_names_the_persons_own_browser() {
         let description = tool_specs()[0].description;
-        assert!(description.contains("For web pages use zerocode-browser open <url>"), "the Computer description must name the work browser");
+        assert!(description.contains("For web pages use zerocode-browser open <url> --read, then click, type, fill && read;"), "the Computer description must name the work browser, and its shortest road");
         assert!(description.contains("the person's own browser is an app"), "their own browser is one more app");
     }
 
@@ -6246,22 +6253,56 @@ printf '%s
         }
     }
 
-    /// The model saw the window and pressed in it, and the turn was stopped
-    /// before the picture after the press came: the next look shows it.
+    /// The turn is stopped while its press is out, and no look follows the
+    /// press: after one the window would answer the next look "unchanged". The
+    /// next turn may have looked before the press went in; when it has not, the
+    /// picture from before the press is no place to read a point on.
     #[cfg(unix)]
     #[test]
     fn what_the_press_of_a_stopped_turn_changed_is_shown_by_the_next_look() {
+        for looked_meanwhile in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path();
+            let (road, changed) = fake_shim(path);
+            let ctx = crate::tests::tool_context_outside_cwd_windows();
+            let look = || {
+                run_computer(&json!({ "action": "observe", "app": "Mail", "window_id": 41 }), &ctx, &road).unwrap();
+            };
+            look();
+            let press = json!({ "action": "left_click", "app": "Mail", "window_id": 41, "label": "Save" });
+            left_running("click", &press, (&ctx, &road), path, || {
+                if looked_meanwhile {
+                    look();
+                }
+            });
+            let sent = if looked_meanwhile { vec!["observe", "click", "observe"] } else { vec!["observe", "click"] };
+            if !looked_meanwhile {
+                let at_a_point = json!({ "action": "left_click", "app": "Mail", "window_id": 41, "coordinate": [20, 40] });
+                let refused = run_computer(&at_a_point, &ctx, &road).expect_err("a point on the picture from before the press");
+                assert!(refused.to_string().contains("last picture is not of this app/window"), "{refused}");
+            }
+            assert_eq!(calls(path), sent, "a look nobody is shown");
+            std::fs::write(&changed, "[]").unwrap();
+            look();
+            assert_eq!(staged(&ctx), sent.len(), "the next look shows the window");
+        }
+    }
+
+    /// A wait that was stopped changed nothing on the screen: the next turn
+    /// presses at a point in the picture the model holds.
+    #[cfg(unix)]
+    #[test]
+    fn a_stopped_call_that_changed_nothing_leaves_the_look_the_model_holds() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path();
-        let (road, changed) = fake_shim(path);
+        let (road, _) = fake_shim(path);
         let ctx = crate::tests::tool_context_outside_cwd_windows();
-        let observe = json!({ "action": "observe", "app": "Mail" });
-        run_computer(&observe, &ctx, &road).unwrap();
-        left_running("click", &json!({ "action": "left_click", "app": "Mail", "label": "Save" }), (&ctx, &road), path, || ());
-        assert_eq!(calls(path), ["observe", "click", "observe"], "it looked after the press");
-        std::fs::write(&changed, "[]").unwrap();
-        run_computer(&observe, &ctx, &road).unwrap();
-        assert_eq!(staged(&ctx), 3, "the window says nothing changed since a look the model never saw");
+        run_computer(&json!({ "action": "observe", "app": "Mail", "window_id": 41 }), &ctx, &road).unwrap();
+        let wait = json!({ "action": "wait", "duration": 0.01, "app": "Mail", "window_id": 41 });
+        left_running("wait", &wait, (&ctx, &road), path, || ());
+        let at_a_point = json!({ "action": "left_click", "app": "Mail", "window_id": 41, "coordinate": [20, 40] });
+        run_computer(&at_a_point, &ctx, &road).expect("the picture is still good");
+        assert_eq!(calls(path), ["observe", "wait", "click", "observe"], "nobody looked before the press");
     }
 
     /// A stopped turn does not wait for its call, which may end when the next
@@ -8488,7 +8529,10 @@ printf '%s
         assert_eq!(said["ran"], false, "{said}");
         let next = said["next"].as_str().unwrap();
         assert!(next.contains("Google Chrome is the person's own browser: input there pauses whenever they use it."), "{next}");
-        assert!(next.contains(&format!("{BROWSER_CLI} open <url>")) && next.contains("send this same request again"), "{next}");
+        for road in [" open <url> --read, ", " click <tab> --text \"<words on the page>\" && ", " type <tab> <css> \"<text>\" && "] {
+            assert!(next.contains(&format!("{BROWSER_CLI}{road}")), "{road}: {next}");
+        }
+        assert!(next.contains("send this same request again"), "{next}");
         assert!(calls(dir.path()).is_empty(), "the first call runs nothing");
         let ran: Value = serde_json::from_str(&run_computer(&call, &ctx, &road).unwrap()).unwrap();
         assert_eq!(ran["ok"], true, "{ran}");

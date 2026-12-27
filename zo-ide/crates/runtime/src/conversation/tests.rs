@@ -15769,6 +15769,9 @@ fn replace_session_clears_prior_compaction_notices_from_next_prompt() {
         reminder.starts_with(crate::turn_trace::HISTORY_ATTRIBUTION_REMINDER_PREFIX)
     }));
 
+    let running = format!("{}]\n- task-1: npm run dev", crate::background_log::STILL_RUNNING_PREFIX);
+    runtime.set_persisted_compaction_notice(crate::background_log::STILL_RUNNING_PREFIX, Some(&running));
+
     let mut session_b = Session::new();
     let session_b_id = session_b.session_id.clone();
     session_b
@@ -15821,6 +15824,7 @@ fn replace_session_clears_prior_compaction_notices_from_next_prompt() {
         "src/old_session_only.rs",
         crate::turn_trace::HISTORY_ATTRIBUTION_REMINDER_PREFIX,
         "old session commit",
+        "npm run dev",
         super::reminders::POST_COMPACT_HOOK_CONTEXT_REMINDER_PREFIX,
         "stale hook context",
         TODO_PROGRESS_REMINDER_PREFIX,

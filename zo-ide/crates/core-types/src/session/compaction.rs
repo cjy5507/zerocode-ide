@@ -13,34 +13,33 @@ use super::SessionError;
 /// LAVA P1 replaces the old prose "summary of a summary" (which re-parsed and
 /// re-truncated the prior round's text every compaction, eroding identifiers
 /// over a long session) with this typed anchor. Each round folds in only the
-/// *new* delta; the accumulating sections (`concepts`/`files`/
-/// `errors_and_fixes`/`problem_solving`/`user_messages`) carry prior entries
-/// forward **verbatim** and merely append/dedup, so a fact captured in round 1
-/// is byte-identical in round 50. The snapshot sections (`intent`/
-/// `pending_tasks`/`current_work`) reflect the latest known state.
+/// *new* delta; the list sections carry prior entries forward **verbatim** and
+/// merely append what is new, so a fact captured in round 1 is byte-identical
+/// in round 50, unless its section outgrew the budget that lets the oldest
+/// entries go. `intent` keeps the first round's words, `current_work` the
+/// latest round's.
 ///
-/// All fields are plain values with no ordering significance beyond insertion;
-/// the eight fields mirror the eight sections of `COMPACTION_SYSTEM_PROMPT`.
+/// The order of a list says what a full budget drops first: its front. The
+/// eight fields mirror the eight sections of `COMPACTION_SYSTEM_PROMPT`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AnchorSummary {
-    /// Section 1 — Primary Request and Intent (stable; set once, refreshed only
-    /// when a later round supplies a non-empty value).
+    /// Section 1 — Primary Request and Intent (set once, by the first round that
+    /// names one).
     pub intent: String,
     /// Section 2 — Key Technical Concepts (union, deduplicated).
     pub concepts: Vec<String>,
-    /// Section 3 — Files and Code Sections (union; an entry naming a path seen
-    /// before supersedes the older entry for that path).
+    /// Section 3 — Files and Code Sections (union, deduplicated).
     pub files: Vec<String>,
     /// Section 4 — Errors and Fixes (append, deduplicated).
     pub errors_and_fixes: Vec<String>,
-    /// Section 5 — Problem Solving (append history).
+    /// Section 5 — Problem Solving (append, deduplicated).
     pub problem_solving: Vec<String>,
-    /// Section 6 — All User Messages (append; never dropped, so intent and
-    /// corrections survive every round).
+    /// Section 6 — All User Messages (append, deduplicated).
     pub user_messages: Vec<String>,
-    /// Section 7 — Pending Tasks (snapshot: replaced by the latest round's).
+    /// Section 7 — Pending Tasks (union; a task named again moves to the end, so
+    /// the ones no round names any more go first).
     pub pending_tasks: Vec<String>,
-    /// Section 8 — Current Work and Next Step (snapshot: replaced each round).
+    /// Section 8 — Current Work and Next Step (the latest round that names one).
     pub current_work: String,
     /// LAVA P1 — the Raw Vault seq spans this anchor's rounds sealed, one
     /// inclusive `(lo, hi)` per compaction round (accumulating, in round order).

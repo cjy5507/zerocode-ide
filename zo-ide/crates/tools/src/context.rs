@@ -387,12 +387,6 @@ pub struct ToolContext {
     /// Active turn's tool cancel signal so blocking tool calls like `Advisor`
     /// abort immediately when the user cancels the turn.
     tool_cancel: Arc<Mutex<Option<runtime::ToolCancelSignal>>>,
-    /// Where this context's own client for a model was built to send, when
-    /// the one who built it said so: a helper's executor does, of the model
-    /// the helper runs on ([`Self::hold_active_model_home`]). The foreground
-    /// session leaves it empty — what its clients were built by is the
-    /// process's record ([`runtime::model_home::held`]).
-    pub active_model_home: Arc<Mutex<Option<(String, runtime::model_home::ModelHome)>>>,
     /// `true` when [`Self::active_model`] was chosen explicitly *for this
     /// agent* — i.e. a sub-agent spawned with a concrete `model` field rather
     /// than a Smart route (see `agent_tools::runtime::subagent_model_pinned`).
@@ -731,10 +725,12 @@ impl ToolContext {
         self.computer.observation.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
-    /// This context with a copy of the model's looks. What a call sees goes
-    /// there, and is the model's once [`Self::take_computer_looks`] has it.
+    /// This context with a copy of the model's looks, for one call. What it
+    /// sees goes there, and is the model's once [`Self::take_computer_looks`]
+    /// has it. It keeps the stop of its turn when the next one brings its own.
     pub(crate) fn with_own_computer_looks(&self) -> Self {
         let mut own = self.clone();
+        own.turn_stop = Arc::new(Mutex::new(self.turn_stop()));
         own.computer = Arc::new(ComputerSight {
             frame: Mutex::new(self.computer_frame()),
             observation: Mutex::new(self.computer_observation()),
@@ -775,7 +771,6 @@ impl ToolContext {
             advisor_max_calls_per_turn: Arc::new(Mutex::new(None)),
             advisor_batch: Arc::default(),
             tool_cancel: Arc::new(Mutex::new(None)),
-            active_model_home: Arc::new(Mutex::new(None)),
             active_model_pinned: Arc::new(Mutex::new(false)),
             session_id: Arc::new(Mutex::new(None)),
             agent_registry: Arc::new(Mutex::new(None)),
@@ -1047,35 +1042,6 @@ impl ToolContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             (!model.trim().is_empty()).then(|| model.trim().to_string());
-    }
-
-    /// Say where this context's own client for `model` was built to send (see
-    /// the field doc on [`Self::active_model_home`]). Blank input clears it.
-    pub fn hold_active_model_home(&self, model: &str, home: runtime::model_home::ModelHome) {
-        *self
-            .active_model_home
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            (!model.trim().is_empty()).then(|| (model.trim().to_string(), home));
-    }
-
-    /// Where the requests of the session this context belongs to go, for the
-    /// model it is running on now: what this context was told of its own
-    /// client when that is of this model (a helper), else what the process's
-    /// session holds or the catalog says (`crate::model_home::of_the_session`).
-    /// `None` without an active model.
-    #[must_use]
-    pub fn active_model_home(&self) -> Option<runtime::model_home::ModelHome> {
-        let model = self.active_model()?;
-        let own = self
-            .active_model_home
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        Some(match own {
-            Some((of, home)) if of == model => home,
-            _ => crate::model_home::of_the_session(&model),
-        })
     }
 
     /// Record whether this agent's active model was chosen explicitly for it
@@ -1468,6 +1434,13 @@ impl ToolContext {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .skill_effort
+    }
+
+    /// What a fold tells the model of this context again: the commands it left
+    /// running in the background. `None` where none runs.
+    #[must_use]
+    pub fn background_commands(&self) -> Option<String> {
+        self.tasks.still_running(self.session_id().as_deref())
     }
 
     /// A new user turn needs fresh design reading, including in headless sessions.

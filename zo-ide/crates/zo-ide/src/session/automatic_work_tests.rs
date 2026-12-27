@@ -67,7 +67,6 @@ impl World {
             ("ZO_DISABLE_KEYCHAIN", "1".into()),
             ("ZO_DISABLE_EXTERNAL_CREDENTIALS", "1".into()),
             ("ZO_DISABLE_MODEL_DISCOVERY", "1".into()),
-            ("ZO_TOOL_DIGEST", "off".into()),
             ("ZO_BASH_TIMEOUT_MS", "5000".into()),
         ];
         let mut keys: BTreeSet<OsString> = std::env::vars_os().map(|(key, _)| key)

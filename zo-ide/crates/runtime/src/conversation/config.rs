@@ -1286,6 +1286,7 @@ where
             crate::turn_trace::HISTORY_ATTRIBUTION_REMINDER_PREFIX,
             None,
         );
+        self.replace_transient_system_reminder_by_prefix(crate::background_log::STILL_RUNNING_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(
             super::reminders::POST_COMPACT_HOOK_CONTEXT_REMINDER_PREFIX,
             None,

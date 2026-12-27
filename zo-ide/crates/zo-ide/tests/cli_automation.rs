@@ -386,6 +386,49 @@ async fn a_conversation_taken_up_on_another_day_hears_the_date_and_the_changed_r
     }
 }
 
+/// An output over the cap reaches the model as its head and its end, with no
+/// request to another model. Up to 1.1.248 a small one picked its lines: a
+/// conversation from then goes on with what it kept, and settings that still
+/// name the switch open.
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn a_long_output_asks_no_other_model_and_one_shortened_before_stays_as_it_was() {
+    const SHORTENED: &str = concat!(
+        "[bash] exit: exit_code:101\n",
+        "[digest] claude-haiku-4-5 read 468 lines (30716 chars) of bash output and kept 1 verbatim; ⋯ marks omitted runs.\n",
+        "⋯\nerror[E0308]: mismatched types\n",
+        "[full output preserved — call retrieve_tool_output {\"sha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}; ",
+        "window large outputs with offset/limit (offset: the first line, counted from 1)]",
+    );
+    let f = Fixture::new();
+    fs::write(f.home.join("settings.json"), json!({"toolDigest": "on"}).to_string()).unwrap();
+    let path = f.seed("old", "build it");
+    let mut session = Session::load_from_path(&path).unwrap();
+    let call = ContentBlock::ToolUse { id: "toolu_old".into(), name: "bash".into(), input: json!({"command": "cargo build"}).to_string() };
+    session.push_message(ConversationMessage::assistant(vec![call])).unwrap();
+    session.push_message(ConversationMessage::tool_result("toolu_old", "bash", SHORTENED, false)).unwrap();
+    session.save_to_path(&path).unwrap();
+    drop(session); // the file is free for zo only then
+
+    let service = ScriptedAnthropicService::tool_calls(&[("Bash", json!({"command": "seq 1 20000"}))], "fixture answer").await.unwrap();
+    let args = ["--plain", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access", "--resume", "old", "count"];
+    success(&f.run(&args, "", Some(&service)).await);
+
+    let requests = service.request_bodies().await;
+    assert_eq!(requests.len(), 2, "the question, and the result of its one call");
+    let request: Value = serde_json::from_str(&requests[1]).unwrap();
+    let results: Vec<String> = request["messages"].as_array().unwrap().iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| block["content"].as_array().unwrap().iter().filter_map(|part| part["text"].as_str()).collect())
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results[0], SHORTENED);
+    for shown in ["\n1\n2\n3\n", "[output cut in the middle: 108894 bytes in all; whole output: ", "\n19999\n20000"] {
+        assert!(results[1].contains(shown), "{shown:?} in {}", results[1]);
+    }
+}
+
 /// `cat log | zo -p`: a pipe with no prompt beside it is one prompt, however
 /// many lines it has and whatever its first line opens with. One line that is
 /// a slash command is run; a script that opens with one, or that refuses a

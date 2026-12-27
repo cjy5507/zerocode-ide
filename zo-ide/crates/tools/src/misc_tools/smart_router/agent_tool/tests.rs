@@ -864,7 +864,7 @@ fn jev_against_the_frontier_on_the_golden() {
     // Arm two: the frontier model, one item per request, on zo's own road.
     let frontier = frontier_model.as_deref().map(|frontier_model| {
     let client = std::sync::Arc::new(
-        crate::misc_tools::agent_tools::build_provider_client_for_agent(frontier_model)
+        crate::misc_tools::agent_tools::build_provider_client_for_agent(frontier_model, false)
             .unwrap_or_else(|why| panic!("no provider client for {frontier_model}: {why}")),
     );
     let frontier_readings: Vec<Reading> = items
