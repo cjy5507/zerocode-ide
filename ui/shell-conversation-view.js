@@ -4896,12 +4896,16 @@ function noticePaneReview(term) {
   scheduleAgentPaint(["cards"]);
 }
 
+/* What zo leaves where a result stood once it takes it out of a long conversation (its
+ * `MICROCOMPACT_PLACEHOLDER`): how the step ended went with it. */
+const CLEARED_RESULT = "[Old tool result content cleared]";
+
 /* The turn's test line, from its own steps the list already holds: the last finished shell step that ran
  * tests. A count only when the output says one; without, the step's own outcome and its command. */
 function answerTestLine(list, answer) {
   // A shell step by the core's own word for its tool (`stepKindOf`), not by a list of vendor names.
   const step = answerTurns(list, answer).findLast((turn) => turn.role === "tool" && turn.output !== undefined
-    && stepLook(stepKindOf(turn, list.__run)).family === "shell"
+    && turn.output !== CLEARED_RESULT && stepLook(stepKindOf(turn, list.__run)).family === "shell"
     && TEST_COMMAND.test(toolWords(turn).input ?? ""));
   if (!step) return null;
   const command = String(toolWords(step).input ?? "").split("\n", 1)[0].trim();

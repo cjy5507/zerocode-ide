@@ -2590,6 +2590,31 @@ fn zo_redirected(printed: &str) -> Option<String> {
     Some(format!("{note}\n{said}"))
 }
 
+/// Whether zo's record of a command says it did not end well. Zo keeps
+/// `is_error` for a call that was refused or broke, and says how a command
+/// ended in a word of its own: `returnCodeInterpretation` in the envelope, or
+/// `exit: …` on the first line of a result it cut. A command that returned
+/// zero carries neither.
+fn zo_command_failed(part: &serde_json::Value) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Ending {
+        #[serde(rename = "returnCodeInterpretation")]
+        word: Option<String>,
+    }
+    let text = |key: &str| part.get(key).and_then(serde_json::Value::as_str);
+    let (Some("bash"), Some(kept)) = (text("tool_name"), text("output")) else {
+        return false;
+    };
+    if let Some(cut) = kept.strip_prefix("[bash] ") {
+        let notes = cut.lines().next().unwrap_or_default();
+        return notes.split(" · ").any(|note| note.starts_with("exit: "));
+    }
+    serde_json::Deserializer::from_str(kept)
+        .into_iter::<Ending>()
+        .next()
+        .is_some_and(|ending| ending.is_ok_and(|ending| ending.word.is_some()))
+}
+
 pub(crate) fn tool_result_turn(
     part: &serde_json::Value,
     at_ms: Option<i64>,
@@ -2608,11 +2633,13 @@ pub(crate) fn tool_result_turn(
         }
         _ => String::new(),
     };
+    let mut tool = transcript_tool(part, true, detail);
+    tool.is_error |= zo_command_failed(part);
     TranscriptTurn {
         role: "tool_result".into(),
         text: detail.kept(&text),
         at_ms,
-        tool: Some(transcript_tool(part, true, detail)),
+        tool: Some(tool),
         images: images_in(output),
         api_error: None,
     }
@@ -4286,6 +4313,56 @@ mod tests {
         assert!(result.is_error);
         assert_eq!(turns[1].text, "first\nsecond\nexit code 1");
         assert_eq!(turns[2].tool.as_ref().expect("zo result").call_id, "call-b");
+    }
+
+    /// zo writes `is_error: false` for a command that ran and failed. The page
+    /// says 「✓ 테스트 성공」 by that word, so the ending is read where zo says it.
+    #[test]
+    fn a_zo_command_that_did_not_end_well_is_a_failed_step() {
+        let failed = |tool: &str, output: &str| {
+            let kept = serde_json::json!({"type":"message","message":{"role":"tool","blocks":[{
+                "type":"tool_result","tool_use_id":"call-b","tool_name":tool,"output":output,"is_error":false
+            }]}});
+            turns_in(&kept.to_string())[0]
+                .tool
+                .as_ref()
+                .unwrap()
+                .is_error
+        };
+        let ended = |stdout: &str, word: Option<&str>| {
+            serde_json::json!({"stdout":stdout,"stderr":"","interrupted":false,"returnCodeInterpretation":word})
+                .to_string()
+        };
+        assert!(!failed("bash", &ended("all green", None)));
+        for word in ["exit_code:101", "timeout", "signal", "cancelled"] {
+            assert!(failed("bash", &ended("", Some(word))), "{word}");
+        }
+        assert!(failed(
+            "bash",
+            &format!("{}\n\nnote", ended("", Some("exit_code:1")))
+        ));
+
+        let log = "/tmp/whole.log";
+        assert!(failed(
+            "bash",
+            &format!("[bash] exit: exit_code:101 · whole output: {log}\n1 failed")
+        ));
+        assert!(failed(
+            "bash",
+            &format!("[bash] whole output: {log} · exit: timeout\n")
+        ));
+        assert!(!failed(
+            "bash",
+            &format!("[bash] whole output: {log}\n[bash] exit: exit_code:1")
+        ));
+
+        // What a command printed is not how it ended, and another tool's words are its own.
+        assert!(!failed(
+            "bash",
+            &ended(&ended("", Some("exit_code:1")), None)
+        ));
+        assert!(!failed("bash", "[Old tool result content cleared]"));
+        assert!(!failed("read_file", &ended("", Some("exit_code:1"))));
     }
 
     /// zo keeps a result as the JSON its model reads. The page draws what the

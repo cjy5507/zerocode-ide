@@ -434,6 +434,7 @@ export async function testConversationReviewTests(browser, origin, ok) {
     }
     ok("A turn without a test command has no test line", await line("ls -la", "total 0") === null);
     ok("A test step whose result never came says nothing", await line("cargo test", undefined) === null);
+    ok("A test step whose result zo took out says nothing", await line("cargo test", "[Old tool result content cleared]") === null);
     ok("Review test lines raise no page errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 }
