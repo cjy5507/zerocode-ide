@@ -947,8 +947,9 @@ mod tests {
                 .unwrap_or_default()
         }
 
+        /// A loaded machine may take seconds to start the script that writes it.
         fn written_number(path: &Path) -> i32 {
-            for _ in 0..300 {
+            for _ in 0..3_000 {
                 if let Ok(text) = fs::read_to_string(path)
                     && let Ok(number) = text.trim().parse()
                 {
@@ -1301,8 +1302,7 @@ wait"#
             let zo = fake_zo(dir.path(), "zo-stopped", &body);
             let parent = dir.path().join("parent");
             let stop = AtomicBool::new(false);
-            let started = Instant::now();
-            let outcome = thread::scope(|scope| {
+            let (outcome, took) = thread::scope(|scope| {
                 let turn = scope.spawn(|| {
                     run_endpoint_bot_turn(
                         &EndpointTurn {
@@ -1320,15 +1320,12 @@ wait"#
                 });
                 // The turn is up and has said its half before the press.
                 written_number(&child_file);
+                let pressed = Instant::now();
                 stop.store(true, Ordering::Release);
-                turn.join().expect("the turn's thread")
+                (turn.join().expect("the turn's thread"), pressed.elapsed())
             });
             assert_eq!(outcome, Err(EndpointRunError::Cancelled));
-            assert!(
-                started.elapsed() < Duration::from_secs(30),
-                "{:?}",
-                started.elapsed()
-            );
+            assert!(took < Duration::from_secs(30), "{took:?}");
             let leader = written_number(&leader_file);
             let child = written_number(&child_file);
             assert!(
