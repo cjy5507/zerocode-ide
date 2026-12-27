@@ -11907,20 +11907,8 @@ async fn dispatch_browser_command(
                     return refused_unsent(dispatched, format!("zerocode-browser: {why}\n"));
                 }
             };
-            let answered = if read.full {
-                cmd::browser::automate_read_with_cap(
-                    app,
-                    &state,
-                    &read.label,
-                    read.selector.as_deref(),
-                    cmd::browser::BROWSER_READ_FULL_CAP,
-                )
-                .await
-            } else {
-                cmd::browser::automate_read(app, &state, &read.label, read.selector.as_deref())
-                    .await
-            };
-            match answered {
+            let selector = read.selector.as_deref();
+            match cmd::browser::automate_read(app, &state, &read.label, selector, read.full).await {
                 Ok(report) => {
                     let (mut fields, mut aside) = (String::new(), String::new());
                     // A page read whole is the raw inbox's input (t-43992):
@@ -11932,6 +11920,7 @@ async fn dispatch_browser_command(
                             cmd::browser::form::read_aside(app, &state, &read.label, &report.text)
                                 .await;
                     }
+                    cmd::browser::note_given(&read.label, &report.seen);
                     page_said(&read.label, read_words(report, &fields) + &aside)
                 }
                 Err(refusal) => executor_refused(dispatched, refusal),

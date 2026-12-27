@@ -41,9 +41,10 @@ const TYPE_BODY = DOOR.match(/const TYPE_BODY: &str = r#"([\s\S]*?)"#;/)[1];
 // names are put in from the same source, and its doubled braces undone.
 const READ_FORMAT = DOOR.match(/async fn read_pane_with_cap\([\s\S]*?r#"([\s\S]*?)"#/)[1];
 const readBody = (cap) => READ_FORMAT
-  .replace(/(?<!\{)\{([A-Za-z_]\w*)\}(?!\})/g, (_, name) => String(name === "cap" ? cap : rustNumber(DOOR, name)))
+  .replace(/(?<!\{)\{([A-Za-z_]\w*)\}(?!\})/g, (put, name) => name === "BROWSER_OBSERVE_HELPERS" ? put : String(name === "cap" ? cap : rustNumber(DOOR, name)))
   .replaceAll("{{", "{")
-  .replaceAll("}}", "}");
+  .replaceAll("}}", "}")
+  .replace("{BROWSER_OBSERVE_HELPERS}", () => OBSERVE_HELPERS);
 const JEV = await readFile(resolve(UI, "../crates/zerocode-core/src/jev.rs"), "utf8");
 
 /* Exactly `automation_script`'s shape (browser.rs): helpers, the request, the
@@ -4996,6 +4997,40 @@ await test("read --full answers a long page's front, marked cut, within every ca
     }
     return JSON.stringify(seen);
   } finally { await long.close(); }
+});
+
+/* A read behind an act asks again while it finds the page its agent read before
+ * it: two readings are of the same one by its document and all its words, those
+ * past the cut too, whatever part of it was asked for; and not by the title and
+ * address a page may change first, nor by the pictures that come in late. */
+await test("two_readings_of_a_page_are_the_same_only_by_its_document_and_all_its_words", async () => {
+  const listed = await browser.newPage();
+  try {
+    const cap = rustNumber(DOOR, "BROWSER_READ_CAP");
+    const read = async (selector = null) => (await evalJson(listed, script({ selector }, readBody(cap)))).value;
+    const body = `<!doctype html><title>volcano</title><ul id="hits"><li>one</li></ul><img alt=""><p id="tail">${"words ".repeat(cap / 4)}</p>`;
+    await listed.route("**/*", (route) => route.fulfill({ contentType: "text/html", body }));
+    await listed.goto("https://list.example/search?q=volcano");
+    const first = await read();
+    assert(first.truncated && first.seen, "a long page, cut", first.seen);
+    assert((await read()).seen === first.seen, "the same page reads as another");
+    const part = await read("#hits");
+    assert(part.text === "one" && part.seen === first.seen, "a part of the same page reads as another page", part);
+    await listed.evaluate(() => { document.title = "earthquake"; history.pushState(null, "", "?q=earthquake"); document.querySelector("img").alt = "a crater"; });
+    const named = await read();
+    assert(named.title === "earthquake" && named.seen === first.seen, "a new title or picture over the former words is told as new words", named);
+    await listed.evaluate(() => { document.getElementById("tail").append("the end"); });
+    const longer = await read();
+    assert(longer.text === first.text && longer.seen !== first.seen, "a change past the cut is not seen", longer.seen);
+    await listed.reload();
+    const anew = await read();
+    assert(anew.text === first.text && anew.seen !== first.seen, "another document with the same words reads as the former one", anew.seen);
+    // A page may call something of its own `performance`: it is read as ever, and compared with nothing.
+    await listed.evaluate(() => { window.performance = { q1: 12 }; });
+    const own = await read();
+    assert(own.text === first.text && own.seen === "", "a page with a `performance` of its own", own.seen);
+    return first.seen;
+  } finally { await listed.close(); }
 });
 
 await browser.close();
