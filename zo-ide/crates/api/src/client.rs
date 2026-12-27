@@ -5,7 +5,7 @@ use crate::providers::anthropic::{self, AnthropicClient, AnthropicRetryNotice, A
 use crate::providers::chatgpt_backend::{self, ChatGptBackendClient};
 use crate::providers::antigravity::Antigravity;
 use crate::providers::openai_compat::{self, OpenAiCompatClient, OpenAiCompatConfig};
-use crate::providers::{self, EXPERIMENTAL_PROVIDERS_ENV, ProviderKind};
+use crate::providers::{self, ProviderKind};
 use crate::sync_bridge::run_blocking;
 use crate::types::{MessageRequest, MessageResponse, StreamEvent};
 use core_types::OpenAiOAuthTokens;
@@ -34,16 +34,6 @@ impl AuthRoute {
             Self::OAuth => "oauth",
             Self::ApiKey => "api-key",
         }
-    }
-}
-
-fn provider_name(provider_kind: ProviderKind) -> &'static str {
-    match provider_kind {
-        ProviderKind::Anthropic => "Anthropic",
-        ProviderKind::Xai => "xAI",
-        ProviderKind::OpenAi => "OpenAI",
-        ProviderKind::Google => "Google",
-        ProviderKind::Ollama => "Ollama",
     }
 }
 
@@ -159,10 +149,7 @@ impl ProviderClient {
                 providers::explicit_non_claude_provider_kind(&resolved_model)
             {
                 if !providers::provider_enabled(provider_kind) {
-                    return Err(ApiError::unsupported_provider(
-                        provider_name(provider_kind),
-                        EXPERIMENTAL_PROVIDERS_ENV,
-                    ));
+                    return Err(ApiError::UnsupportedProvider(provider_kind));
                 }
             }
         }
@@ -235,10 +222,7 @@ impl ProviderClient {
         anthropic_auth: Option<AuthSource>,
     ) -> Result<Self, ApiError> {
         if auth_route == AuthRoute::Auto && !providers::provider_enabled(provider_kind) {
-            return Err(ApiError::unsupported_provider(
-                provider_name(provider_kind),
-                EXPERIMENTAL_PROVIDERS_ENV,
-            ));
+            return Err(ApiError::UnsupportedProvider(provider_kind));
         }
 
         match provider_kind {
@@ -1121,6 +1105,49 @@ mod tests {
         .map(|key| EnvVarGuard::set(key, None))
         .collect();
         assert!(!non_claude_adapters_enabled());
+    }
+
+    /// What the refusal tells a person to set is what the check in front of the client asks for.
+    #[test]
+    fn a_provider_that_is_not_set_up_names_what_sets_it_up() {
+        let _lock = crate::test_env_lock();
+        let _isolation = crate::test_env::CredentialEnvIsolation::empty();
+        crate::managed_account::clear();
+        let _own_logins_only = EnvVarGuard::set(crate::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, Some("1"));
+        let _nothing: Vec<EnvVarGuard> = [
+            EXPERIMENTAL_PROVIDERS_ENV,
+            "CODEX_HOME",
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "GOOGLE_API_KEY",
+            "GOOGLE_BASE_URL",
+            "GOOGLE_ACCESS_TOKEN",
+            "XAI_API_KEY",
+            "XAI_BASE_URL",
+            "OLLAMA_API_KEY",
+            "OLLAMA_BASE_URL",
+        ]
+        .into_iter()
+        .map(|key| EnvVarGuard::set(key, None))
+        .collect();
+        let named: [(ProviderKind, &str, &[&str]); 4] = [
+            (ProviderKind::OpenAi, crate::sign_in::CHATGPT.road, &["OPENAI_API_KEY", "OPENAI_BASE_URL"]),
+            (ProviderKind::Google, crate::sign_in::GEMINI.road, &["GOOGLE_API_KEY", "GOOGLE_BASE_URL"]),
+            (ProviderKind::Xai, "", &["XAI_API_KEY", "XAI_BASE_URL"]),
+            (ProviderKind::Ollama, "", &["OLLAMA_BASE_URL"]),
+        ];
+        for (provider, login, settings) in named {
+            let open = || super::ProviderClient::from_provider_kind_with_auth_route(provider, super::AuthRoute::Auto);
+            let said = open().expect_err("nothing opens it here").to_string();
+            assert!(said.contains(login), "{said}");
+            assert_eq!(said.contains(EXPERIMENTAL_PROVIDERS_ENV), provider == ProviderKind::Xai, "{said}");
+            for &setting in settings {
+                assert!(said.contains(setting), "{said}");
+                // Any word is a key here, and a server on this machine asks for none.
+                let _set = EnvVarGuard::set(setting, Some("http://127.0.0.1:9/v1"));
+                assert!(open().is_ok(), "{provider}: the refusal names {setting}, which does not open it");
+            }
+        }
     }
 
     #[test]

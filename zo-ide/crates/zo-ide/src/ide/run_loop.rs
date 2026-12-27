@@ -1211,7 +1211,7 @@ fn handle_slash<W: Write>(
                         channel.publish_status(&session.status(), &session.cwd);
                     }
                 }
-                Err(error) => note(renderer, &format!("model 교체 실패: {error}")),
+                Err(error) => note_error(renderer, &format!("model 교체 실패: {error}")),
             }
             SlashOutcome::Continue
         }

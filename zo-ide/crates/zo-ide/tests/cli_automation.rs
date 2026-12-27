@@ -444,6 +444,8 @@ async fn a_pipe_with_no_prompt_beside_it_is_one_prompt() {
 
     let command = f.run(OPTIONS, "/model\n", Some(&service)).await; success(&command);
     assert!(String::from_utf8_lossy(&command.stdout).contains("바꾸려면 /model"), "{}", diagnostic(&command));
+    let refused = f.run(OPTIONS, "/model gpt-5.5\n", Some(&service)).await; success(&refused);
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("Sign in to ChatGPT"), "{}", diagnostic(&refused));
     failed(&f.run(OPTIONS, "/model claude-sonnet-4-6\na question\n", Some(&service)).await, "--stdin-lines");
     failed(&f.run(OPTIONS, "a question\nn\n", Some(&service)).await, "--stdin-lines");
     success(&f.run(OPTIONS, "\n", Some(&service)).await);

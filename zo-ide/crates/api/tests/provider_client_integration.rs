@@ -51,13 +51,10 @@ fn provider_client_rejects_non_claude_models_when_adapter_gate_is_off() {
     let error = ProviderClient::from_model("grok-3")
         .expect_err("grok should be blocked without the adapter gate");
 
-    match error {
-        ApiError::UnsupportedProvider { provider, gate_env } => {
-            assert_eq!(provider, "xAI");
-            assert_eq!(gate_env, EXPERIMENTAL_PROVIDERS_ENV);
-        }
-        other => panic!("expected unsupported provider error, got {other:?}"),
-    }
+    assert!(
+        matches!(error, ApiError::UnsupportedProvider(ProviderKind::Xai)),
+        "expected xAI not to be set up, got {error:?}"
+    );
 }
 
 #[test]
