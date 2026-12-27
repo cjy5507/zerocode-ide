@@ -127,8 +127,7 @@ fn recovery_reminders_avoid_visible_continue_framing() {
 fn tool_repetition_count_reaches_threshold_on_repeat() {
     let mut counts_map = std::collections::HashMap::new();
     let fp = fingerprint_tool_call("read_file", "{\"path\":\"a.rs\"}");
-    // The advisory fires on the exact threshold count, then keeps climbing
-    // (so the caller's `== THRESHOLD` check nudges once, not every repeat).
+    // The count goes on past the threshold its readers ask for.
     let counts: Vec<usize> = (0..4)
         .map(|_| record_tool_fingerprint(&mut counts_map, fp))
         .collect();
@@ -10785,8 +10784,8 @@ fn microcompact_thrash_streak_promotes_to_full_compaction() {
         "a streak without a repeated tool call must not force a full compaction",
     );
 
-    // Simulate the re-read signal: the same call repeated to the advisory
-    // threshold. Below the streak threshold it is still inert…
+    // Simulate the re-read signal: the same call repeated to the threshold.
+    // Below the streak threshold it is still inert…
     let fp = fingerprint_tool_call("read_file", "{\"path\":\"x.rs\"}");
     for _ in 0..TOOL_REPETITION_THRESHOLD {
         record_tool_fingerprint(&mut runtime.tool_fingerprint_counts, fp);

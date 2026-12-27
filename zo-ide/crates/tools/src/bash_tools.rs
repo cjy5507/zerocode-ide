@@ -23,7 +23,7 @@ pub(crate) struct ReplInput {
     /// Python, said or not; any other is refused with the way to `Bash`.
     pub language: Option<String>,
     pub timeout_ms: Option<u64>,
-    /// Discard the session's persistent kernel (and every variable in it) and
+    /// Discard the conversation's persistent kernel (and every variable in it) and
     /// start fresh before running `code`.
     pub reset: Option<bool>,
 }

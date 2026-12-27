@@ -2122,9 +2122,9 @@ where
         // Behind them all: the turn's first step is read on the model it runs on.
         self.begin_step_effort_turn(is_continuation);
         // NOTE: `consecutive_microcompacts` is intentionally NOT reset here — it
-        // is a cross-turn thrash signal (per its field doc) that must survive
-        // turn boundaries so a re-read loop spanning turns can still trip the
-        // microcompact thrash-escape.
+        // is a cross-turn thrash signal (per its field doc). The call that was
+        // made again and again, which the thrash-escape asks for as well, has to
+        // fall in one turn.
         Ok(turn_start_output_tokens)
     }
 
@@ -2209,7 +2209,7 @@ where
         }
         // Baseline for this turn's output-token delta (see `TurnSummary.turn_output_tokens`).
         // `loop_count > 0` marks a Stop-hook followup leg (auto-continuation): it
-        // preserves the cross-turn re-read tally.
+        // keeps what belongs to the person's turn.
         let turn_start_output_tokens = self.begin_turn_once(user_input, loop_count > 0)?;
         // Input-side baseline for the third cost breaker; captured here (after
         // `begin_turn_once`, which makes no provider call) so both token
@@ -2237,10 +2237,8 @@ where
             if going_round::goes_round(&rounds) {
                 // Nobody watches it, so the loop ends here. Report it like every
                 // other non-convergent stop: reporting `None` here made the
-                // host read a turn the harness had to kill as a clean one, so
-                // `clear_turn_failure()` wiped the escalation ladder and grind
-                // streak that this exact pattern should be feeding — and the
-                // transcript was left ending on tool results with no closing
+                // host read a turn the harness had to kill as a clean one, and
+                // the transcript was left ending on tool results with no closing
                 // assistant message.
                 let error = RuntimeError::new(WENT_ROUND);
                 self.record_turn_failed(iterations, &error);

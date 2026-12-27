@@ -322,8 +322,7 @@ pub enum BudgetExhausted {
     ///
     /// This stop used to report `None` — indistinguishable from a clean end —
     /// so a host reading the summary treated a loop the harness had to kill as a
-    /// converged turn, and reset the very escalation state the pattern should
-    /// have been feeding.
+    /// converged turn.
     ToolRepetition,
 }
 
