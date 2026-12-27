@@ -354,6 +354,10 @@ await test("what an act set off is told by when it was asked for and when it cam
     const shows = async (body) => { await bare.goto(`data:text/html,${encodeURIComponent(`<!doctype html><title>One moment</title>${body}`)}`); return !(await facts(bare)).bare; };
     assert(!(await shows("")) && !(await shows('<h1></h1><p hidden>wait</p><iframe style="visibility:hidden"></iframe>')), "an empty page was taken for one that has come");
     assert(await shows("<p>a</p>") && await shows('<svg width="9" height="9"></svg>'), "a page that shows something was waited for");
+    // Between a page's headers and its first byte its document has no root at all.
+    await bare.evaluate(() => document.documentElement.remove());
+    const rootless = await facts(bare);
+    assert(rootless?.bare === true, "a page whose first byte is still to come was taken for one that has come", rootless);
   } finally { await bare.close(); }
   // A document stands still from when its watch began, however late the clock is read again.
   const ticking = await browser.newPage();
