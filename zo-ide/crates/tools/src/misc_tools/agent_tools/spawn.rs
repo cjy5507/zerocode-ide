@@ -1693,7 +1693,7 @@ fn agent_result_or_diagnostic(
 /// it off — the partial work worth surfacing to the parent.
 ///
 /// On a budget-exhausted turn the runtime deterministically appends its
-/// synthetic `[budget] …` closer as the LAST assistant message (every budget
+/// synthetic closer as the LAST assistant message (every budget
 /// arm pushes it, and a failed push errors the turn out of the budget path
 /// entirely), so `final_assistant_text` would return that notice — duplicating
 /// the banner [`agent_budget_exhausted_result`] already prepends and hiding the
@@ -2110,7 +2110,7 @@ mod tests {
     }
 
     /// Pure: the partial-work extractor must skip the runtime's synthetic
-    /// trailing `[budget] …` closer (always the LAST assistant message on a
+    /// trailing closer (always the LAST assistant message on a
     /// budget-exhausted turn) and return the last REAL narration — feeding
     /// `final_assistant_text` here would surface the closer itself, duplicating
     /// the banner and hiding the work. A tool-use-only remainder yields the

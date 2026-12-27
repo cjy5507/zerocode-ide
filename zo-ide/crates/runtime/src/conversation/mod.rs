@@ -2249,10 +2249,8 @@ where
                     &mut assistant_messages,
                 )
                 .map_err(RuntimeError::new)?;
-                eprintln!(
-                    "[zo] {}",
-                    budget_exhausted_notice(BudgetExhausted::ToolRepetition, iterations)
-                );
+                // This notice carries the `[zo]` mark itself.
+                eprintln!("{}", budget_exhausted_notice(BudgetExhausted::ToolRepetition, iterations));
                 break;
             }
             iterations += 1;
