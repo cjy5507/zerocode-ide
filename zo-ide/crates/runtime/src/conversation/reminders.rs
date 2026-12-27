@@ -7,7 +7,6 @@
 
 use crate::todo_progress::PLAN_WRITING_TOOLS;
 
-use super::verify_treadmill::VERIFY_TREADMILL_REMINDER_PREFIX;
 use super::{ApiClient, ConversationRuntime, ToolExecutor, EMPTY_STREAM_RETRY_REMINDER_PREFIX};
 
 /// How many trailing messages [`ConversationRuntime::absorb_wire_reminders_into_session`]
@@ -50,7 +49,7 @@ pub(super) const USER_PROMPT_HOOK_CONTEXT_MAX_CHARS: usize = 4096;
 pub(super) const USER_PROMPT_HOOK_CONTEXT_TRUNCATED_MARKER: &str = "[truncated]";
 
 /// Prefix marking the transient reminder installed on the turn that FOLLOWS a
-/// harness budget/treadmill closer. Set-or-cleared on every public turn entry
+/// harness budget closer. Set-or-cleared on every public turn entry
 /// ([`ConversationRuntime::install_turn_budget_continuation_reminder`]) so it
 /// appears exactly once, on the turn that can act on it, and never accumulates.
 pub(super) const TURN_BUDGET_CONTINUATION_REMINDER_PREFIX: &str = "[zo:turn-budget-continuation]";
@@ -598,7 +597,7 @@ where
     /// Install (or clear) the post-budget continuation reminder.
     ///
     /// Set-or-clear on every PUBLIC turn entry: it rides the turn that follows a
-    /// harness budget/treadmill closer and is dropped on every other turn.
+    /// harness budget closer and is dropped on every other turn.
     /// Consumes the pending flag, so one closer arms one reminder — a session
     /// that hits the budget once does not carry the notice forever.
     ///
@@ -637,10 +636,6 @@ where
             super::budget_wrap_up::BUDGET_WRAP_UP_REMINDER_PREFIX,
             None,
         );
-        // The verification-treadmill advisory is turn-scoped like the others: the
-        // counter resets each turn, so a stale advisory from a prior turn must not
-        // linger into one that never treadmills.
-        self.replace_transient_system_reminder_by_prefix(VERIFY_TREADMILL_REMINDER_PREFIX, None);
         // A skill's effort ends with its turn, and so does the line that says it.
         self.replace_transient_system_reminder_by_prefix(super::step_effort::SKILL_EFFORT_PREFIX, None);
     }

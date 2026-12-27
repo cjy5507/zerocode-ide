@@ -127,7 +127,7 @@ impl Invocation {
     pub fn record(&mut self, summary: &runtime::TurnSummary) -> Result<(), String> {
         self.record_usage(summary.iterations, summary.turn_output_tokens);
         let failure = if let Some(kind) = summary.budget_exhausted {
-            Some(format!("runtime budget exhausted: {kind:?}"))
+            Some(what_stopped(kind))
         } else if self.max_turns.is_some_and(|max| self.used_turns > max) {
             Some("invocation turn budget exhausted".to_string())
         } else if self.max_output_tokens.is_some_and(|max| self.used_output_tokens > max) {
@@ -135,6 +135,15 @@ impl Invocation {
         } else { None };
         if let Some(failure) = failure { self.failure = Some(failure.clone()); return Err(failure); }
         Ok(())
+    }
+}
+
+/// Why the runtime ended a turn before its task was done, for the row that says so.
+fn what_stopped(kind: runtime::BudgetExhausted) -> String {
+    if kind == runtime::BudgetExhausted::ToolRepetition {
+        format!("stopped, the task not finished: {}", runtime::WENT_ROUND)
+    } else {
+        format!("runtime budget exhausted: {kind:?}")
     }
 }
 
@@ -167,13 +176,12 @@ mod tests {
     use super::{Invocation, OutputSchema};
     use crate::session::stream::{tests::test_summary, TurnAborted};
 
-    const ALL_BUDGET_KINDS: [BudgetExhausted; 7] = [
+    const ALL_BUDGET_KINDS: [BudgetExhausted; 6] = [
         BudgetExhausted::Iterations,
         BudgetExhausted::Deadline,
         BudgetExhausted::ToolCalls,
         BudgetExhausted::OutputTokens,
         BudgetExhausted::InputTokens,
-        BudgetExhausted::VerificationTreadmill,
         BudgetExhausted::ToolRepetition,
     ];
 
@@ -233,10 +241,17 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_that_went_round_is_not_told_as_a_budget() {
+        let said = super::what_stopped(BudgetExhausted::ToolRepetition);
+        assert!(said.contains(runtime::WENT_ROUND) && said.contains("not finished") && !said.contains("budget"), "{said}");
+        assert_eq!(super::what_stopped(BudgetExhausted::Iterations), "runtime budget exhausted: Iterations");
+    }
+
+    #[test]
     fn unconstrained_budget_exhausted_allows_followup_and_clears_failure_after_success() {
         for kind in ALL_BUDGET_KINDS {
             let mut invocation = Invocation::default();
-            let expected = format!("runtime budget exhausted: {kind:?}");
+            let expected = super::what_stopped(kind);
             let exhausted = summary_with_budget(2, 15, Some(kind));
 
             let err = record_and_observe(&mut invocation, &exhausted)
@@ -263,7 +278,7 @@ mod tests {
     fn explicit_constraints_still_block_after_budget_exhausted() {
         let schema = sample_output_schema();
         for kind in ALL_BUDGET_KINDS {
-            let expected = format!("runtime budget exhausted: {kind:?}");
+            let expected = super::what_stopped(kind);
             let exhausted = summary_with_budget(2, 15, Some(kind));
             let cases = [
                 (
@@ -361,7 +376,7 @@ mod tests {
                 blocked: Some("prior block".to_string()),
                 ..Default::default()
             };
-            let expected = format!("runtime budget exhausted: {kind:?}");
+            let expected = super::what_stopped(kind);
             let exhausted = summary_with_budget(1, 5, Some(kind));
             let err = record_and_observe(&mut invocation, &exhausted)
                 .expect_err("budget exhaustion reports turn failure");

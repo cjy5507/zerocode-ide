@@ -2968,6 +2968,12 @@ pub fn agent_worker_is_live(agent_id: &str) -> bool {
         .is_ok_and(|signals| signals.keys().any(|(id, _)| id == agent_id))
 }
 
+/// Whether any helper has a live worker in this process.
+#[must_use]
+pub fn any_agent_worker_is_live() -> bool {
+    agent_cancel_signals().lock().is_ok_and(|signals| !signals.is_empty())
+}
+
 /// Whether every run of `agent_id` that still stands in this process was told
 /// to stop. Such a run begins nothing more, but its record says `running` until
 /// the call it is in has come back.

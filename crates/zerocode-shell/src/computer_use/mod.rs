@@ -63,7 +63,6 @@ pub mod sequence;
 pub(crate) mod share;
 pub(crate) mod sheet;
 pub mod state;
-pub(crate) mod surface_execution;
 #[cfg(any(target_os = "windows", test))]
 mod thread;
 #[cfg(any(target_os = "windows", test))]
@@ -254,7 +253,6 @@ pub fn call(method: &str, params: Value) -> Result<Value, ComputerUseError> {
             params,
         )?;
     }
-    surface_execution::record_provider(session_epoch());
     // ZeroCode's own window under a point the request presses at — or a
     // point whose window cannot be read — is refused here first: the helper
     // reads the pointer's own picture, where the window server lists one, as

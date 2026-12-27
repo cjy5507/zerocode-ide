@@ -782,7 +782,7 @@ pub fn powershell_program() -> Option<&'static str> {
 }
 
 /// Whether a login `sh` finds `command` (`command -v`): how the tools that
-/// start a program a person installs — `PowerShell`, a REPL's interpreter — look
+/// start a program a person installs — `PowerShell`, the REPL's Python — look
 /// it up. Nothing the shell's profile prints reaches the terminal: the prompt
 /// asks this while an interactive session starts.
 #[must_use]

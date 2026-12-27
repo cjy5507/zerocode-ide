@@ -1,5 +1,5 @@
 //! Installed surface shims, including the window's private-token loaders.
-//! Installers and surface metadata consumers share these exact bytes.
+//! Installers and the tests that run a shim share these exact bytes.
 
 mod ledger_command;
 mod pane_grant;
@@ -16,7 +16,7 @@ pub const ORCHESTRATION_DIR_NAME: &str = "orchestration-bin";
 /// The ledger command's name before a platform launcher suffix.
 pub const ORCHESTRATION_COMMAND: &str = "zerocode-orc";
 
-/// Surface command whose installed bytes can attest host metadata.
+/// A surface command the window installs.
 #[derive(Clone, Copy, Debug)]
 pub enum SurfaceShim {
     /// The window's managed browser command.

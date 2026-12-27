@@ -59,8 +59,8 @@ impl ApiClient for ScriptedModel {
         std::thread::sleep(self.thinks);
         self.asked += 1;
         if self.asked <= self.calls {
-            // A different input each time: an identical call repeated is the
-            // repetition guard's business, not this test's.
+            // A different input each time: a row of the same ends the turn for
+            // going round, which is not this test's business.
             return Ok(vec![
                 AssistantEvent::ToolUse {
                     id: format!("call-{}", self.asked),

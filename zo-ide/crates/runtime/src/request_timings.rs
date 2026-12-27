@@ -93,9 +93,9 @@ pub struct ToolMark {
 
 /// The tools one answer asked for, in the order asked, each with how long it
 /// ran: what the request that carries their results back says of them
-/// (t-78938). A tool that did not run — refused, or answered by the
-/// repetition guard — keeps no time, and neither does one the person
-/// stopped while it ran, which is marked `cancelled` (t-80327).
+/// (t-78938). A tool that did not run, because it was refused, keeps no time,
+/// and neither does one the person stopped while it ran, which is marked
+/// `cancelled` (t-80327).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolRuns {
     marks: Vec<ToolMark>,

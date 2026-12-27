@@ -802,7 +802,7 @@ mod tests {
             }],
             std::sync::Arc::new(move |_name, input| {
                 let images = if input["shot"] == true { picture() } else { Vec::new() };
-                Ok(ToolExecutionResult { text: "answered".to_string(), surface: None, images })
+                Ok(ToolExecutionResult { text: "answered".to_string(), images })
             }),
         );
         let allowed = BTreeSet::from(["mcp__ctx7__query".to_string()]);

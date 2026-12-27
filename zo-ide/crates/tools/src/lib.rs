@@ -22,8 +22,6 @@
 #![recursion_limit = "256"]
 
 mod aliases;
-mod browser_execution;
-mod surface_shim;
 mod artifacts;
 mod bash_redirect;
 mod bash_tools;
@@ -132,7 +130,7 @@ pub use misc_tools::{
 pub use misc_tools::ToolSearchOutput;
 pub use misc_tools::{
     agent_message_source_id,
-    agent_was_told_to_stop, agent_worker_is_live, background_completion_matches_session, clear_background_agent,
+    agent_was_told_to_stop, agent_worker_is_live, any_agent_worker_is_live, background_completion_matches_session, clear_background_agent,
     background_agent_count, background_agent_ids_snapshot, execute_config, is_background_agent,
     runs_on_the_helper_model,
     mark_background_agent,

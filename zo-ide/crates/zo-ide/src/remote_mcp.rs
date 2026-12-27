@@ -102,7 +102,7 @@ impl RemoteMcp {
             .get_mut("images")
             .and_then(|images| serde_json::from_value(images.take()).ok())
             .unwrap_or_default();
-        Ok(runtime::ToolExecutionResult { text: content, surface: None, images })
+        Ok(runtime::ToolExecutionResult { text: content, images })
     }
 }
 

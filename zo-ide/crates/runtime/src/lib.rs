@@ -93,9 +93,9 @@ pub use core_types::sse;
 pub use core_types::usage;
 
 pub use bash::{
-    dedicated_read_note, execute_bash, execute_bash_with_tasks, interrupt_foreground_bash, replace_bash_transport_output,
+    dedicated_read_note, execute_bash, execute_bash_with_tasks, interrupt_foreground_bash,
     split_dedicated_read, timeout_stderr, timeout_stderr_with_background_advice, BashCommandInput,
-    BashCommandOutput, CommandEnding, BASH_TRANSPORT_MAX_BYTES,
+    BashCommandOutput, CommandEnding,
 };
 #[cfg(unix)]
 pub use bash::{
@@ -184,10 +184,10 @@ pub use conversation::{
     AssistantEvent, AsyncApiClient, Attendance, AutoCompactionEvent, BudgetExhausted,
     ConcurrentDispatchFn, ConcurrentResultDispatchFn, ConversationRuntime, ManualCompaction,
     PromptCacheEvent, ProviderStateBlob, RuntimeError, StaticToolExecutor,
-    ResolvedToolCall, StreamingTurnError, ToolError, ToolExecutionResult, ToolExecutor, ToolTextKind, TurnSummary,
+    StreamingTurnError, ToolError, ToolExecutionResult, ToolExecutor, ToolTextKind, TurnSummary,
     DEFAULT_STREAMING_CHANNEL_CAPACITY, DEFAULT_TURN_DEADLINE_SECS,
     COMPLETION_RECEIPT_LEAD, COMPLETION_RECEIPT_SEPARATOR, DEFAULT_TURN_INPUT_TOKEN_BUDGET,
-    DEFAULT_TURN_OUTPUT_TOKEN_BUDGET, STEERING_ECHO_PREFIX,
+    DEFAULT_TURN_OUTPUT_TOKEN_BUDGET, STEERING_ECHO_PREFIX, WENT_ROUND,
 };
 pub use conversation::{parse_peer_message, peer_message_frame, PeerMessage, PEER_MESSAGE_FRAME_OPEN};
 /// Provider failure classification carried on [`RuntimeError`]. Re-exported so

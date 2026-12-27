@@ -1690,7 +1690,7 @@ async fn stop_a_run_whose_helper_waits_for_a_program(tool: &str, work: &Value) {
     let program = format!(": > '{}'; sleep 7; : > '{}'", started.display(), ended.display());
     let (address, requests, server) = spawn_cancel_sse_server(vec![
         preamble_and_call_sse("맡깁니다", "toolu_helper", tool, work),
-        preamble_and_call_sse("프로그램을 돌립니다", "toolu_program", "REPL", &json!({"language": "sh", "code": program})),
+        preamble_and_call_sse("프로그램을 돌립니다", "toolu_program", "REPL", &cell_that_runs(&program)),
         plain_text_sse("msg_after_stop", "새 답"),
     ])
     .await;
@@ -1702,6 +1702,64 @@ async fn stop_a_run_whose_helper_waits_for_a_program(tool: &str, work: &Value) {
     assert!(ended.exists(), "{tool}: the program goes on without its zo\n{}", diagnostic(&output));
     assert_eq!(output.status.code(), Some(1), "{tool}: {}", diagnostic(&output));
     assert_eq!(requests.lock().await.len(), 2, "{tool}: the helper asked again");
+}
+
+/// A run that goes round ends. One that looks after the helper it started waits for it,
+/// however often it is told the same: the helper is answered when the run has looked more
+/// often than a turn that goes round is let.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_goes_round_ends_and_one_that_looks_after_its_helper_does_not() {
+    // On a slow machine some of the rounds take as long as a wait, so the row is longer.
+    let (round, helper) = tokio::join!(
+        a_run_of_cells("7", "6 + 1", 100),
+        a_run_of_cells("h = zo.spawn('count the files')\nh['agentId']", "zo.result(h['agentId'])['status']", 25),
+    );
+
+    failed(&round.1, "the same requests brought the same answers");
+    assert!(round.0 > 20, "ended after {} requests", round.0);
+    success(&helper.1);
+    assert_eq!(helper.0, 1 + 25 + 1, "{}", diagnostic(&helper.1));
+}
+
+/// A run whose model sends the cell `first`, then `times` the cell `again`, and then
+/// answers. How often it asked, and its output.
+#[cfg(unix)]
+async fn a_run_of_cells(first: &'static str, again: &'static str, times: usize) -> (usize, Output) {
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+
+    let f = Fixture::new();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (asked, looked) = (Arc::new(AtomicUsize::new(0)), Arc::new(tokio::sync::Notify::new()));
+    let of_the_run = Arc::clone(&asked);
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (asked, looked) = (Arc::clone(&of_the_run), Arc::clone(&looked));
+            tokio::spawn(async move {
+                let Some(body) = read_request_body(&mut stream).await else { return };
+                let sse = if body.contains("count the files") && !body.contains("맡기고 봅니다") {
+                    looked.notified().await;
+                    plain_text_sse("msg_helper", "일곱 개")
+                } else {
+                    let nth = asked.fetch_add(1, Ordering::SeqCst);
+                    if nth > times {
+                        looked.notify_one();
+                        plain_text_sse("msg_run", "다 봤습니다")
+                    } else {
+                        let code = if nth == 0 { first } else { again };
+                        preamble_and_call_sse("맡기고 봅니다", &format!("toolu_{nth}"), "REPL", &json!({"code": code}))
+                    }
+                };
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n";
+                let _ = stream.write_all(format!("{head}Content-Length: {}\r\n\r\n{sse}", sse.len()).as_bytes()).await;
+            });
+        }
+    });
+
+    let output = Fixture::run_command(one_shot_with_full_access(&f, address), "").await;
+    server.abort();
+    (asked.load(Ordering::SeqCst), output)
 }
 
 /// The members of a fan-out that have worktrees of their own finish their work when
@@ -1719,7 +1777,7 @@ async fn a_stopped_run_merges_what_its_fan_out_finished_in_worktrees() {
     git(&f.cwd, &["-c", "user.name=dev", "-c", "user.email=dev@example.test", "commit", "-q", "--allow-empty", "-m", "start"]);
     let program = format!("pwd > '{}'/started-$$; sleep 2; : > made-$$", f.root.path().display());
     let member = json!({"subagent_type": "general-purpose", "prompt": "run the program"});
-    let in_a_worktree = preamble_and_call_sse("돌립니다", "toolu_program", "REPL", &json!({"language": "sh", "code": program}));
+    let in_a_worktree = preamble_and_call_sse("돌립니다", "toolu_program", "REPL", &cell_that_runs(&program));
     let (address, requests, server) = spawn_cancel_sse_server(vec![
         preamble_and_call_sse("나눕니다", "toolu_members", "SpawnMultiAgent", &json!({"agents": [member, member]})),
         in_a_worktree.clone(),
@@ -1734,8 +1792,10 @@ async fn a_stopped_run_merges_what_its_fan_out_finished_in_worktrees() {
     server.abort();
 
     assert_eq!(output.status.code(), Some(1), "{}", diagnostic(&output));
-    for started in named(f.root.path(), "started-") {
-        let folder = fs::read_to_string(started).unwrap();
+    let folders: std::collections::BTreeSet<String> =
+        named(f.root.path(), "started-").iter().map(|started| fs::read_to_string(started).unwrap()).collect();
+    assert_eq!(folders.len(), 2, "the members worked in one folder: {folders:?}");
+    for folder in folders {
         assert!(!Path::new(folder.trim()).starts_with(&f.cwd), "a member without a worktree of its own: {folder}");
     }
     assert_eq!(named(&f.cwd, "made-").len(), 2, "the members' work is not in the checkout\n{}", diagnostic(&output));
@@ -1755,7 +1815,7 @@ async fn a_stopped_run_starts_no_waiting_member_in_a_worktree() {
     let program = format!("pwd >> '{}'; sleep 2", began.display());
     let member = json!({"subagent_type": "general-purpose", "prompt": "run the program"});
     let members = json!({"concurrency": 1, "agents": [member, member]});
-    let in_a_worktree = preamble_and_call_sse("돌립니다", "toolu_program", "REPL", &json!({"language": "sh", "code": program}));
+    let in_a_worktree = preamble_and_call_sse("돌립니다", "toolu_program", "REPL", &cell_that_runs(&program));
     let (address, _requests, server) = spawn_cancel_sse_server(vec![
         preamble_and_call_sse("나눕니다", "toolu_members", "SpawnMultiAgent", &members),
         in_a_worktree.clone(),
@@ -1858,6 +1918,13 @@ fn one_shot_with_full_access(f: &Fixture, address: std::net::SocketAddr) -> Comm
     let mut command = f.command(&args, None);
     command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
     command
+}
+
+/// The input of a REPL call whose cell waits for `program`, a shell line. No stop
+/// reaches the program.
+#[cfg(unix)]
+fn cell_that_runs(program: &str) -> Value {
+    json!({"code": format!("import subprocess; subprocess.run(['sh', '-c', {}])", json!(program))})
 }
 
 /// Run `command`, press Ctrl-C once `at_work` says so, and wait for its end.

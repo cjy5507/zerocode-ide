@@ -535,8 +535,8 @@ pub enum ToolResultBody {
         reason: String,
     },
     /// The runtime refused the call before it ran: a permission rule or
-    /// mode, a hook, a refused or expired approval, a repetition stop, or
-    /// input that was not a JSON object. `reason` is the text the model reads.
+    /// mode, a hook, a refused or expired approval, the turn's stop, or input
+    /// that was not a JSON object. `reason` is the text the model reads.
     NotRun {
         /// Why the call was not run, as the model is told.
         reason: String,

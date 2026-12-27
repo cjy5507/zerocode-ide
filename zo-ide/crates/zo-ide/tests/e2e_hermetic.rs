@@ -1256,15 +1256,17 @@ async fn e2e_a_notice_wakes_an_idle_root_and_leaves_the_draft() {
     let _ = run.finish();
 }
 
-/// Hitting the verification-treadmill stop in an interactive session ends only
-/// that turn: a later window notice and a later user turn on the same PTY still
-/// run and reach the provider with their own inputs and origins.
+/// A turn that used up its iterations in an interactive session ends alone: a
+/// later window notice and a later user turn on the same PTY still run and reach
+/// the provider with their own inputs and origins. The provider of the test calls
+/// a tool in the last request too, which asks for none: only so is the budget used
+/// up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
-    const FIRST_PROMPT: &str = "run the workflow verification loop";
-    const FOLLOWUP: &str = "fresh user turn after verification treadmill";
-    const TREADMILL_ENDED: &str = "turn ended: runtime budget exhausted: VerificationTreadmill";
-    const AFTER_TREADMILL_ANSWER: &str = "Recovered after verification treadmill.";
+async fn e2e_a_turn_out_of_iterations_allows_subsequent_notice_and_user_turns() {
+    const FIRST_PROMPT: &str = "check the workflows";
+    const FOLLOWUP: &str = "fresh user turn after the budget";
+    const BUDGET_ENDED: &str = "turn ended: runtime budget exhausted: Iterations";
+    const AFTER_BUDGET_ANSWER: &str = "Recovered after the budget.";
 
     let layout = Layout::new();
     let calls: Vec<(&str, serde_json::Value)> = (1..=5)
@@ -1272,7 +1274,7 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
             (
                 "WorkflowValidate",
                 serde_json::json!({
-                    "name": format!("treadmill-round-{round}"),
+                    "name": format!("round-{round}"),
                     "description": "preview only",
                     "mode": "phases",
                     "budget": { "max_agents": 5 },
@@ -1286,10 +1288,10 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
             )
         })
         .collect();
-    let service = ScriptedAnthropicService::tool_calls_strict(&calls, AFTER_TREADMILL_ANSWER)
+    let service = ScriptedAnthropicService::tool_calls_strict(&calls, AFTER_BUDGET_ANSWER)
         .await
         .expect("start provider");
-    let address = layout.root.path().join("treadmill-notice.addr");
+    let address = layout.root.path().join("budget-notice.addr");
     let address_text = address.to_string_lossy().into_owned();
     let mut run = PtyRun::spawn_with_env(
         &layout.cwd,
@@ -1301,7 +1303,7 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
         &[
             ("ZO_EVENTS_ADDR_FILE", address_text.as_str()),
             ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN),
-            ("ZO_VERIFY_TREADMILL_ROUNDS", "1"),
+            ("ZO_MAX_ITERATIONS", "5"),
         ],
     )
     .expect("spawn zo in PTY");
@@ -1314,14 +1316,14 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
 
     run.send(format!("{FIRST_PROMPT}\r").as_bytes()).expect("send first prompt");
     wait_for_turn_ends(&frames, 1).await;
-    run.wait_for_history_row(TREADMILL_ENDED, TEST_TIMEOUT);
-    let requests_after_treadmill = service.request_bodies().await.len();
-    assert_eq!(requests_after_treadmill, calls.len(), "treadmill must stop after five rounds");
+    run.wait_for_history_row(BUDGET_ENDED, TEST_TIMEOUT);
+    let requests_in_budget = service.request_bodies().await.len();
+    assert_eq!(requests_in_budget, calls.len(), "the budget must end the turn after five rounds");
 
     let queued = client
         .call(method::STEER, serde_json::json!({"id": session, "kind": "notice", "text": NOTICE_POINTER}))
         .await
-        .expect("an idle root after verification treadmill takes a notice");
+        .expect("an idle root after the budget takes a notice");
     assert!(queued["turn_id"].is_null(), "{queued}");
     assert_eq!(queued["receipt"], "queued", "{queued}");
     assert_eq!(queued["merged"], 0, "{queued}");
@@ -1331,9 +1333,9 @@ async fn e2e_verification_treadmill_allows_subsequent_notice_and_user_turns() {
     wait_for_turn_ends(&frames, 3).await;
 
     let bodies = service.request_bodies().await;
-    assert_treadmill_request_bodies(&bodies, calls.len(), FIRST_PROMPT, FOLLOWUP);
-    assert_post_treadmill_turns(&bodies[requests_after_treadmill..], FOLLOWUP, AFTER_TREADMILL_ANSWER);
-    assert_treadmill_events_and_records(&frames, &layout.sessions, FIRST_PROMPT, FOLLOWUP);
+    assert_budget_request_bodies(&bodies, calls.len(), FIRST_PROMPT, FOLLOWUP);
+    assert_post_budget_turns(&bodies[requests_in_budget..], FOLLOWUP, AFTER_BUDGET_ANSWER);
+    assert_budget_events_and_records(&frames, &layout.sessions, FIRST_PROMPT, FOLLOWUP);
     watcher.abort();
     let _ = run.finish();
 }
@@ -1365,30 +1367,30 @@ fn message_has_tool_blocks(message: &serde_json::Value) -> bool {
     })
 }
 
-fn assert_treadmill_request_bodies(
+fn assert_budget_request_bodies(
     bodies: &[String],
-    treadmill_rounds: usize,
+    budget_rounds: usize,
     first_prompt: &str,
     followup: &str,
 ) {
-    let expected_ids: Vec<String> = (0..treadmill_rounds)
+    let expected_ids: Vec<String> = (0..budget_rounds)
         .map(|index| format!("toolu_scheduled_{index}"))
         .collect();
     assert_eq!(
         expected_ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
-        treadmill_rounds,
+        budget_rounds,
         "all five scheduled tool call ids must be unique"
     );
     assert_eq!(
         bodies.len(),
-        treadmill_rounds + 2,
-        "expected five treadmill requests plus notice and user requests: {bodies:?}"
+        budget_rounds + 2,
+        "expected five requests in the budget plus notice and user requests: {bodies:?}"
     );
     for (request_index, raw_body) in bodies.iter().enumerate() {
         let body = parse_body(raw_body);
         let paired = e2e::scripted::validate_tool_call_pairs(&body)
             .unwrap_or_else(|error| panic!("request {request_index} broke tool pairing ({error}): {body}"));
-        let expected_slice = &expected_ids[..request_index.min(treadmill_rounds)];
+        let expected_slice = &expected_ids[..request_index.min(budget_rounds)];
         assert_eq!(
             paired.as_slice(),
             expected_slice,
@@ -1441,14 +1443,14 @@ fn assert_treadmill_request_bodies(
             [first_prompt],
             "request {request_index} must preserve the opening user prompt: {body}"
         );
-        if request_index < treadmill_rounds {
+        if request_index < budget_rounds {
             assert!(
                 !user_text_contains(&body, NOTICE_POINTER),
-                "treadmill request {request_index} unexpectedly carried notice: {body}"
+                "request {request_index} unexpectedly carried notice: {body}"
             );
             assert!(
                 !user_text_contains(&body, followup),
-                "treadmill request {request_index} unexpectedly carried follow-up: {body}"
+                "request {request_index} unexpectedly carried follow-up: {body}"
             );
         }
     }
@@ -1492,17 +1494,17 @@ fn trailing_user_turn(body: &serde_json::Value) -> TrailingUserTurn {
     TrailingUserTurn { boundary, prev_assistant, user_inputs, reminders }
 }
 
-fn assert_post_treadmill_turns(
-    post_treadmill: &[String],
+fn assert_post_budget_turns(
+    post_budget: &[String],
     followup: &str,
-    after_treadmill_answer: &str,
+    after_budget_answer: &str,
 ) {
-    assert_eq!(post_treadmill.len(), 2, "expected notice and user provider requests: {post_treadmill:?}");
-    let notice_body = parse_body(&post_treadmill[0]);
+    assert_eq!(post_budget.len(), 2, "expected notice and user provider requests: {post_budget:?}");
+    let notice_body = parse_body(&post_budget[0]);
     let notice_turn = trailing_user_turn(&notice_body);
     assert!(
-        notice_turn.prev_assistant.iter().any(|text| text.contains("self-verification loop")),
-        "notice turn must follow the verification-treadmill closer: {:?}",
+        notice_turn.prev_assistant.iter().any(|text| text.contains("Iteration budget exhausted")),
+        "notice turn must follow the budget closer: {:?}",
         notice_turn.prev_assistant
     );
     assert_eq!(
@@ -1521,12 +1523,12 @@ fn assert_post_treadmill_turns(
         notice_turn.reminders.iter().any(|text| {
             text.contains("[zo:turn-budget-continuation]") && text.contains("<system-reminder>")
         }),
-        "notice turn's trailing user role must carry the post-treadmill continuation wrapper: {:?}",
+        "notice turn's trailing user role must carry the post-budget continuation wrapper: {:?}",
         notice_turn.reminders
     );
     assert!(!user_text_contains(&notice_body, followup), "notice request carried follow-up: {notice_body}");
 
-    let followup_body = parse_body(&post_treadmill[1]);
+    let followup_body = parse_body(&post_budget[1]);
     let followup_turn = trailing_user_turn(&followup_body);
     assert!(
         followup_turn.boundary > notice_turn.boundary,
@@ -1536,7 +1538,7 @@ fn assert_post_treadmill_turns(
     );
     assert_eq!(
         followup_turn.prev_assistant,
-        [after_treadmill_answer],
+        [after_budget_answer],
         "follow-up turn must directly follow the notice turn's assistant answer: {followup_body}"
     );
     assert!(
@@ -1566,7 +1568,7 @@ fn assert_post_treadmill_turns(
     );
 }
 
-fn assert_treadmill_events_and_records(
+fn assert_budget_events_and_records(
     frames: &Frames,
     sessions_root: &std::path::Path,
     first_prompt: &str,

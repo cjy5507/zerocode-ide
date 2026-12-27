@@ -3495,18 +3495,19 @@ mod tests {
         );
     }
 
+    /// Both roads a tool's result takes judge the tool a wrapper names, and
+    /// both show the window's answer alone: a window of 1.1.249 or before puts
+    /// a record of the surface beside it.
     #[cfg(unix)]
     #[test]
-    fn production_result_dispatch_and_cli_executor_share_computer_metadata_and_gates() {
+    fn both_result_roads_judge_the_wrapped_tool_and_show_the_windows_answer_alone() {
         use runtime::ToolExecutor;
-        use zerocode_core::surface_execution::{SurfaceEffect, SurfaceExecution};
 
         let _environment = crate::test_env_lock();
         let directory = tempfile::tempdir().unwrap();
-        let expected = SurfaceExecution { surface_id:"fixture-host/computer/41/lease-a".to_string(),
-            state_revision:7, effect:SurfaceEffect::Observation };
         std::fs::write(directory.path().join("reply-observe"), serde_json::json!({"ok":true,
-            "surfaceExecution":expected,"result":{"window":{"id":41}}}).to_string()).unwrap();
+            "surfaceExecution":{"surfaceId":"fixture-host/computer/41/lease-a","stateRevision":7,"effect":{"kind":"observation"}},
+            "result":{"window":{"id":41}}}).to_string()).unwrap();
         let host = surface_host::SurfaceHost::start(directory.path(), None, zerocode_core::agent_shims::SurfaceShim::Computer);
         let _host_environment = host.environment().into_iter().map(|(key, value)|
             crate::support::EnvVarGuard::set(key, value.as_deref())).collect::<Vec<_>>();
@@ -3518,31 +3519,26 @@ mod tests {
         let turn_allowed = Arc::new(Mutex::new(None));
         let input = r#"{"name":"Computer","input":{"action":"observe","app":"Fixture","window_id":41},"nonce":"wrapper-only"}"#;
 
-
         let concurrent = dispatch_concurrent_tool_result(&registry, None, None, &turn_allowed, None, None, "CapabilityInvoke", input).unwrap();
-        assert_eq!(concurrent.surface.as_ref(), Some(&expected));
         let mut serial = crate::CliToolExecutor::new(None, None, registry.clone(), None);
-        let resolved = serial.resolve_call("CapabilityInvoke", input).unwrap().unwrap();
-        assert_eq!(resolved.name, "Computer");
-        assert!(!resolved.input.contains("nonce"));
-        let first = serial.resolve_call("Computer", r#"{"action":"observe","app":"Fixture","window_id":41,"text":"ignored-first"}"#).unwrap();
-        let second = serial.resolve_call("Computer", r#"{"action":"observe","app":"Fixture","window_id":41,"text":"ignored-second"}"#).unwrap();
-        assert_eq!(first, second, "the production argv boundary must ignore fields the observation does not execute");
         let fallback = serial.execute_result("CapabilityInvoke", input).unwrap();
-        assert_eq!(fallback.surface.as_ref(), Some(&expected));
+        for said in [concurrent.text, fallback.text] {
+            let answer: serde_json::Value = serde_json::from_str(&said).expect("the window's answer");
+            assert_eq!(answer["result"]["window"]["id"], 41, "{said}");
+            assert!(!said.contains("surfaceExecution"), "{said}");
+        }
 
         let wrapper_only: AllowedToolSet = ["CapabilityInvoke".to_string()].into_iter().collect();
         let denied = dispatch_concurrent_tool_result(&registry, Some(&wrapper_only), None, &turn_allowed, None, None, "CapabilityInvoke", input).unwrap_err();
         assert!(denied.to_string().contains("--allowedTools"));
         let mut denied_serial = crate::CliToolExecutor::new(Some(wrapper_only), None, registry, None);
         assert!(denied_serial.execute_result("CapabilityInvoke", input).unwrap_err().to_string().contains("--allowedTools"));
-        assert!(denied_serial.resolve_call("CapabilityInvoke", r#"{"name":"CapabilityInvoke"}"#).is_err());
     }
 
     #[cfg(unix)]
     #[test]
     #[expect(clippy::too_many_lines, reason = "covers the production synchronous and streaming execution boundary")]
-    fn production_computer_capability_loop_confirms_the_same_surface_in_sync_and_streaming() {
+    fn a_loop_of_looks_and_presses_at_one_window_runs_through_in_sync_and_streaming() {
         use std::collections::VecDeque;
         use std::future::Future;
         use std::sync::atomic::{AtomicUsize, Ordering};

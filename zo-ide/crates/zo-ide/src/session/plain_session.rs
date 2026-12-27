@@ -2071,7 +2071,6 @@ impl PlainSession {
             }
         };
         if let Some((turn_index, changed)) = restored {
-            runtime.reset_surface_repetition_state();
             let text = crate::tui::strings::workspace_restored_reminder(turn_index, changed);
             let message = runtime::ConversationMessage {
                 role: runtime::MessageRole::System,
@@ -4572,8 +4571,8 @@ mod turn_arming_tests {
             source.contains("headless: options.headless,"),
             "the host keeps the launch's headless flag for its turns"
         );
-        // The runtime's own guards (the repetition guard) read the same
-        // answer: a person's turn is skipped-and-told, never ended, by them.
+        // What ends a turn that goes round reads the same answer: a person's
+        // turn is never ended for it.
         assert!(
             source[decided..budgets].contains("inner.set_attendance(attendance);")
                 && source[decided..budgets].contains("runtime::declare_attendance(attendance);"),

@@ -20,10 +20,11 @@ use runtime::ToolExecutionResult;
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReplInput {
     pub code: String,
-    pub language: String,
+    /// Python, said or not; any other is refused with the way to `Bash`.
+    pub language: Option<String>,
     pub timeout_ms: Option<u64>,
-    /// Python only: discard the session's persistent kernel (and every
-    /// variable in it) and start fresh before running `code`.
+    /// Discard the conversation's persistent kernel (and every variable in it) and
+    /// start fresh before running `code`.
     pub reset: Option<bool>,
 }
 
@@ -33,22 +34,6 @@ pub(crate) struct PowerShellInput {
     pub timeout: Option<u64>,
     pub description: Option<String>,
     pub run_in_background: Option<bool>,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct ReplOutput {
-    pub language: String,
-    pub stdout: String,
-    pub stderr: String,
-    #[serde(rename = "exitCode")]
-    pub exit_code: i32,
-    #[serde(rename = "durationMs")]
-    pub duration_ms: u128,
-}
-
-struct ReplRuntime {
-    program: &'static str,
-    args: &'static [&'static str],
 }
 
 pub(crate) fn tool_specs() -> Vec<ToolSpec> {
@@ -71,16 +56,15 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "REPL",
-            description: "Execute code in a REPL. Python runs in a SESSION-PERSISTENT kernel: variables, imports, functions, and parsed data survive across calls and across context compaction — assign intermediate results to variables and reuse them in later calls instead of re-reading files or re-deriving state. A trailing expression's value is returned like a REPL prompt; exceptions return a traceback while the kernel (and its variables) stays alive. The built-in `zo` object bridges to sub-agents: `h = zo.spawn(\"task prompt\")` launches a background agent through the normal Agent machinery and returns its handle dict immediately; in a LATER call, `zo.result(h[\"agentId\"])` returns its status and report text — so kernel code can fan work out over data structures and aggregate the reports as variables instead of transcript tokens. `zo.skill(\"name\")` returns an approved skill's instruction text plus its asset directory (sys.path-insert it to import helpers the skill ships). `zo.history(contains=\"...\", role=\"user\", limit=20)` searches this session's own transcript and returns matching messages as dicts — use it to recover earlier details (paths, decisions, error text) as variables instead of asking or re-deriving. Pass reset:true to discard the kernel and start clean. Other languages (js, sh) run one-shot per call with no persistent state.",
+            description: "Execute Python in a SESSION-PERSISTENT kernel: variables, imports, functions, and parsed data survive across calls and across context compaction — assign intermediate results to variables and reuse them in later calls instead of re-reading files or re-deriving state. A trailing expression's value is returned like a REPL prompt; exceptions return a traceback while the kernel (and its variables) stays alive. The built-in `zo` object bridges to sub-agents: `h = zo.spawn(\"task prompt\")` launches a background agent through the normal Agent machinery and returns its handle dict immediately; in a LATER call, `zo.result(h[\"agentId\"])` returns its status and report text — so kernel code can fan work out over data structures and aggregate the reports as variables instead of transcript tokens. `zo.skill(\"name\")` returns an approved skill's instruction text plus its asset directory (sys.path-insert it to import helpers the skill ships). `zo.history(contains=\"...\", role=\"user\", limit=20)` searches this session's own transcript and returns matching messages as dicts — use it to recover earlier details (paths, decisions, error text) as variables instead of asking or re-deriving. Pass reset:true to discard the kernel and start clean.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "code": { "type": "string" },
-                    "language": { "type": "string" },
                     "timeout_ms": { "type": "integer", "minimum": 1 },
-                    "reset": { "type": "boolean", "description": "Python only: drop the persistent kernel and its variables, then run code in a fresh one." }
+                    "reset": { "type": "boolean", "description": "Drop the persistent kernel and its variables, then run code in a fresh one." }
                 },
-                "required": ["code", "language"],
+                "required": ["code"],
                 "additionalProperties": false
             }),
             required_permission: PermissionMode::DangerFullAccess,
@@ -203,9 +187,6 @@ pub(crate) fn dispatch_result(
                                 .map(ToolExecutionResult::from);
                         }
                         mark_shell_checkpoint_if_write_intent(ctx, &inp.command);
-                        if let Some(browser) = crate::browser_execution::BrowserExecution::prepare(&inp) {
-                            return browser.run(inp, ctx, session_id.as_deref(), polls_start_detached(ctx));
-                        }
                         // What the tool proved runs as it was read (t-132606,
                         // `BashCommandInput::run_as_allowed`): the inspection shell's query, and
                         // below full access — where nothing else needed the proof — what the
@@ -228,17 +209,18 @@ pub(crate) fn dispatch_result(
         "REPL" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 // REPL has no background mode, so it creates no task to session-stamp.
-                // The session id scopes the persistent Python kernel: concurrent
-                // sessions and sub-agents each get their own namespace. The
+                // The conversation that calls scopes the persistent Python kernel:
+                // concurrent sessions and sub-agents each get their own namespace
+                // and folder (a sub-agent's session id is its parent's). The
                 // bridge services kernel `zo.spawn`/`zo.result` calls by
                 // re-entering the tool dispatcher — same permission check,
                 // routing, caps, and manifest bookkeeping as a direct call.
-                let session_id = ctx.session_id();
+                let conversation = ctx.plan_session_id();
                 let bridge = super::misc_tools::dispatch::DispatchKernelBridge { ctx, enforcer };
                 from_value::<ReplInput>(input)
                     .and_then(|inp| {
                         ctx.mark_workspace_checkpoint_incomplete();
-                        run_repl(inp, cwd, session_id.as_deref(), Some(&bridge))
+                        run_repl(&inp, cwd, conversation.as_deref(), Some(&bridge))
                     })
                     .map(ToolExecutionResult::from)
             }),
@@ -409,44 +391,36 @@ pub(crate) fn run_bash_output(
     Ok(output)
 }
 
+/// Run one Python cell. The kernel is scoped to the conversation (or a
+/// process-wide scope when there is none, e.g. bare headless dispatch) so state
+/// survives across calls without ever crossing conversations.
 pub(crate) fn run_repl(
-    input: ReplInput,
+    input: &ReplInput,
     cwd: Option<&Path>,
-    session_id: Option<&str>,
+    conversation: Option<&str>,
     bridge: Option<&dyn super::repl_kernel::KernelBridge>,
 ) -> Result<String, ToolError> {
     if input.code.trim().is_empty() {
         return Err(ToolError::InvalidInput("code must not be empty".into()));
+    }
+    match input.language.as_deref().unwrap_or("python").trim().to_ascii_lowercase().as_str() {
+        "python" | "python3" | "py" => {}
+        other => {
+            return Err(ToolError::InvalidInput(format!(
+                "REPL runs Python, not `{other}`: run other languages with Bash (a shell line, `node -e …`)"
+            )));
+        }
     }
     if let Some(reason) = repl_catastrophic_reason(&input.code) {
         return Err(ToolError::Execution(format!(
             "refused to run a catastrophic command — {reason}"
         )));
     }
-    if is_python_language(&input.language) {
-        return run_persistent_python(&input, cwd, session_id, bridge);
-    }
-    to_pretty_json(execute_repl(input, cwd)?)
-}
-
-fn is_python_language(language: &str) -> bool {
-    matches!(language.trim().to_ascii_lowercase().as_str(), "python" | "py")
-}
-
-/// Persistent-kernel path for Python. The kernel is scoped to the session id
-/// (or a process-wide scope when no session exists, e.g. bare headless
-/// dispatch) so state survives across calls without ever crossing sessions.
-fn run_persistent_python(
-    input: &ReplInput,
-    cwd: Option<&Path>,
-    session_id: Option<&str>,
-    bridge: Option<&dyn super::repl_kernel::KernelBridge>,
-) -> Result<String, ToolError> {
     let program = detect_first_command(&["python3", "python"])
         .ok_or_else(|| ToolError::Execution("python runtime not found".into()))?;
-    let scope = session_id.map_or_else(|| "process".to_string(), str::to_string);
+    let scope = conversation.unwrap_or("process");
     let output = super::repl_kernel::execute_persistent_python(
-        &scope,
+        scope,
         &input.code,
         program,
         cwd,
@@ -494,71 +468,14 @@ pub(crate) fn run_powershell(
     to_pretty_json(execute_powershell(input, cwd, tasks, session_id)?)
 }
 
-fn execute_repl(input: ReplInput, cwd: Option<&Path>) -> Result<ReplOutput, ToolError> {
-    if input.code.trim().is_empty() {
-        return Err(ToolError::InvalidInput("code must not be empty".into()));
-    }
-    // Catastrophic backstop for EVERY language. A REPL interpreter (python,
-    // node, …) can shell out (os.system / subprocess / child_process.exec), so a
-    // host-destroying command is reachable regardless of language — gating this
-    // on a shell language left python/node as an unguarded, strictly-MORE-capable
-    // path that ran even in DangerFullAccess (zo's normal mode). This mirrors
-    // the hard-block `execute_bash_with_tasks` enforces for `bash` in every mode.
-    if let Some(reason) = repl_catastrophic_reason(&input.code) {
-        return Err(ToolError::Execution(format!(
-            "refused to run a catastrophic command — {reason}"
-        )));
-    }
-    let runtime = resolve_repl_runtime(&input.language)?;
-    let started = Instant::now();
-    let mut process = Command::new(runtime.program);
-    process
-        .args(runtime.args)
-        .arg(&input.code)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    // A todo-store override given to this zo process is its own, not part of
-    // the child's contract. Any REPL child can launch `zo` (a shell language
-    // directly; python/node via shell-out), and the inherited value grafts
-    // this process's todo store onto that child. Same policy as
-    // the Bash runner's `STRIPPED_SESSION_SCOPE_ENV` (runtime/src/bash.rs) —
-    // kept as a literal here because `tools` does not depend on `runtime`.
-    process.env_remove("ZO_TODO_STORE");
-    if let Some(cwd) = cwd {
-        process.current_dir(cwd);
-    }
-
-    let output = if let Some(timeout_ms) = input.timeout_ms {
-        let child = process.spawn()?;
-        wait_child_with_timeout(child, Duration::from_millis(timeout_ms)).map_err(|e| {
-            ToolError::Execution(if e.kind() == std::io::ErrorKind::TimedOut {
-                format!("REPL execution exceeded timeout of {timeout_ms} ms")
-            } else {
-                e.to_string()
-            })
-        })?
-    } else {
-        process.spawn()?.wait_with_output()?
-    };
-
-    Ok(ReplOutput {
-        language: input.language,
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: output.status.code().unwrap_or(1),
-        duration_ms: started.elapsed().as_millis(),
-    })
-}
-
 /// Catastrophic-command reason for a REPL `code` body, or `None`. Best-effort
 /// defense-in-depth behind REPL's `DangerFullAccess` requirement — not a
-/// sandbox. First pass scans the whole body, so a shell-language REPL
-/// (`bash`/`sh`) gets the same hard-block as the `bash` tool. Second pass scans
-/// each embedded string literal, so an interpreter REPL that shells out
-/// (`os.system('rm -rf /')`, `execSync("…")`, backticks) is refused even though
-/// the surrounding code is not shell — `check_destructive` tokenizes on the
-/// first command, so it only sees `rm` once the literal is unwrapped.
+/// sandbox. It mirrors the hard-block `execute_bash_with_tasks` enforces for
+/// `bash` in every mode, since a cell can shell out. First pass scans the whole
+/// body, second pass each embedded string literal, so `os.system('rm -rf /')`
+/// is refused even though the surrounding code is not shell —
+/// `check_destructive` tokenizes on the first command, so it only sees `rm`
+/// once the literal is unwrapped.
 /// Obfuscation (string concatenation, base64) is out of scope, as it is for the
 /// `bash` path; the permission gate remains the primary control.
 fn repl_catastrophic_reason(code: &str) -> Option<String> {
@@ -579,7 +496,7 @@ fn repl_catastrophic_reason(code: &str) -> Option<String> {
 
 /// Contents of every single-, double-, or back-quoted string literal in `code`.
 /// Best-effort scanner (honors `\`-escapes, no nesting/concatenation) used to
-/// vet interpreter-REPL payloads that smuggle a shell command through a literal.
+/// vet cells that smuggle a shell command through a literal.
 fn string_literals(code: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut chars = code.chars();
@@ -606,36 +523,6 @@ fn string_literals(code: &str) -> Vec<String> {
         }
     }
     out
-}
-
-/// The programs a shell REPL may run, first found wins. On Windows `bash`
-/// is not the one `command -v` finds on `PATH`: `Command` looks in the system
-/// folder before `PATH`, and `System32\bash.exe` is WSL's launcher — with no
-/// distribution installed it prints its own error and runs nothing. There the
-/// shell REPL runs the `sh` the Bash tool runs (`runtime::bash`).
-const SHELL_REPL_PROGRAMS: &[&str] = if cfg!(windows) { &["sh"] } else { &["bash", "sh"] };
-
-fn resolve_repl_runtime(language: &str) -> Result<ReplRuntime, ToolError> {
-    match language.trim().to_ascii_lowercase().as_str() {
-        "python" | "py" => Ok(ReplRuntime {
-            program: detect_first_command(&["python3", "python"])
-                .ok_or_else(|| ToolError::Execution("python runtime not found".into()))?,
-            args: &["-c"],
-        }),
-        "javascript" | "js" | "node" => Ok(ReplRuntime {
-            program: detect_first_command(&["node"])
-                .ok_or_else(|| ToolError::Execution("node runtime not found".into()))?,
-            args: &["-e"],
-        }),
-        "sh" | "shell" | "bash" => Ok(ReplRuntime {
-            program: detect_first_command(SHELL_REPL_PROGRAMS)
-                .ok_or_else(|| ToolError::Execution("shell runtime not found".into()))?,
-            args: &["-lc"],
-        }),
-        other => Err(ToolError::InvalidInput(format!(
-            "unsupported REPL language: {other}"
-        ))),
-    }
 }
 
 pub(crate) fn detect_first_command(commands: &[&'static str]) -> Option<&'static str> {
@@ -890,67 +777,20 @@ fn timed_out_command_output(
 /// deadlock), while this thread polls `try_wait`; on timeout it kills and reaps
 /// the child before returning `TimedOut`.
 pub(crate) fn wait_child_with_timeout(
-    child: Child,
-    timeout: Duration,
-) -> std::io::Result<Output> {
-    wait_child_with_timeout_for_key(child, timeout, None)
-}
-
-fn wait_child_with_timeout_for_key(
     mut child: Child,
     timeout: Duration,
-    live_key: Option<&str>,
 ) -> std::io::Result<Output> {
-    use std::io::Read as _;
-    use std::sync::{Arc, Mutex};
-
-    // Detach the pipes so the child can never block on a full buffer while we
-    // poll for exit. The full shared buffers preserve the final Output exactly;
-    // the registry writer separately keeps a bounded tail for live readers.
-    // The handle is the RAII cleanup guard for normal exit, timeout, and unwind.
-    let live_output = runtime::live_output::register(live_key);
-    let stdout_capture = Arc::new(Mutex::new(Vec::new()));
-    let stderr_capture = Arc::new(Mutex::new(Vec::new()));
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let stdout_buffer = Arc::clone(&stdout_capture);
-    let stdout_live = live_output.writer();
-    let stdout_reader = std::thread::spawn(move || {
-        if let Some(mut pipe) = stdout {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        stdout_buffer
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .extend_from_slice(&chunk[..n]);
-                        stdout_live.append_stdout(&chunk[..n]);
-                    }
-                }
+    fn drain(pipe: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
             }
-        }
-    });
-    let stderr_buffer = Arc::clone(&stderr_capture);
-    let stderr_live = live_output.writer();
-    let stderr_reader = std::thread::spawn(move || {
-        if let Some(mut pipe) = stderr {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        stderr_buffer
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .extend_from_slice(&chunk[..n]);
-                        stderr_live.append_stderr(&chunk[..n]);
-                    }
-                }
-            }
-        }
-    });
+            bytes
+        })
+    }
+    let stdout_reader = drain(child.stdout.take());
+    let stderr_reader = drain(child.stderr.take());
 
     // Poll for exit until the deadline. A short sleep keeps this responsive
     // without meaningfully burning CPU for a process-scale timeout.
@@ -974,22 +814,10 @@ fn wait_child_with_timeout_for_key(
     };
 
     // Process exited within budget — collect whatever the readers captured.
-    let _ = stdout_reader.join();
-    let _ = stderr_reader.join();
-    let stdout = std::mem::take(
-        &mut *stdout_capture
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    let stderr = std::mem::take(
-        &mut *stderr_capture
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
     Ok(Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout_reader.join().unwrap_or_default(),
+        stderr: stderr_reader.join().unwrap_or_default(),
     })
 }
 
@@ -1364,37 +1192,6 @@ mod tests {
     }
 
     #[test]
-    fn live_registry_sees_output_before_lossless_final_result() {
-        let _guard = crate::tests::env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let child = spawn("printf 'first\\n'; sleep 0.3; printf 'second\\n'");
-        let runner = std::thread::spawn(move || {
-            wait_child_with_timeout_for_key(
-                child,
-                Duration::from_secs(5),
-                Some("test-live-capture"),
-            )
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let snapshot = loop {
-            if let Some(snapshot) = runtime::live_output::snapshot("test-live-capture", 8192) {
-                if snapshot.stdout_tail.contains("first\n") {
-                    break snapshot;
-                }
-            }
-            assert!(Instant::now() < deadline, "first chunk was never published live");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert!(!snapshot.stdout_tail.contains("second"));
-
-        let output = runner.join().expect("wait thread").expect("within budget");
-        assert_eq!(output.stdout, b"first\nsecond\n");
-        assert!(runtime::live_output::snapshot("test-live-capture", 8192).is_none());
-    }
-
-    #[test]
     fn foreground_bash_uses_tool_call_id_for_live_output() {
         let _guard = crate::tests::env_lock()
             .lock()
@@ -1429,33 +1226,6 @@ mod tests {
         let output: BashCommandOutput = serde_json::from_str(&raw).expect("Bash output JSON");
         assert_eq!(output.stdout, "bash-first\nbash-second\n");
         assert!(runtime::live_output::snapshot("test-foreground-bash", 8192).is_none());
-    }
-
-    #[test]
-    fn timeout_drops_live_registry_entry() {
-        let _guard = crate::tests::env_lock()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let child = spawn("sleep 60");
-        let runner = std::thread::spawn(move || {
-            wait_child_with_timeout_for_key(
-                child,
-                Duration::from_millis(300),
-                Some("test-live-timeout"),
-            )
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while runtime::live_output::snapshot("test-live-timeout", 8192).is_none() {
-            assert!(Instant::now() < deadline, "live entry was never registered");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let error = runner
-            .join()
-            .expect("wait thread")
-            .expect_err("must time out");
-        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-        assert!(runtime::live_output::snapshot("test-live-timeout", 8192).is_none());
     }
 
     #[test]
@@ -1743,92 +1513,48 @@ mod tests {
         }
     }
 
+    /// The forms are asked of the check alone, and the call that shows the tool
+    /// asks it is a string nobody runs: no cell of this test can harm.
     #[test]
-    fn repl_refuses_catastrophic_in_any_language() {
-        // The catastrophic hard-block must hold for EVERY REPL language, not just
-        // shell: python/node can shell out, so they were a strictly-more-capable
-        // unguarded path before this. The refusal happens before any subprocess
-        // spawn, so this is hermetic (no python/node needed).
-        for (language, code) in [
-            ("bash", "rm -rf /"),
-            ("sh", "rm -rf / --no-preserve-root"),
-            ("python", "import os; os.system('rm -rf / --no-preserve-root')"),
-            ("py", "os.system('rm -rf /')"),
-            ("node", "require('child_process').execSync('rm -rf /')"),
-            ("javascript", "child_process.execSync(`rm -rf /`)"),
+    fn a_cell_that_shells_out_to_a_catastrophic_command_is_refused() {
+        for code in [
+            "import os; os.system('rm -rf / --no-preserve-root')",
+            "os.system(\"rm -rf /\")",
+            "subprocess.run('rm -rf /', shell=True)",
+            "rm -rf /",
         ] {
-            let err = execute_repl(
-                ReplInput {
-                    code: code.to_string(),
-                    language: language.to_string(),
-                    timeout_ms: None,
-                    reset: None,
-                },
-                None,
-            )
-            .unwrap_err();
-            assert!(
-                matches!(&err, ToolError::Execution(msg) if msg.contains("catastrophic")),
-                "{language} REPL must refuse `{code}`, got {err:?}"
-            );
+            assert!(repl_catastrophic_reason(code).is_some(), "`{code}` must be refused");
         }
+        for code in ["print('hello world')", "word = 'rm is a normal word here'"] {
+            assert_eq!(repl_catastrophic_reason(code), None, "false positive on `{code}`");
+        }
+
+        let asked = run_repl(&cell("'rm -rf /'"), None, Some("repl-catastrophic"), None);
+        crate::repl_kernel::remove_kernel("repl-catastrophic");
+        assert!(
+            matches!(&asked, Err(ToolError::Execution(said)) if said.contains("catastrophic")),
+            "the tool must ask the check, got {asked:?}"
+        );
+    }
+
+    fn cell(code: &str) -> ReplInput {
+        ReplInput { code: code.to_string(), language: None, timeout_ms: Some(10_000), reset: None }
     }
 
     #[test]
-    fn repl_allows_benign_code_in_any_language() {
-        // The backstop must not false-positive on ordinary code with quoted
-        // strings. These resolve a runtime then spawn; assert no catastrophic
-        // refusal (the call may still fail if the interpreter is absent, which is
-        // a different error).
-        for (language, code) in [
-            ("python", "print('hello world')"),
-            ("node", "console.log('removing nothing')"),
-            ("bash", "echo 'rm is a normal word here'"),
-        ] {
-            let result = execute_repl(
-                ReplInput {
-                    code: code.to_string(),
-                    language: language.to_string(),
-                    timeout_ms: Some(5_000),
-                    reset: None,
-                },
-                None,
-            );
-            if let Err(ToolError::Execution(msg)) = &result {
-                assert!(
-                    !msg.contains("catastrophic"),
-                    "{language} REPL false-positived on benign `{code}`: {msg}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn repl_children_never_inherit_session_scope_env() {
-        // Regression: a `ZO_TODO_STORE` given to the parent zo, inherited by a
-        // REPL child, hands the parent's store to any `zo` launched from that
-        // child. No other test in this crate touches this var, so a
-        // save/restore without a lock is race-free here.
-        let previous = std::env::var_os("ZO_TODO_STORE");
-        std::env::set_var("ZO_TODO_STORE", "/tmp/parent-session.todos.json");
-        let result = execute_repl(
-            ReplInput {
-                code: r#"printf '%s' "${ZO_TODO_STORE:-STRIPPED}""#.to_string(),
-                language: "shell".to_string(),
-                timeout_ms: Some(10_000),
-                reset: None,
-            },
+    fn a_cell_never_inherits_session_scope_env() {
+        // Regression: a `ZO_TODO_STORE` given to the parent zo, inherited by the
+        // kernel, hands the parent's store to any `zo` launched from a cell.
+        let _store = crate::tests::EnvGuard::set("ZO_TODO_STORE", "/tmp/parent-session.todos.json");
+        let said = run_repl(
+            &cell("import os; os.environ.get('ZO_TODO_STORE', 'STRIPPED')"),
+            None,
+            Some("repl-todo-store"),
             None,
         );
-        match previous {
-            Some(value) => std::env::set_var("ZO_TODO_STORE", value),
-            None => std::env::remove_var("ZO_TODO_STORE"),
-        }
-        let output = result.expect("shell REPL should run");
-        assert_eq!(
-            output.stdout, "STRIPPED",
-            "the parent's per-session todo-store scoping must not leak into REPL children"
-        );
+        crate::repl_kernel::remove_kernel("repl-todo-store");
+        let said: Value = serde_json::from_str(&said.expect("the cell runs")).expect("json");
+        assert_eq!(said["value"], "'STRIPPED'", "{said}");
     }
 
     #[test]
@@ -1839,7 +1565,7 @@ mod tests {
         let ctx = crate::tests::tool_context_outside_cwd_windows();
         let enforcer =
             PermissionEnforcer::new(runtime::PermissionPolicy::new(PermissionMode::ReadOnly));
-        let input = json!({ "code": "touch x", "language": "bash" });
+        let input = json!({ "code": "1 + 1" });
         let result = dispatch(&ctx, Some(&enforcer), "REPL", &input).expect("REPL is a known tool");
         assert!(result.is_err(), "ReadOnly REPL must be denied, got {result:?}");
     }

@@ -127,8 +127,7 @@ fn recovery_reminders_avoid_visible_continue_framing() {
 fn tool_repetition_count_reaches_threshold_on_repeat() {
     let mut counts_map = std::collections::HashMap::new();
     let fp = fingerprint_tool_call("read_file", "{\"path\":\"a.rs\"}");
-    // The advisory fires on the exact threshold count, then keeps climbing
-    // (so the caller's `== THRESHOLD` check nudges once, not every repeat).
+    // The count goes on past the threshold its readers ask for.
     let counts: Vec<usize> = (0..4)
         .map(|_| record_tool_fingerprint(&mut counts_map, fp))
         .collect();
@@ -174,8 +173,8 @@ fn tool_repetition_tally_survives_interleaved_fanout() {
 #[test]
 fn read_file_fingerprint_preserves_line_window() {
     // Different windows over the same path are real exploration progress. The
-    // repetition guard may normalize JSON key order, but it must not erase
-    // `offset`/`limit` and turn normal paged source reading into a false loop.
+    // count of a call may normalize JSON key order, but it must not erase
+    // `offset`/`limit` and take normal paged source reading for a repeat.
     let a = fingerprint_tool_call("read_file", "{\"path\":\"x.rs\",\"offset\":56,\"limit\":775}");
     let b = fingerprint_tool_call("read_file", "{\"path\":\"x.rs\",\"offset\":56,\"limit\":815}");
     let full = fingerprint_tool_call("read_file", "{\"path\":\"x.rs\"}");
@@ -3911,192 +3910,6 @@ fn run_turn_chunks_parallel_safe_tool_dispatch_over_the_limit() {
 }
 
 
-const REPEATED_READ_SAME_PATH: &str = "same.rs";
-const REPEATED_READ_DISTINCT_PATH: &str = "other.rs";
-const REPEATED_READ_INITIAL_REQUEST: usize = 1;
-// A read_file exact-repeat hard stop skips the redundant read but does NOT end
-// the turn (see `ToolRepetition::HardStop.terminates`). So after the risky
-// batch (request 2) the model is asked once more (request 3) and wraps up with
-// no further tool calls.
-const REPEATED_READ_HARD_STOP_REQUEST: usize = 2;
-const REPEATED_READ_FINAL_REQUEST: usize = 3;
-const REPEATED_READ_DISTINCT_EXECUTIONS: usize = 1;
-fn repeated_read_advisory_marker() -> String {
-    format!("You have now called `{}` with identical input", CoreTool::Read.wire())
-}
-
-fn repeated_read_file_input(path: &str) -> String {
-    format!(r#"{{"path":"{path}","offset":1,"limit":100}}"#)
-}
-
-fn repeated_read_file_events(call_index: usize) -> Vec<AssistantEvent> {
-    let same_input = repeated_read_file_input(REPEATED_READ_SAME_PATH);
-    let inputs = match call_index {
-        REPEATED_READ_INITIAL_REQUEST => (0..TOOL_REPETITION_THRESHOLD)
-            .map(|_| same_input.clone())
-            .collect(),
-        REPEATED_READ_HARD_STOP_REQUEST => vec![
-            same_input.clone(),
-            same_input,
-            repeated_read_file_input(REPEATED_READ_DISTINCT_PATH),
-        ],
-        // The read_file hard stop is non-terminating: it skips the redundant
-        // reread but keeps the turn alive, so the model is asked once more and
-        // finishes here with a plain text answer and no further tool calls.
-        REPEATED_READ_FINAL_REQUEST => {
-            return vec![
-                AssistantEvent::TextDelta("done".to_string()),
-                AssistantEvent::MessageStop,
-            ];
-        }
-        other => panic!("turn should end after request {REPEATED_READ_FINAL_REQUEST}, got {other}"),
-    };
-    let mut events: Vec<AssistantEvent> = inputs
-        .into_iter()
-        .enumerate()
-        .map(|(idx, input)| AssistantEvent::ToolUse {
-            id: format!("tool-{call_index}-{idx}"),
-            name: "read_file".to_string(),
-            input,
-        })
-        .collect();
-    events.push(AssistantEvent::MessageStop);
-    events
-}
-
-fn repeated_read_events_for_request(
-    requests: &AtomicUsize,
-    request: &ApiRequest,
-) -> Vec<AssistantEvent> {
-    let call_index = requests.fetch_add(1, Ordering::SeqCst) + 1;
-    let has_tool_results = request
-        .messages
-        .iter()
-        .any(|message| message.role == MessageRole::Tool);
-    assert!(
-        call_index == REPEATED_READ_INITIAL_REQUEST || has_tool_results,
-        "only the first model request should be before any tool results"
-    );
-    repeated_read_file_events(call_index)
-}
-
-fn repeated_read_tool_outputs(summary: &TurnSummary) -> Vec<String> {
-    summary
-        .tool_results
-        .iter()
-        .map(|message| match &message.blocks[0] {
-            ContentBlock::ToolResult { output, .. } => output.clone(),
-            other => panic!("expected tool result, got {other:?}"),
-        })
-        .collect()
-}
-
-fn assert_repeated_read_hard_stop_is_fingerprint_scoped(outputs: &[String]) {
-    let hard_stop_idx = TOOL_REPETITION_THRESHOLD;
-    let skip_idx = hard_stop_idx + 1;
-    let distinct_idx = skip_idx + REPEATED_READ_DISTINCT_EXECUTIONS;
-    assert_eq!(outputs.len(), distinct_idx + 1);
-    assert!(
-        outputs[hard_stop_idx - 1].contains(&repeated_read_advisory_marker()),
-        "the threshold repeat should deliver the advisory: {:?}",
-        outputs[hard_stop_idx - 1]
-    );
-    assert_eq!(
-        outputs[hard_stop_idx],
-        super::per_turn_tool_repetition_nonterminating_notice(
-            "read_file",
-            super::TOOL_REPETITION_HARD_STOP,
-        ),
-        "a read_file exact-repeat hard stop must skip the redundant read with a \
-         non-terminating notice, not force-end the turn"
-    );
-    assert_eq!(
-        outputs[skip_idx],
-        super::skipped_after_repetition_stop_notice("read_file")
-    );
-    let distinct_input = repeated_read_file_input(REPEATED_READ_DISTINCT_PATH);
-    assert!(
-        outputs[distinct_idx].contains(&distinct_input),
-        "a different read_file input in the same assistant batch must still execute: {:?}",
-        outputs[distinct_idx]
-    );
-    assert!(
-        !outputs[distinct_idx].contains(&format!("Skipping `{}`", CoreTool::Read.wire()))
-            && !outputs[distinct_idx].contains("Ending this turn"),
-        "hard-stop state must not leak to a different fingerprint: {:?}",
-        outputs[distinct_idx]
-    );
-}
-
-#[test]
-#[allow(clippy::too_many_lines)]
-fn run_turn_repeated_parallel_safe_batch_hard_stop_skips_only_same_fingerprint() {
-    struct RepeatedReadApi {
-        requests: Arc<AtomicUsize>,
-    }
-    impl ApiClient for RepeatedReadApi {
-        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(repeated_read_events_for_request(&self.requests, &request))
-        }
-    }
-
-    let requests = Arc::new(AtomicUsize::new(0));
-    let parallel_dispatches = Arc::new(AtomicUsize::new(0));
-    let parallel_seen = Arc::clone(&parallel_dispatches);
-    let dispatch: ConcurrentDispatchFn = Arc::new(move |tool_name, input| {
-        assert_eq!(tool_name, "read_file");
-        parallel_seen.fetch_add(1, Ordering::SeqCst);
-        Ok(format!("parallel:{input}"))
-    });
-
-    let serial_distinct_executions = Arc::new(AtomicUsize::new(0));
-    let serial_seen = Arc::clone(&serial_distinct_executions);
-    let distinct_input = repeated_read_file_input(REPEATED_READ_DISTINCT_PATH);
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        RepeatedReadApi {
-            requests: Arc::clone(&requests),
-        },
-        StaticToolExecutor::new().register("read_file", move |input| {
-            assert_eq!(
-                input,
-                distinct_input.as_str(),
-                "only the different fingerprint should execute after the hard-stop"
-            );
-            serial_seen.fetch_add(1, Ordering::SeqCst);
-            Ok(format!("serial:{input}"))
-        }),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    runtime.set_concurrent_dispatch(dispatch);
-
-    let summary = runtime
-        .run_turn("repeat reads", None)
-        .expect("sync repeated read turn should stop cleanly");
-
-    assert_eq!(
-        requests.load(Ordering::SeqCst),
-        REPEATED_READ_FINAL_REQUEST,
-        "the non-terminating read_file hard stop keeps the turn alive; it ends \
-         only when the model stops emitting tools",
-    );
-    assert_eq!(
-        parallel_dispatches.load(Ordering::SeqCst),
-        TOOL_REPETITION_THRESHOLD,
-        "only the first safe batch should be precomputed in parallel"
-    );
-    assert_eq!(
-        serial_distinct_executions.load(Ordering::SeqCst),
-        REPEATED_READ_DISTINCT_EXECUTIONS,
-        "the different fingerprint after the hard-stop must still run"
-    );
-
-    let outputs = repeated_read_tool_outputs(&summary);
-    assert_repeated_read_hard_stop_is_fingerprint_scoped(&outputs);
-}
-
-
 #[test]
 #[allow(clippy::too_many_lines)]
 fn streaming_parallel_safe_tool_results_render_as_each_finishes() {
@@ -4446,273 +4259,6 @@ fn streaming_parallel_safe_tool_error_renders_once_and_stays_model_ordered() {
         assert!(results[1].1, "second model-order result should be an error");
     });
 }
-
-#[test]
-#[allow(clippy::too_many_lines)]
-fn streaming_parallel_safe_tool_repetition_is_model_ordered() {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::Condvar;
-
-    use crate::message_stream::types::{BlockId, RenderBlock};
-    use crate::permission::{
-        PermissionDecision as AsyncPermissionDecision, PermissionError,
-        PermissionPrompter as AsyncPermissionPrompter,
-        PermissionRequest as AsyncPermissionRequest,
-    };
-
-    struct AllowAsyncPrompter;
-    impl AsyncPermissionPrompter for AllowAsyncPrompter {
-        fn decide<'a>(
-            &'a self,
-            _request: AsyncPermissionRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<AsyncPermissionDecision, PermissionError>> + Send + 'a>>
-        {
-            Box::pin(async { Ok(AsyncPermissionDecision::Allow) })
-        }
-    }
-
-    struct ThreeReadAsyncClient;
-    impl AsyncApiClient for ThreeReadAsyncClient {
-        fn stream_async<'a>(
-            &'a self,
-            request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-            _text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
-        {
-            let has_tool_results = request
-                .messages
-                .iter()
-                .any(|message| message.role == MessageRole::Tool);
-            Box::pin(async move {
-                if has_tool_results {
-                    return Ok(vec![
-                        AssistantEvent::TextDelta("done".to_string()),
-                        AssistantEvent::MessageStop,
-                    ]);
-                }
-                Ok(vec![
-                    AssistantEvent::ToolUse {
-                        id: "tool-a".to_string(),
-                        name: "read_file".to_string(),
-                        input: r#"{"path":"same.rs","offset":1,"limit":1}"#.to_string(),
-                    },
-                    AssistantEvent::ToolUse {
-                        id: "tool-b".to_string(),
-                        name: "read_file".to_string(),
-                        input: r#"{"limit":1,"path":"same.rs","offset":1}"#.to_string(),
-                    },
-                    AssistantEvent::ToolUse {
-                        id: "tool-c".to_string(),
-                        name: "read_file".to_string(),
-                        input: r#"{"offset":1,"limit":1,"path":"same.rs"}"#.to_string(),
-                    },
-                    AssistantEvent::MessageStop,
-                ])
-            })
-        }
-    }
-
-    let release_slow_gate = |gate: &Arc<(Mutex<bool>, Condvar)>| {
-        let (lock, condvar) = &**gate;
-        *lock.lock().expect("slow gate release lock") = true;
-        condvar.notify_all();
-    };
-
-    let slow_gate = Arc::new((Mutex::new(false), Condvar::new()));
-    let dispatch_gate = Arc::clone(&slow_gate);
-    let dispatch: ConcurrentDispatchFn = Arc::new(move |tool_name, input| {
-        assert_eq!(tool_name, "read_file");
-        if input.contains(r#""path":"same.rs","offset":1,"limit":1"#) {
-            let (lock, condvar) = &*dispatch_gate;
-            let mut released = lock.lock().expect("slow gate lock");
-            while !*released {
-                released = condvar.wait(released).expect("slow gate wait");
-            }
-        }
-        Ok(format!("read:{input}"))
-    });
-
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        StopApiClient,
-        StaticToolExecutor::new().register("read_file", |_input| {
-            panic!("streaming read_file tools should use the concurrent dispatch path")
-        }),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    )
-    .with_async_api_client(Arc::new(ThreeReadAsyncClient));
-    runtime.set_concurrent_dispatch(dispatch);
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    rt.block_on(async {
-        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
-        let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
-        let turn = runtime.run_turn_streaming_to_end(
-            "read same file windows",
-            Vec::new(),
-            render_tx,
-            prompter,
-        );
-        tokio::pin!(turn);
-
-        let mut rendered_ids = Vec::new();
-        while rendered_ids.len() < 2 {
-            tokio::select! {
-                turn_result = &mut turn => {
-                    release_slow_gate(&slow_gate);
-                    panic!("turn finished before the two fast tool results rendered: {turn_result:?}");
-                }
-                maybe_block = render_rx.recv() => {
-                    if let RenderBlock::ToolResult { tool_call_id, .. } =
-                        maybe_block.expect("render channel should remain open")
-                    {
-                        rendered_ids.push(tool_call_id.0);
-                    }
-                }
-                () = tokio::time::sleep(Duration::from_millis(250)) => {
-                    release_slow_gate(&slow_gate);
-                    panic!("fast safe tool results were hidden behind the slow first tool");
-                }
-            }
-        }
-        assert!(
-            rendered_ids.iter().any(|id| id == "tool-b")
-                && rendered_ids.iter().any(|id| id == "tool-c"),
-            "the two fast later calls should render before the blocked first call; saw {rendered_ids:?}"
-        );
-
-        release_slow_gate(&slow_gate);
-        let summary = turn.await.expect("streaming turn should finish");
-        let outputs: Vec<String> = summary
-            .tool_results
-            .iter()
-            .map(|message| match &message.blocks[0] {
-                ContentBlock::ToolResult { output, .. } => output.clone(),
-                other => panic!("expected tool result, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(outputs.len(), 3);
-        let advisory = &repeated_read_advisory_marker();
-        assert!(
-            !outputs[0].contains(advisory),
-            "completion-order finalization incorrectly attached the third-call advisory to the first model-order result: {:?}",
-            outputs[0]
-        );
-        assert!(
-            !outputs[1].contains(advisory),
-            "the second model-order result should not receive the third-call advisory: {:?}",
-            outputs[1]
-        );
-        assert!(
-            outputs[2].contains(advisory),
-            "repetition accounting must run in model tool_use order, so the third model-order result carries the advisory: {:?}",
-            outputs[2]
-        );
-    });
-}
-
-
-#[test]
-#[allow(clippy::too_many_lines)]
-fn streaming_repeated_parallel_safe_batch_hard_stop_skips_only_same_fingerprint() {
-    use std::future::Future;
-    use std::pin::Pin;
-
-    use crate::message_stream::types::{BlockId, RenderBlock};
-    use crate::permission::{
-        PermissionDecision as AsyncPermissionDecision, PermissionError,
-        PermissionPrompter as AsyncPermissionPrompter,
-        PermissionRequest as AsyncPermissionRequest,
-    };
-
-    struct AllowAsyncPrompter;
-    impl AsyncPermissionPrompter for AllowAsyncPrompter {
-        fn decide<'a>(
-            &'a self,
-            _request: AsyncPermissionRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<AsyncPermissionDecision, PermissionError>> + Send + 'a>>
-        {
-            Box::pin(async { Ok(AsyncPermissionDecision::Allow) })
-        }
-    }
-
-    struct RepeatedReadAsyncClient {
-        requests: Arc<AtomicUsize>,
-    }
-    impl AsyncApiClient for RepeatedReadAsyncClient {
-        fn stream_async<'a>(
-            &'a self,
-            request: ApiRequest,
-            _render_tx: tokio::sync::mpsc::Sender<RenderBlock>,
-            _text_block_id: BlockId,
-        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
-        {
-            let events = repeated_read_events_for_request(&self.requests, &request);
-            Box::pin(async move { Ok(events) })
-        }
-    }
-
-    let requests = Arc::new(AtomicUsize::new(0));
-    let dispatch_calls = Arc::new(AtomicUsize::new(0));
-    let dispatch_calls_for_closure = Arc::clone(&dispatch_calls);
-    let dispatch: ConcurrentDispatchFn = Arc::new(move |tool_name, input| {
-        assert_eq!(tool_name, "read_file");
-        dispatch_calls_for_closure.fetch_add(1, Ordering::SeqCst);
-        Ok(format!("read:{input}"))
-    });
-
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        StopApiClient,
-        StaticToolExecutor::new().register("read_file", |_input| {
-            panic!("streaming read_file should execute through the dispatch seam")
-        }),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    )
-    .with_async_api_client(Arc::new(RepeatedReadAsyncClient {
-        requests: Arc::clone(&requests),
-    }));
-    runtime.set_concurrent_dispatch(dispatch);
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("tokio runtime");
-    let summary = rt.block_on(async {
-        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
-        let _drain = tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
-        let prompter: Arc<dyn AsyncPermissionPrompter> = Arc::new(AllowAsyncPrompter);
-        runtime
-            .run_turn_streaming_to_end("repeat reads", Vec::new(), render_tx, prompter)
-            .await
-            .expect("streaming repeated read turn should stop cleanly")
-    });
-
-    assert_eq!(
-        requests.load(Ordering::SeqCst),
-        REPEATED_READ_FINAL_REQUEST,
-        "the non-terminating read_file hard stop keeps the turn alive; it ends \
-         only when the model stops emitting tools",
-    );
-    assert_eq!(
-        dispatch_calls.load(Ordering::SeqCst),
-        TOOL_REPETITION_THRESHOLD + REPEATED_READ_DISTINCT_EXECUTIONS,
-        "the different fingerprint after the hard-stop must still execute"
-    );
-
-    let outputs = repeated_read_tool_outputs(&summary);
-    assert_repeated_read_hard_stop_is_fingerprint_scoped(&outputs);
-}
-
 
 /// A permission prompt is a question to a HUMAN: with no env override the
 /// ceiling must be disabled (wait forever, Claude Code parity), and a typo in
@@ -10210,7 +9756,7 @@ fn a_result_a_hook_refuses_holds_no_picture() {
         }
         fn execute_result(&mut self, tool: &str, input: &str) -> Result<crate::ToolExecutionResult, ToolError> {
             let images = vec![("image/png".to_string(), "QUJD".to_string())];
-            self.execute(tool, input).map(|text| crate::ToolExecutionResult { text, surface: None, images })
+            self.execute(tool, input).map(|text| crate::ToolExecutionResult { text, images })
         }
     }
 
@@ -11238,8 +10784,8 @@ fn microcompact_thrash_streak_promotes_to_full_compaction() {
         "a streak without a repeated tool call must not force a full compaction",
     );
 
-    // Simulate the re-read signal: the same call repeated to the advisory
-    // threshold. Below the streak threshold it is still inert…
+    // Simulate the re-read signal: the same call repeated to the threshold.
+    // Below the streak threshold it is still inert…
     let fp = fingerprint_tool_call("read_file", "{\"path\":\"x.rs\"}");
     for _ in 0..TOOL_REPETITION_THRESHOLD {
         record_tool_fingerprint(&mut runtime.tool_fingerprint_counts, fp);
@@ -11339,298 +10885,68 @@ fn thrash_promotion_fires_across_livelock_rounds() {
     );
 }
 
-/// Seed a matching successful tool result so the transcript backs the
-/// repetition counts the test drives directly: with no surviving result at
-/// all, the guard now (correctly) reads the repeat as recovery of
-/// runtime-evicted content and never escalates.
-fn seed_backing_tool_result(session: &mut Session, tool_name: &str, input: &str) {
-    session
-        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "backing".to_string(),
-            name: tool_name.to_string(),
-            input: input.to_string(),
-        }]))
-        .expect("backing tool use");
-    session
-        .push_message(ConversationMessage::tool_result(
-            "backing",
-            tool_name,
-            "backing result content",
-            false,
-        ))
-        .expect("backing tool result");
-}
-
+/// A successful edit forgives the reads of the file it wrote, and every call
+/// that names no file: asked again, they check the work. The reads of another
+/// file keep their count, and an edit that failed forgives nothing.
 #[test]
-fn tool_repetition_escalates_soft_then_hard_stop() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
+fn a_successful_edit_forgives_its_own_file_and_every_call_that_names_none() {
     let mut runtime = ConversationRuntime::new(
         Session::new(),
-        SimpleApi,
+        StopApiClient,
         StaticToolExecutor::new(),
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    // The exact same read_file call still escalates: Ok → soft Advise at the
-    // threshold → HardStop only after that advisory reaches a later batch.
-    let input = "{\"path\":\"x.rs\",\"offset\":0,\"limit\":100}";
-    seed_backing_tool_result(&mut runtime.session, "read_file", input);
-    let mut saw_advise = false;
-    let mut saw_hard = false;
-    for _ in 0..super::TOOL_REPETITION_HARD_STOP {
-        match runtime.note_tool_repetition("read_file", input, false) {
-            super::ToolRepetition::Ok => {}
-            super::ToolRepetition::Advise(_) => saw_advise = true,
-            super::ToolRepetition::HardStop { .. } => saw_hard = true,
+    let calls = [
+        ("read_file", r#"{"path":"edited.rs"}"#),
+        ("read_file", r#"{"path":"other.rs"}"#),
+        ("bash", r#"{"command":"cargo test -p tools"}"#),
+    ];
+    let edit = r#"{"path":"edited.rs","old_string":"a","new_string":"b"}"#;
+    for _ in 0..TOOL_REPETITION_THRESHOLD {
+        for (tool, input) in calls {
+            runtime.note_finished_call(&mut String::new(), tool, input, false);
         }
     }
-    assert!(saw_advise, "soft advisory must fire once at the repetition threshold");
-    assert!(
-        !saw_hard,
-        "same-batch repeats must not hard-stop before the model sees the advisory",
-    );
-    runtime.arm_tool_repetition_hard_stops();
-    let next_batch = runtime.note_tool_repetition("read_file", input, false);
-    saw_hard = matches!(next_batch, super::ToolRepetition::HardStop { .. });
-    assert!(
-        saw_hard,
-        "hard stop must fire once a later batch repeats after the warning",
-    );
+    for (failed, left) in [(true, [Some(&3), Some(&3), Some(&3)]), (false, [None, Some(&3), None])] {
+        runtime.note_finished_call(&mut String::new(), "edit_file", edit, failed);
+        let counts = calls.map(|(tool, input)| {
+            runtime.tool_fingerprint_counts.get(&fingerprint_tool_call(tool, input))
+        });
+        assert_eq!(counts, left, "an edit that failed: {failed}");
+    }
 }
 
-fn finish_call(session: &mut Session, id: &str, name: &str) {
-    session
-        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: id.to_string(),
-            name: name.to_string(),
-            input: "{}".to_string(),
-        }]))
-        .expect("tool use");
-    session
-        .push_message(ConversationMessage::tool_result(id, name, "done", false))
-        .expect("tool result");
-}
-
-/// `Advisor` takes no input, so every call of it reads the same. Advice asked
-/// after other calls finished is a new call; only advice asked again with
-/// nothing done in between counts toward the guard — told at the third,
-/// stopped at the fourth (v2 PR 4).
+/// Advice, and a look at a window or a page, asks something new each time: its
+/// words do not say that it repeats. Any other call carried by the wrapper
+/// counts under the tool it names.
 #[test]
-fn advice_repeats_only_when_nothing_finished_since_the_last() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
+fn a_call_that_asks_anew_is_not_counted() {
     let mut runtime = ConversationRuntime::new(
         Session::new(),
-        SimpleApi,
+        StopApiClient,
         StaticToolExecutor::new(),
         PermissionPolicy::new(PermissionMode::DangerFullAccess),
         vec!["system".to_string()],
     );
-    let advisor = core_types::tool_names::ADVISOR;
-    finish_call(&mut runtime.session, "advice-0", advisor);
-    for index in 1..=super::TOOL_REPETITION_HARD_STOP {
-        finish_call(&mut runtime.session, &format!("read-{index}"), "read_file");
-        runtime.arm_tool_repetition_hard_stops();
-        assert!(
-            matches!(runtime.note_tool_repetition(advisor, "{}", false), super::ToolRepetition::Ok),
-            "advice {index}, asked after a read finished, is a new call"
-        );
-    }
-    assert!(matches!(runtime.note_tool_repetition(advisor, "{}", false), super::ToolRepetition::Ok));
-    assert!(
-        matches!(runtime.note_tool_repetition(advisor, "{}", false), super::ToolRepetition::Advise(_)),
-        "the third with nothing done in between is told"
-    );
-    runtime.arm_tool_repetition_hard_stops();
-    assert!(
-        matches!(
-            runtime.note_tool_repetition(advisor, "{}", false),
-            super::ToolRepetition::HardStop { .. }
-        ),
-        "the fourth with nothing done in between stops"
-    );
-}
-
-/// A successful edit forgives re-reads of the file it wrote — that confirm-read is
-/// real work. It must not forgive re-reads of every *other* file: a long editing
-/// session is a stream of successful edits, and the unscoped clear meant the
-/// re-read guard effectively never accumulated. Measured before the fix: 641
-/// identical-input `read_file` calls across this repository's twelve longest
-/// sessions, one test file re-read 404 times, none of it ever flagged.
-#[test]
-fn a_successful_edit_forgives_only_its_own_file() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    let other = "{\"path\":\"other.rs\",\"offset\":0,\"limit\":100}";
-    seed_backing_tool_result(&mut runtime.session, "read_file", other);
-    // Walk `other.rs` up to (but not past) the advisory threshold.
-    let mut advised = false;
-    for _ in 0..super::TOOL_REPETITION_HARD_STOP {
-        if matches!(
-            runtime.note_tool_repetition("read_file", other, false),
-            super::ToolRepetition::Advise(_)
-        ) {
-            advised = true;
-        }
-    }
-    assert!(advised, "the unrelated file's re-reads must be flagged first");
-
-    // A successful edit of a DIFFERENT file lands in between.
-    let edit = "{\"path\":\"edited.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}";
-    let _ = runtime.note_tool_repetition("edit_file", edit, false);
-
-    // `other.rs` has learned nothing new, so its tally must have survived: the
-    // very next repeat still escalates instead of starting from zero.
-    runtime.arm_tool_repetition_hard_stops();
-    assert!(
-        matches!(
-            runtime.note_tool_repetition("read_file", other, false),
-            super::ToolRepetition::HardStop { .. } | super::ToolRepetition::Advise(_)
-        ),
-        "an edit to edited.rs must not reset the re-read guard for other.rs"
-    );
-
-    // And the file that was actually edited IS forgiven: reading it back to
-    // confirm the write is legitimate work, not a loop.
-    let edited = "{\"path\":\"edited.rs\",\"offset\":0,\"limit\":100}";
-    assert!(
-        matches!(
-            runtime.note_tool_repetition("read_file", edited, false),
-            super::ToolRepetition::Ok
-        ),
-        "the confirm-read of a just-edited file must stay unflagged"
-    );
-}
-
-/// Running the same test command again after an edit is how a model checks
-/// its work, not a loop: a successful mutation forgives every call that names
-/// no path. Seen live before this: a turn that edited and re-ran its tests
-/// was ended on the fourth run — "`bash` called with identical input 4
-/// times without making progress" — with the work half done.
-#[test]
-fn a_command_repeated_after_a_successful_edit_is_a_recheck_not_a_loop() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let build = || {
-        ConversationRuntime::new(
-            Session::new(),
-            SimpleApi,
-            StaticToolExecutor::new(),
-            PermissionPolicy::new(PermissionMode::DangerFullAccess),
-            vec!["system".to_string()],
-        )
-    };
-    let test_run = "{\"command\":\"cargo test -p tools\"}";
-    let walk_to_advisory = |runtime: &mut ConversationRuntime<SimpleApi, StaticToolExecutor>| {
-        seed_backing_tool_result(&mut runtime.session, "bash", test_run);
-        let mut advised = false;
-        for _ in 0..super::TOOL_REPETITION_THRESHOLD {
-            if matches!(
-                runtime.note_tool_repetition("bash", test_run, false),
-                super::ToolRepetition::Advise(_)
-            ) {
-                advised = true;
-            }
-        }
-        assert!(advised, "the same command three times draws the advisory");
-        runtime.arm_tool_repetition_hard_stops();
-    };
-
-    // Control: nothing changed between the runs, so the next one is the loop.
-    let mut stuck = build();
-    walk_to_advisory(&mut stuck);
-    assert!(
-        matches!(
-            stuck.note_tool_repetition("bash", test_run, false),
-            super::ToolRepetition::HardStop { terminates: true, .. }
-        ),
-        "with no change in between, the repeat is still a stop"
-    );
-
-    // An edit landed between the runs: the next run is a re-check.
-    let mut working = build();
-    walk_to_advisory(&mut working);
-    let edit = "{\"path\":\"src/lib.rs\",\"old_string\":\"a\",\"new_string\":\"b\"}";
-    let _ = working.note_tool_repetition("edit_file", edit, false);
-    assert!(
-        matches!(
-            working.note_tool_repetition("bash", test_run, false),
-            super::ToolRepetition::Ok
-        ),
-        "a successful edit forgives the command's tally"
-    );
-}
-
-/// A person at the keyboard is the breaker, as in Claude Code and Codex: the
-/// guard skips the repeat and says so, but never ends their turn. Nobody can
-/// press Esc on an unattended one, so there the stop still ends it.
-#[test]
-fn an_attended_turn_is_never_ended_by_the_repetition_guard() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let input = "{\"command\":\"ls\"}";
-    for (attendance, expect_end) in [
-        (super::Attendance::Attended, false),
-        (super::Attendance::Unattended, true),
+    for (tool, input) in [
+        ("Advisor", "{}"),
+        ("CapabilityInvoke", r#"{"name":"Advisor","input":{}}"#),
+        ("Computer", r#"{"action":"observe","window_id":41}"#),
+        ("CapabilityInvoke", r#"{"name":"Computer","input":{"action":"observe","window_id":41}}"#),
+        ("bash", r#"{"command":"zerocode-browser read browser-1"}"#),
+        ("bash", r#"{"command":"zerocode-browser press browser-1 enter && zerocode-browser read browser-1"}"#),
     ] {
-        let mut runtime = ConversationRuntime::new(
-            Session::new(),
-            SimpleApi,
-            StaticToolExecutor::new(),
-            PermissionPolicy::new(PermissionMode::DangerFullAccess),
-            vec!["system".to_string()],
-        );
-        runtime.set_attendance(attendance);
-        seed_backing_tool_result(&mut runtime.session, "bash", input);
-        for _ in 0..super::TOOL_REPETITION_THRESHOLD {
-            let _ = runtime.note_tool_repetition("bash", input, false);
-        }
-        runtime.arm_tool_repetition_hard_stops();
-        match runtime.note_tool_repetition("bash", input, false) {
-            super::ToolRepetition::HardStop { notice, terminates } => {
-                assert_eq!(terminates, expect_end, "{attendance:?}");
-                assert_eq!(
-                    notice.contains("The turn continues"),
-                    !expect_end,
-                    "{attendance:?}: {notice}"
-                );
-                assert_eq!(notice.contains("Ending this turn"), expect_end, "{attendance:?}");
-            }
-            other => panic!("{attendance:?}: expected a hard stop, got {other:?}"),
-        }
+        runtime.note_finished_call(&mut String::new(), tool, input, false);
+        assert!(runtime.tool_fingerprint_counts.is_empty(), "{tool} {input}");
     }
+    let carried = r#"{"name":"TaskOutput","input":{"task_id":"t1"}}"#;
+    runtime.note_finished_call(&mut String::new(), "CapabilityInvoke", carried, false);
+    let named = fingerprint_tool_call("TaskOutput", r#"{"task_id":"t1"}"#);
+    assert_eq!(runtime.tool_fingerprint_counts, std::collections::HashMap::from([(named, 1)]));
 }
 
-/// What the repetition guard adds to a read of a 5000-line file whose result
+/// What is added to a read of a 5000-line file whose result
 /// showed `lines`, counted from 1; empty when it has nothing to say.
 fn said_after_read<C: ApiClient>(
     runtime: &mut ConversationRuntime<C, StaticToolExecutor>,
@@ -11638,19 +10954,98 @@ fn said_after_read<C: ApiClient>(
     lines: std::ops::RangeInclusive<usize>,
     cut: bool,
 ) -> String {
-    let result = serde_json::json!({"type": "text", "file": {
-        "filePath": "/w/x.rs", "content": "", "startLine": *lines.start(),
-        "numLines": lines.count(), "totalLines": 5000, "contentTruncated": cut,
-    }})
-    .to_string();
+    let result = read_result(lines, cut);
     let mut output = result.clone();
-    let mut batch = super::ToolBatchRepetitionHardStops::default();
-    runtime.append_tool_repetition_notice(&mut output, "read_file", input, false, &mut batch);
+    runtime.note_finished_call(&mut output, "read_file", input, false);
     output.split_off(result.len())
 }
 
+/// The result of a read of a 5000-line file that showed `lines`, counted from 1.
+fn read_result(lines: std::ops::RangeInclusive<usize>, cut: bool) -> String {
+    serde_json::json!({"type": "text", "file": {
+        "filePath": "/w/x.rs", "content": "", "startLine": *lines.start(),
+        "numLines": lines.count(), "totalLines": 5000, "contentTruncated": cut,
+    }})
+    .to_string()
+}
+
+/// On both roads a read made twice in one answer runs twice, beside the read
+/// after it, each result in the model's place; and a read that shows only
+/// lines the turn already has is told so.
 #[test]
-fn read_file_distinct_windows_do_not_escalate_repetition_guard() {
+fn both_roads_run_a_repeated_read_and_tell_a_covered_one() {
+    /// Reads the file, then in one answer reads it twice more and a window of it.
+    struct ReadsAgain {
+        requests: usize,
+    }
+    impl ApiClient for ReadsAgain {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.requests += 1;
+            let windows: &[(usize, usize)] = match self.requests {
+                1 => &[(1, 100)],
+                2 => &[(1, 100), (1, 100), (10, 20)],
+                _ => &[],
+            };
+            let mut events: Vec<AssistantEvent> = windows
+                .iter()
+                .enumerate()
+                .map(|(at, (offset, limit))| AssistantEvent::ToolUse {
+                    id: format!("read-{}-{at}", self.requests),
+                    name: "read_file".to_string(),
+                    input: format!(r#"{{"path":"x.rs","offset":{offset},"limit":{limit}}}"#),
+                })
+                .collect();
+            if events.is_empty() {
+                events.push(AssistantEvent::TextDelta("read.".to_string()));
+            }
+            events.push(AssistantEvent::MessageStop);
+            Ok(events)
+        }
+    }
+
+    for streaming in [false, true] {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&ran);
+        let read = Arc::new(move |input: &str| -> Result<String, ToolError> {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let window: serde_json::Value = serde_json::from_str(input).expect("the read's input");
+            let line = |field: &str| window[field].as_u64().and_then(|line| usize::try_from(line).ok()).expect("a line");
+            Ok(read_result(line("offset")..=line("offset") + line("limit") - 1, false))
+        });
+        let alone = Arc::clone(&read);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ReadsAgain { requests: 0 },
+            StaticToolExecutor::new().register("read_file", move |input| alone(input)),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+        let beside: ConcurrentDispatchFn = Arc::new(move |_tool, input| read(input));
+        runtime.set_concurrent_dispatch(beside);
+
+        let summary = if streaming {
+            run_streaming_test_turn(&mut runtime, "read it").expect("the turn")
+        } else {
+            runtime.run_turn("read it", None).expect("the turn")
+        };
+
+        let told: Vec<(bool, bool)> = summary
+            .tool_results
+            .iter()
+            .map(|message| match &message.blocks[0] {
+                ContentBlock::ToolResult { output, .. } => {
+                    (output.contains(r#""startLine":10"#), output.contains("already covered"))
+                }
+                other => panic!("expected a tool result, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(told, [(false, false), (false, false), (false, false), (true, true)], "streaming={streaming}");
+        assert_eq!(ran.load(Ordering::SeqCst), 4, "every read runs, streaming={streaming}");
+    }
+}
+
+#[test]
+fn distinct_windows_of_a_file_are_not_told_as_read_before() {
     struct SimpleApi;
     impl ApiClient for SimpleApi {
         fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
@@ -11667,7 +11062,7 @@ fn read_file_distinct_windows_do_not_escalate_repetition_guard() {
 
     // A window a line: `offset` is the line read, counted from 1 (0 and 1
     // are both the first line, so they would be one window).
-    for i in 1..=(super::TOOL_REPETITION_HARD_STOP * 2) {
+    for i in 1..=8 {
         let input = format!("{{\"path\":\"x.rs\",\"offset\":{i},\"limit\":1}}");
         assert_eq!(
             said_after_read(&mut runtime, &input, i..=i, false),
@@ -11678,7 +11073,7 @@ fn read_file_distinct_windows_do_not_escalate_repetition_guard() {
 }
 
 #[test]
-fn read_file_covered_range_reread_is_advisory_only_across_batch_boundary() {
+fn a_read_that_shows_only_lines_already_shown_is_told_once_a_turn() {
     struct SimpleApi;
     impl ApiClient for SimpleApi {
         fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
@@ -11693,11 +11088,7 @@ fn read_file_covered_range_reread_is_advisory_only_across_batch_boundary() {
         vec!["system".to_string()],
     );
     let mut read = |input: &str, lines: std::ops::RangeInclusive<usize>, cut: bool| {
-        let said = said_after_read(&mut runtime, input, lines, cut);
-        runtime.arm_tool_repetition_hard_stops();
-        let next = runtime.next_tool_repetition_hard_stop_notice("read_file", input);
-        assert!(next.is_none(), "a covered read never skips the rest of a batch: {next:?}");
-        said.contains("already covered")
+        said_after_read(&mut runtime, input, lines, cut).contains("already covered")
     };
 
     // The page after a read that named no limit was not shown by it.
@@ -11706,209 +11097,12 @@ fn read_file_covered_range_reread_is_advisory_only_across_batch_boundary() {
     // Nor was the middle a long read lost to the size cap.
     assert!(!read(r#"{"path":"y.rs"}"#, 1..=2000, true));
     assert!(!read(r#"{"path":"y.rs","offset":900,"limit":100}"#, 900..=999, false));
-    // Lines both pages showed: said once a turn, and never a stop.
+    // The very same read again is a repeat, not a window already covered.
+    assert!(!read(r#"{"path":"z.rs","limit":50}"#, 1..=50, false));
+    assert!(!read(r#"{"path":"z.rs","limit":50}"#, 1..=50, false));
+    // Lines both pages showed: said once a turn.
     assert!(read(r#"{"path":"x.rs","offset":1990,"limit":20}"#, 1990..=2009, false));
     assert!(!read(r#"{"path":"x.rs","offset":20,"limit":10}"#, 20..=29, false));
-}
-
-#[test]
-fn exact_repetition_pending_does_not_preflight_hard_stop_same_batch() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    let input = r#"{"path":"x.rs","offset":0,"limit":100}"#;
-
-    assert!(matches!(runtime.note_tool_repetition("read_file", input, false), super::ToolRepetition::Ok));
-    assert!(matches!(runtime.note_tool_repetition("read_file", input, false), super::ToolRepetition::Ok));
-    assert!(matches!(
-        runtime.note_tool_repetition("read_file", input, false),
-        super::ToolRepetition::Advise(_)
-    ));
-    assert!(
-        runtime
-            .next_tool_repetition_hard_stop_notice("read_file", input)
-            .is_none(),
-        "the fourth identical call in the same assistant-emitted batch must not hard-stop before the advisory is visible"
-    );
-}
-
-/// The preflight stop (the next identical call after the advisory) obeys the
-/// same rule as the recorded one: an attended turn is never ended by the
-/// repetition guard — the call is skipped and the model is told, and the person
-/// at the keyboard is the breaker. Reported 2026-09-07: a zo turn polling
-/// `ListAgents`/`Sleep` while waiting for a sub-agent closed with
-/// "Tool-repetition guard exhausted after 27 iteration(s)".
-#[test]
-fn an_attended_turn_is_not_ended_by_the_preflight_repetition_stop() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    for (attendance, expect_terminates) in [
-        (super::Attendance::Attended, false),
-        (super::Attendance::Unattended, true),
-    ] {
-        let mut runtime = ConversationRuntime::new(
-            Session::new(),
-            SimpleApi,
-            StaticToolExecutor::new(),
-            PermissionPolicy::new(PermissionMode::DangerFullAccess),
-            vec!["system".to_string()],
-        );
-        runtime.set_attendance(attendance);
-        let input = r#"{"duration_ms":5000}"#;
-        // A real, uncleared result for this exact call is on the transcript —
-        // an empty transcript reads as "the result was compacted away", which
-        // exempts the repeat from the guard altogether.
-        runtime
-            .session
-            .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-                id: "tu-sleep".to_string(),
-                name: "Sleep".to_string(),
-                input: input.to_string(),
-            }]))
-            .expect("push tool use");
-        runtime
-            .session
-            .push_message(ConversationMessage::tool_result("tu-sleep", "Sleep", "slept", false))
-            .expect("push tool result");
-        for _ in 0..3 {
-            let _ = runtime.note_tool_repetition("Sleep", input, false);
-        }
-        runtime.arm_tool_repetition_hard_stops();
-        let (notice, terminates) = runtime
-            .next_tool_repetition_hard_stop_notice("Sleep", input)
-            .expect("a fourth identical call is stopped either way");
-        assert!(!notice.is_empty());
-        assert_eq!(
-            terminates, expect_terminates,
-            "{attendance:?}: the skipped call ends the turn only when nobody is there"
-        );
-    }
-}
-
-#[test]
-fn cross_turn_repetition_pending_does_not_preflight_hard_stop_before_arm() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    let input = r#"{"path":".","pattern":"needle"}"#;
-
-    for expected in ["ok", "ok", "advise"] {
-        runtime.tool_fingerprint_counts.clear();
-        let state = match runtime.note_tool_repetition("grep_search", input, false) {
-            super::ToolRepetition::Ok => "ok",
-            super::ToolRepetition::Advise(_) => "advise",
-            super::ToolRepetition::HardStop { .. } => "hard",
-        };
-        assert_eq!(state, expected);
-    }
-    assert!(
-        runtime
-            .next_tool_repetition_hard_stop_notice("grep_search", input)
-            .is_none(),
-        "cross-turn pending advisory should hard-stop only after arm_tool_repetition_hard_stops"
-    );
-}
-
-#[test]
-fn read_file_covered_range_advisory_does_not_preflight_hard_stop_same_batch() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    let first = said_after_read(&mut runtime, r#"{"path":"x.rs","offset":0,"limit":100}"#, 1..=100, false);
-    assert_eq!(first, "");
-    let again = said_after_read(&mut runtime, r#"{"path":"x.rs","offset":10,"limit":20}"#, 10..=29, false);
-    assert!(again.contains("already covered"), "{again:?}");
-    assert!(
-        runtime
-            .next_tool_repetition_hard_stop_notice(
-                "read_file",
-                r#"{"path":"x.rs","offset":20,"limit":10}"#,
-            )
-            .is_none(),
-        "covered rereads are advisory-only and must not preflight hard-stop within the same assistant-emitted batch"
-    );
-}
-
-#[test]
-fn read_file_covered_range_does_not_mark_parallel_batch_repetition_risk() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    let first = said_after_read(&mut runtime, r#"{"path":"service.go","offset":2,"limit":220}"#, 2..=221, false);
-    assert_eq!(first, "");
-    let again = said_after_read(&mut runtime, r#"{"path":"service.go","offset":20,"limit":40}"#, 20..=59, false);
-    assert!(again.contains("already covered"), "{again:?}");
-    runtime.arm_tool_repetition_hard_stops();
-
-    let allow = PermissionOutcome::Allow;
-    let tools = [
-        (
-            "read_file",
-            r#"{"path":"service.go","offset":30,"limit":20}"#,
-            &allow,
-        ),
-        (
-            "read_file",
-            r#"{"path":"cmd/api/main.go","offset":2,"limit":220}"#,
-            &allow,
-        ),
-        (
-            "read_file",
-            r#"{"path":"cmd/worker/main.go","offset":2,"limit":220}"#,
-            &allow,
-        ),
-    ];
-
-    assert!(
-        !runtime.parallel_batch_has_repetition_risk(tools),
-        "a covered-range read_file advisory must not precompute a batch-wide hard-stop risk; independent reads in the same batch should still execute"
-    );
 }
 
 #[test]
@@ -11931,196 +11125,12 @@ fn read_file_range_state_resets_at_turn_start() {
     assert_eq!(first, "");
     let again = said_after_read(&mut runtime, r#"{"path":"x.rs","offset":10,"limit":20}"#, 10..=29, false);
     assert!(again.contains("already covered"), "{again:?}");
-    runtime.arm_tool_repetition_hard_stops();
     runtime
         .begin_turn_once("new user intent".to_string(), false)
         .expect("turn start should reset per-turn read ranges");
 
     let next_turn = said_after_read(&mut runtime, r#"{"path":"x.rs","offset":10,"limit":20}"#, 10..=29, false);
     assert_eq!(next_turn, "");
-}
-
-#[test]
-fn tool_repetition_hard_stops_after_warning_reaches_next_batch() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    let input = r#"{"path":"x.rs","offset":0,"limit":100}"#;
-    seed_backing_tool_result(&mut runtime.session, "read_file", input);
-    let mut states = Vec::new();
-    for _ in 0..super::TOOL_REPETITION_HARD_STOP {
-        states.push(match runtime.note_tool_repetition("read_file", input, false) {
-            super::ToolRepetition::Ok => "ok",
-            super::ToolRepetition::Advise(_) => "advise",
-            super::ToolRepetition::HardStop { .. } => "hard",
-        });
-    }
-    assert_eq!(
-        states,
-        vec!["ok", "ok", "advise", "ok"],
-        "same-batch calls after the warning must not hard-stop before the model sees it"
-    );
-
-    runtime.arm_tool_repetition_hard_stops();
-    let next_batch = runtime.note_tool_repetition("read_file", input, false);
-    assert!(
-        matches!(next_batch, super::ToolRepetition::HardStop { .. }),
-        "the first repeat in a later batch after the soft warning must hard-stop"
-    );
-}
-
-#[test]
-fn cross_turn_repetition_hard_stops_after_warning_reaches_next_batch() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    seed_backing_tool_result(
-        &mut runtime.session,
-        "grep_search",
-        r#"{"path":".","pattern":"needle"}"#,
-    );
-    let mut states = Vec::new();
-    for _ in 0..super::TOOL_REPETITION_CROSS_TURN_HARD_STOP {
-        runtime.tool_fingerprint_counts.clear();
-        states.push(match runtime.note_tool_repetition("grep_search", r#"{"path":".","pattern":"needle"}"#, false) {
-            super::ToolRepetition::Ok => "ok",
-            super::ToolRepetition::Advise(_) => "advise",
-            super::ToolRepetition::HardStop { .. } => "hard",
-        });
-        runtime.arm_tool_repetition_hard_stops();
-    }
-
-    assert_eq!(
-        states,
-        vec!["ok", "ok", "advise", "hard"],
-        "the first cross-turn repeat after the warning has reached a batch boundary must hard-stop"
-    );
-}
-
-/// A repeated non-mutating probe used to END the turn outright — and unlike the
-/// budget breakers this stop leaves no `BudgetExhausted` marker, so the host's
-/// progress-gated auto-continue never sees it and a turn that was actively
-/// editing files dies silently mid-work. On a turn that has demonstrably
-/// produced edits the first firing is now demoted to a non-terminating skip. The
-/// turn's single nudge is then spent, so the next firing terminates exactly as
-/// it did before.
-#[test]
-fn per_turn_repetition_hard_stop_is_spared_once_on_a_turn_that_edited_files() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    // This turn externalized real work: one successful edit result.
-    runtime.note_progress_tool_result(&ConversationMessage::tool_result(
-        "e1", "edit_file", "{}", false,
-    ));
-
-    let input = r#"{"command":"cargo test -p runtime"}"#;
-    seed_backing_tool_result(&mut runtime.session, "bash", input);
-    for _ in 0..super::TOOL_REPETITION_HARD_STOP {
-        let _ = runtime.note_tool_repetition("bash", input, false);
-    }
-    runtime.arm_tool_repetition_hard_stops();
-
-    match runtime.note_tool_repetition("bash", input, false) {
-        super::ToolRepetition::HardStop { notice, terminates } => {
-            assert!(
-                !terminates,
-                "a turn that is producing edits must not be ended by the FIRST repetition stop"
-            );
-            assert!(
-                !notice.contains("Ending this turn"),
-                "a spared turn must not be told it is ending — that makes the model stop itself: {notice}"
-            );
-        }
-        other => panic!("expected a demoted hard stop, got {other:?}"),
-    }
-
-    // The nudge is spent and no NEW progress has landed since, so the guard's
-    // original stop lands on the next firing.
-    match runtime.note_tool_repetition("bash", input, false) {
-        super::ToolRepetition::HardStop { notice, terminates } => {
-            assert!(
-                terminates,
-                "the second firing must end the turn: the nudge budget is spent"
-            );
-            assert!(notice.contains("Ending this turn"), "{notice}");
-        }
-        other => panic!("expected a terminating hard stop, got {other:?}"),
-    }
-}
-
-/// The narrowing that keeps the reprieve honest: a repeat that is itself a
-/// FAILING mutation made no progress by definition (the file is unchanged), so
-/// it must terminate even on a turn that has edits banked. Only a successful
-/// mutation clears the tally, so a failing edit is the one mutation shape that
-/// can actually reach the hard stop.
-#[test]
-fn repeated_failing_mutation_still_ends_a_productive_turn() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    runtime.note_progress_tool_result(&ConversationMessage::tool_result(
-        "e1", "edit_file", "{}", false,
-    ));
-
-    let input = r#"{"path":"y.rs","old_string":"a","new_string":"b"}"#;
-    seed_backing_tool_result(&mut runtime.session, "edit_file", input);
-    for _ in 0..super::TOOL_REPETITION_HARD_STOP {
-        let _ = runtime.note_tool_repetition("edit_file", input, true);
-    }
-    runtime.arm_tool_repetition_hard_stops();
-
-    match runtime.note_tool_repetition("edit_file", input, true) {
-        super::ToolRepetition::HardStop { terminates, .. } => assert!(
-            terminates,
-            "a repeated FAILING edit must still end the turn — it is not progress"
-        ),
-        other => panic!("expected a terminating hard stop, got {other:?}"),
-    }
 }
 
 #[test]
@@ -12146,288 +11156,6 @@ fn microcompact_relief_resets_thrash_streak() {
 }
 
 #[test]
-fn microcompacted_identical_reread_recovers_cleared_result_before_hard_stop() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-
-    let read_input = r#"{"path":"x.rs"}"#;
-    let mut session = Session::new();
-    session
-        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "old".to_string(),
-            name: "read_file".to_string(),
-            input: read_input.to_string(),
-        }]))
-        .expect("old tool use");
-    session
-        .push_message(ConversationMessage::tool_result(
-            "old",
-            "read_file",
-            crate::MICROCOMPACT_PLACEHOLDER,
-            false,
-        ))
-        .expect("microcompacted old result");
-
-    let mut runtime = ConversationRuntime::new(
-        session,
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    let fp = fingerprint_tool_call("read_file", read_input);
-    for _ in 0..(super::TOOL_REPETITION_HARD_STOP - 1) {
-        record_tool_fingerprint(&mut runtime.tool_fingerprint_counts, fp);
-    }
-    runtime.tool_repetition_hard_stop_fps.insert(fp);
-
-    let recovery = runtime.note_tool_repetition("read_file", read_input, false);
-    match recovery {
-        super::ToolRepetition::Advise(message) => {
-            assert!(
-                message.contains("was compacted") && message.contains("re-read restored missing context"),
-                "recovery advisory should explain why this repeat is allowed: {message}"
-            );
-        }
-        super::ToolRepetition::Ok => panic!(
-            "a re-read whose latest matching result was microcompact-cleared should get a recovery advisory"
-        ),
-        super::ToolRepetition::HardStop { .. } => panic!(
-            "a re-read whose latest matching result was microcompact-cleared must not hard-stop"
-        ),
-    }
-
-    runtime
-        .session
-        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "fresh".to_string(),
-            name: "read_file".to_string(),
-            input: read_input.to_string(),
-        }]))
-        .expect("fresh tool use");
-    runtime
-        .session
-        .push_message(ConversationMessage::tool_result(
-            "fresh",
-            "read_file",
-            "fresh file contents",
-            false,
-        ))
-        .expect("fresh result");
-
-    assert!(
-        matches!(
-            runtime.note_tool_repetition("read_file", read_input, false),
-            super::ToolRepetition::HardStop { .. }
-        ),
-        "after a fresh non-cleared result is present, the ordinary no-progress guard must apply again"
-    );
-}
-
-#[test]
-fn microcompacted_reread_recovers_despite_synthetic_skip_notice_shadowing() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-
-    // Reproduces the livelock: the guard itself appends a synthetic `is_error:
-    // true` skip-notice result for a fingerprint it just skipped. That notice
-    // is newer in the transcript than the real (microcompacted) result, so it
-    // must NOT be treated as "the latest matching result" — otherwise the
-    // exemption below would look permanently disabled.
-    let read_input = r#"{"path":"x.rs"}"#;
-    let mut session = Session::new();
-    session
-        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "old".to_string(),
-            name: "read_file".to_string(),
-            input: read_input.to_string(),
-        }]))
-        .expect("old tool use");
-    session
-        .push_message(ConversationMessage::tool_result(
-            "old",
-            "read_file",
-            crate::MICROCOMPACT_PLACEHOLDER,
-            false,
-        ))
-        .expect("microcompacted old result");
-    session
-        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "skipped".to_string(),
-            name: "read_file".to_string(),
-            input: read_input.to_string(),
-        }]))
-        .expect("skipped tool use");
-    session
-        .push_message(ConversationMessage::tool_result(
-            "skipped",
-            "read_file",
-            "<system-reminder>This exact repeat was skipped ... use the result you already have</system-reminder>",
-            true,
-        ))
-        .expect("synthetic skip-notice result");
-
-    let mut runtime = ConversationRuntime::new(
-        session,
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    let fp = fingerprint_tool_call("read_file", read_input);
-    for _ in 0..(super::TOOL_REPETITION_HARD_STOP - 1) {
-        record_tool_fingerprint(&mut runtime.tool_fingerprint_counts, fp);
-    }
-    runtime.tool_repetition_hard_stop_fps.insert(fp);
-
-    match runtime.note_tool_repetition("read_file", read_input, false) {
-        super::ToolRepetition::Advise(message) => {
-            assert!(
-                message.contains("was compacted") && message.contains("re-read restored missing context"),
-                "recovery advisory should explain why this repeat is allowed: {message}"
-            );
-        }
-        super::ToolRepetition::Ok => panic!(
-            "a re-read whose latest matching result was microcompact-cleared should get a recovery advisory"
-        ),
-        super::ToolRepetition::HardStop { .. } => panic!(
-            "the guard's own synthetic skip-notice error result must not shadow the real \
-             microcompacted result and re-trigger the hard stop"
-        ),
-    }
-}
-
-#[test]
-fn microcompacted_exemption_ignores_synthetic_skip_notice_when_latest_success_is_not_cleared() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-
-    // Inverse of the shadowing case: the latest SUCCESSFUL result is real
-    // content (not cleared), even though a synthetic error result is also
-    // present. The exemption must not apply and the ordinary hard stop must
-    // still fire — the fix must not weaken the guard in the other direction.
-    let read_input = r#"{"path":"y.rs"}"#;
-    let mut session = Session::new();
-    session
-        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "fresh".to_string(),
-            name: "read_file".to_string(),
-            input: read_input.to_string(),
-        }]))
-        .expect("fresh tool use");
-    session
-        .push_message(ConversationMessage::tool_result(
-            "fresh",
-            "read_file",
-            "real file contents",
-            false,
-        ))
-        .expect("fresh result");
-    session
-        .push_message(ConversationMessage::assistant(vec![ContentBlock::ToolUse {
-            id: "skipped".to_string(),
-            name: "read_file".to_string(),
-            input: read_input.to_string(),
-        }]))
-        .expect("skipped tool use");
-    session
-        .push_message(ConversationMessage::tool_result(
-            "skipped",
-            "read_file",
-            "<system-reminder>This exact repeat was skipped ... use the result you already have</system-reminder>",
-            true,
-        ))
-        .expect("synthetic skip-notice result");
-
-    let mut runtime = ConversationRuntime::new(
-        session,
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    let fp = fingerprint_tool_call("read_file", read_input);
-    for _ in 0..(super::TOOL_REPETITION_HARD_STOP - 1) {
-        record_tool_fingerprint(&mut runtime.tool_fingerprint_counts, fp);
-    }
-    runtime.tool_repetition_hard_stop_fps.insert(fp);
-
-    assert!(
-        matches!(
-            runtime.note_tool_repetition("read_file", read_input, false),
-            super::ToolRepetition::HardStop { .. }
-        ),
-        "the hard stop must still fire when the latest successful result is real, unread content"
-    );
-}
-
-#[test]
-fn evicted_results_reread_recovers_instead_of_hard_stopping() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-
-    // Full compaction can remove a fingerprint's results from the
-    // transcript ENTIRELY — no placeholder left behind. With armed hard-stop
-    // state surviving, the model's re-read of the evicted content used to be
-    // skipped as a no-progress repeat even though "the result you already
-    // have" pointed at nothing. Absence of any surviving successful result
-    // must count as recovery, exactly like a microcompact placeholder.
-    let read_input = r#"{"path":"gone.rs"}"#;
-    let mut session = Session::new();
-    session
-        .push_message(crate::session::ConversationMessage::user_text("seed"))
-        .expect("seed message");
-
-    let mut runtime = ConversationRuntime::new(
-        session,
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    let fp = fingerprint_tool_call("read_file", read_input);
-    for _ in 0..(super::TOOL_REPETITION_HARD_STOP - 1) {
-        record_tool_fingerprint(&mut runtime.tool_fingerprint_counts, fp);
-    }
-    runtime.tool_repetition_hard_stop_fps.insert(fp);
-
-    assert!(
-        matches!(
-            runtime.note_tool_repetition("read_file", read_input, false),
-            super::ToolRepetition::Advise(_)
-        ),
-        "a repeat whose results were evicted from the transcript is recovery, \
-         not a no-progress loop"
-    );
-    assert!(
-        runtime
-            .next_tool_repetition_hard_stop_notice("read_file", read_input)
-            .is_none(),
-        "the preflight must not skip a recovery re-read of evicted content"
-    );
-}
-
-#[test]
 fn full_compaction_swap_clears_per_turn_repetition_state() {
     struct SimpleApi;
     impl ApiClient for SimpleApi {
@@ -12443,16 +11171,10 @@ fn full_compaction_swap_clears_per_turn_repetition_state() {
         vec!["system".to_string()],
     );
 
-    // Arm every per-turn repetition structure as a mid-turn promotion would
+    // Fill every per-turn repetition structure as a mid-turn promotion would
     // find them, then swap in a compacted session.
     let fp = fingerprint_tool_call("read_file", r#"{"path":"x.rs"}"#);
     record_tool_fingerprint(&mut runtime.tool_fingerprint_counts, fp);
-    runtime.tool_repetition_pending_hard_stop_fps.insert(fp);
-    runtime.tool_repetition_hard_stop_fps.insert(fp);
-    runtime
-        .cross_turn_tool_repetition_pending_hard_stop_fps
-        .insert(fp);
-    runtime.cross_turn_tool_repetition_hard_stop_fps.insert(fp);
     runtime
         .read_file_ranges_by_path
         .insert("x.rs".to_string(), Vec::new());
@@ -12473,69 +11195,10 @@ fn full_compaction_swap_clears_per_turn_repetition_state() {
 
     assert!(
         runtime.tool_fingerprint_counts.is_empty()
-            && runtime.tool_repetition_pending_hard_stop_fps.is_empty()
-            && runtime.tool_repetition_hard_stop_fps.is_empty()
-            && runtime
-                .cross_turn_tool_repetition_pending_hard_stop_fps
-                .is_empty()
-            && runtime.cross_turn_tool_repetition_hard_stop_fps.is_empty()
             && runtime.read_file_ranges_by_path.is_empty()
             && runtime.read_file_redundant_advised_paths.is_empty(),
         "the compaction swap must clear per-turn repetition state along with \
          the transcript it was counted against"
-    );
-}
-
-/// The clear above is exactly what a repetition loop can farm: inflate the
-/// context, trigger a full compaction, restart with a blank guard, repeat.
-/// Past the per-turn cap the repetition state must SURVIVE the swap so the
-/// guard finally accumulates across cycles and trips.
-#[test]
-fn third_full_compaction_in_a_turn_stops_clearing_repetition_state() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    let fp = fingerprint_tool_call("read_file", r#"{"path":"x.rs"}"#);
-    let compaction_result = || {
-        let mut compacted = Session::new();
-        compacted
-            .push_message(crate::session::ConversationMessage::user_text("tail"))
-            .expect("tail message");
-        crate::compact::CompactionResult {
-            summary: "s".to_string(),
-            formatted_summary: "s".to_string(),
-            compacted_session: compacted,
-            removed_message_count: 3,
-        }
-    };
-
-    for round in 1..=3 {
-        record_tool_fingerprint(&mut runtime.tool_fingerprint_counts, fp);
-        runtime.tool_repetition_hard_stop_fps.insert(fp);
-        runtime.finish_auto_compaction(compaction_result());
-        if round < 3 {
-            assert!(
-                runtime.tool_fingerprint_counts.is_empty()
-                    && runtime.tool_repetition_hard_stop_fps.is_empty(),
-                "round {round}: within the cap the swap still clears the guard"
-            );
-        }
-    }
-    assert!(
-        !runtime.tool_fingerprint_counts.is_empty()
-            && !runtime.tool_repetition_hard_stop_fps.is_empty(),
-        "the third full compaction of one turn must leave the repetition \
-         state armed — clearing it is what kept the inflate-compact loop alive"
     );
 }
 
@@ -12974,321 +11637,6 @@ fn the_hard_context_ceiling_still_bypasses_the_break_even_bar() {
 }
 
 #[test]
-fn cross_turn_reread_escalates_across_turn_boundaries() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    // Model a re-read loop that spans turns: each iteration is one auto-continued
-    // turn that re-reads the SAME file exactly once. Simulate the turn boundary
-    // by clearing ONLY the per-turn tally (what `begin_turn_once` does), leaving
-    // the cross-turn tally to accumulate.
-    let input = "{\"path\":\"x.rs\"}";
-    seed_backing_tool_result(&mut runtime.session, "read_file", input);
-    let mut saw_advise = false;
-    let mut saw_hard = false;
-    let mut max_per_turn_count = 0usize;
-    for _ in 0..super::TOOL_REPETITION_CROSS_TURN_HARD_STOP {
-        runtime.tool_fingerprint_counts.clear(); // turn boundary
-        match runtime.note_tool_repetition("read_file", input, false) {
-            super::ToolRepetition::Ok => {}
-            super::ToolRepetition::Advise(_) => saw_advise = true,
-            super::ToolRepetition::HardStop { .. } => saw_hard = true,
-        }
-        runtime.arm_tool_repetition_hard_stops();
-        max_per_turn_count = max_per_turn_count
-            .max(runtime.tool_fingerprint_counts.values().copied().max().unwrap_or(0));
-    }
-    assert_eq!(
-        max_per_turn_count, 1,
-        "the per-turn tally never exceeded 1 (reset each turn), so ONLY a cross-turn guard could catch this loop",
-    );
-    assert!(saw_advise, "cross-turn advisory must fire once the re-read spans the cross-turn advise count");
-    assert!(saw_hard, "cross-turn hard stop must fire once the re-read spans the cross-turn hard-stop count");
-}
-
-#[test]
-fn within_turn_repeats_do_not_inflate_cross_turn_tally() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    // A SINGLE turn (NO turn-boundary clears between calls) that re-reads the same
-    // file many times. The cross-turn tally counts DISTINCT turns, so within one
-    // turn it must advance at most once (to 1); the cross-turn hard stop must
-    // NEVER fire here. A same-turn burst is the PER-TURN guard's job (hard stop at
-    // TOOL_REPETITION_HARD_STOP = 8) and must not borrow the lower cross-turn cap
-    // (6) nor claim a false "across N separate turns".
-    let input = "{\"path\":\"x.rs\"}";
-    seed_backing_tool_result(&mut runtime.session, "read_file", input);
-    let mut hard_stop_call: Option<usize> = None;
-    for call in 1..=super::TOOL_REPETITION_HARD_STOP {
-        if let super::ToolRepetition::HardStop { notice, .. } =
-            runtime.note_tool_repetition("read_file", input, false)
-        {
-            assert!(
-                !notice.contains("separate turns"),
-                "within a single turn only the PER-TURN hard stop may fire, never the cross-turn one (call {call}): {notice}",
-            );
-            hard_stop_call.get_or_insert(call);
-        }
-        let cross_max = runtime
-            .cross_turn_tool_fingerprints
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(0);
-        assert_eq!(
-            cross_max, 1,
-            "within-turn repeats must not inflate the cross-turn tally beyond 1 (call {call})",
-        );
-    }
-    assert_eq!(
-        hard_stop_call, None,
-        "same-batch repeats must not hard-stop before the advisory reaches the model",
-    );
-    runtime.arm_tool_repetition_hard_stops();
-    assert!(
-        matches!(
-            runtime.note_tool_repetition("read_file", input, false),
-            super::ToolRepetition::HardStop { .. }
-        ),
-        "a later batch repeat after the advisory may hard-stop",
-    );
-}
-
-#[test]
-fn successful_mutation_clears_armed_per_turn_repetition_state() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-
-    for i in 0..super::TOOL_REPETITION_HARD_STOP {
-        let input = format!(r#"{{"path":"x.rs","offset":{i},"limit":100}}"#);
-        let _ = runtime.note_tool_repetition("read_file", &input, false);
-    }
-    runtime.arm_tool_repetition_hard_stops();
-
-    let _ = runtime.note_tool_repetition("edit_file", r#"{"path":"x.rs"}"#, false);
-    let confirm = runtime.note_tool_repetition("read_file", r#"{"path":"x.rs"}"#, false);
-
-    assert!(
-        !matches!(confirm, super::ToolRepetition::HardStop { .. }),
-        "a successful edit/write is real progress, so the following read-to-confirm must not inherit the stale armed no-progress loop"
-    );
-}
-
-#[test]
-fn cross_turn_reread_after_edit_does_not_trip() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    let read_input = "{\"path\":\"x.rs\"}";
-    // Build a cross-turn read streak just under the hard-stop count.
-    for _ in 0..(super::TOOL_REPETITION_CROSS_TURN_HARD_STOP - 1) {
-        runtime.tool_fingerprint_counts.clear(); // turn boundary
-        let _ = runtime.note_tool_repetition("read_file", read_input, false);
-    }
-    assert!(
-        !runtime.cross_turn_tool_fingerprints.is_empty(),
-        "the cross-turn tally accumulated across turns",
-    );
-    // A real mutation to the file is progress and must clear the cross-turn tally.
-    runtime.tool_fingerprint_counts.clear();
-    let _ = runtime.note_tool_repetition("edit_file", "{\"path\":\"x.rs\"}", false);
-    assert!(
-        runtime.cross_turn_tool_fingerprints.is_empty(),
-        "an edit/write must clear the cross-turn re-read tally (re-reading a just-edited file is progress)",
-    );
-    // Re-reading the just-edited file must NOT immediately hard-stop.
-    runtime.tool_fingerprint_counts.clear();
-    assert!(
-        matches!(
-            runtime.note_tool_repetition("read_file", read_input, false),
-            super::ToolRepetition::Ok
-        ),
-        "a read after an edit is progress, not a loop",
-    );
-}
-
-#[test]
-fn failed_mutation_does_not_clear_cross_turn_tally() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    let read_input = "{\"path\":\"x.rs\"}";
-    // Build a cross-turn read streak just under the hard-stop count.
-    for _ in 0..(super::TOOL_REPETITION_CROSS_TURN_HARD_STOP - 1) {
-        runtime.tool_fingerprint_counts.clear(); // turn boundary
-        let _ = runtime.note_tool_repetition("read_file", read_input, false);
-    }
-    assert!(
-        !runtime.cross_turn_tool_fingerprints.is_empty(),
-        "the cross-turn tally accumulated across turns",
-    );
-    // A FAILED edit made no progress (the file is unchanged): it must NOT erase
-    // the loop signal, or one failed edit dropped into a re-read loop would
-    // silently reset the cross-turn guard and let the loop run unbounded.
-    runtime.tool_fingerprint_counts.clear();
-    let _ = runtime.note_tool_repetition("edit_file", "{\"path\":\"x.rs\"}", true);
-    assert!(
-        !runtime.cross_turn_tool_fingerprints.is_empty(),
-        "a FAILED mutation must not clear the cross-turn re-read tally",
-    );
-    // A SUCCESSFUL edit IS progress and clears the tally (the existing behavior).
-    runtime.tool_fingerprint_counts.clear();
-    let _ = runtime.note_tool_repetition("edit_file", "{\"path\":\"x.rs\"}", false);
-    assert!(
-        runtime.cross_turn_tool_fingerprints.is_empty(),
-        "a SUCCESSFUL mutation clears the cross-turn re-read tally",
-    );
-}
-
-#[test]
-fn a_streaming_user_turn_resets_the_cross_turn_tally() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    let read_input = "{\"path\":\"x.rs\"}";
-    // Accumulate a cross-turn re-read tally.
-    for _ in 0..(super::TOOL_REPETITION_CROSS_TURN_HARD_STOP - 1) {
-        runtime.tool_fingerprint_counts.clear();
-        let _ = runtime.note_tool_repetition("read_file", read_input, false);
-    }
-    assert!(
-        !runtime.cross_turn_tool_fingerprints.is_empty(),
-        "the cross-turn tally accumulated across turns",
-    );
-
-    // A fresh user turn is genuine new intent: it must RESET the tally so
-    // legitimately re-reading a file across separate user-driven turns never
-    // trips a false cross-turn hard stop.
-    runtime
-        .begin_streaming_turn("a brand new request".to_string(), Vec::new())
-        .expect("user turn begins");
-    assert!(
-        runtime.cross_turn_tool_fingerprints.is_empty(),
-        "a fresh user turn must reset the cross-turn tally (no false positive across user turns)",
-    );
-}
-
-#[test]
-fn thrash_escape_fires_on_cross_turn_repeat() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut session = Session::new();
-    session.messages = ::std::sync::Arc::new(vec![
-        crate::session::ConversationMessage::user_text("one"),
-        crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
-            text: "two".to_string(),
-        }]),
-        crate::session::ConversationMessage::user_text("three"),
-        crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
-            text: "four".to_string(),
-        }]),
-        crate::session::ConversationMessage::user_text("five"),
-        crate::session::ConversationMessage::assistant(vec![ContentBlock::Text {
-            text: "six".to_string(),
-        }]),
-    ]);
-    let mut runtime = ConversationRuntime::new(
-        session,
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    )
-    .with_auto_compaction_input_tokens_threshold(u32::MAX);
-
-    // A streak alone, with NO repeat of any kind (per-turn or cross-turn), must
-    // not promote — the wide-but-progressing multi-file read guarantee.
-    runtime.consecutive_microcompacts = super::compaction::MICROCOMPACT_THRASH_PROMOTION;
-    assert!(
-        runtime.auto_compaction_config_if_ready().is_none(),
-        "a streak without any repeated tool call must not force a full compaction",
-    );
-
-    // Now arrange ONLY a cross-turn repeat (per-turn tally stays empty, as it
-    // would after each turn's reset). The escape must now fire, because a
-    // cross-turn re-read loop is exactly what the per-turn signal cannot see.
-    let fp = fingerprint_tool_call("read_file", "{\"path\":\"x.rs\"}");
-    for _ in 0..super::TOOL_REPETITION_CROSS_TURN_ADVISE {
-        record_tool_fingerprint(&mut runtime.cross_turn_tool_fingerprints, fp);
-    }
-    assert!(
-        runtime.tool_fingerprint_counts.is_empty(),
-        "no per-turn repeat present — only the cross-turn signal should drive promotion",
-    );
-    runtime.consecutive_microcompacts = super::compaction::MICROCOMPACT_THRASH_PROMOTION;
-    assert!(
-        runtime.auto_compaction_config_if_ready().is_some(),
-        "streak + CROSS-TURN repeated tool call must promote to full compaction",
-    );
-}
-
-#[test]
 fn consecutive_microcompacts_survives_turn_start() {
     struct SimpleApi;
     impl ApiClient for SimpleApi {
@@ -13321,61 +11669,6 @@ fn consecutive_microcompacts_survives_turn_start() {
     assert_eq!(
         runtime.consecutive_microcompacts, 4,
         "the cross-turn thrash streak must SURVIVE a turn boundary",
-    );
-}
-
-#[test]
-fn sync_followup_continuation_preserves_cross_turn_tally() {
-    struct SimpleApi;
-    impl ApiClient for SimpleApi {
-        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            Ok(vec![AssistantEvent::MessageStop])
-        }
-    }
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        SimpleApi,
-        StaticToolExecutor::new(),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    );
-    let read_input = "{\"path\":\"x.rs\"}";
-    // Build a cross-turn read streak across auto-continued legs.
-    for _ in 0..(super::TOOL_REPETITION_CROSS_TURN_HARD_STOP - 1) {
-        runtime.tool_fingerprint_counts.clear();
-        let _ = runtime.note_tool_repetition("read_file", read_input, false);
-    }
-    assert!(
-        !runtime.cross_turn_tool_fingerprints.is_empty(),
-        "the cross-turn tally accumulated across legs",
-    );
-
-    // A sync Stop-loop followup leg (loop_count > 0 => is_continuation = true) is
-    // auto-continuation, NOT fresh user intent: it must PRESERVE the cross-turn
-    // tally so a re-read loop that spans `run_turn` followup continuations is
-    // still caught. Regression: `begin_turn_once` used to clear the tally on
-    // EVERY leg, making the sync followup loop invisible to the cross-turn guard.
-    runtime
-        .begin_turn_once("stop-hook followup".to_string(), true)
-        .expect("continuation leg begins");
-    assert!(
-        !runtime.cross_turn_tool_fingerprints.is_empty(),
-        "an auto-continuation followup leg must preserve the cross-turn tally",
-    );
-    assert!(
-        runtime.tool_fingerprint_counts.is_empty(),
-        "the per-turn tally is still cleared on every leg (only the cross-turn one survives)",
-    );
-
-    // A fresh user turn (loop_count == 0 => is_continuation = false) is new intent
-    // and resets the tally, so legitimate re-reads across user turns never trip a
-    // false cross-turn stop.
-    runtime
-        .begin_turn_once("a brand new user request".to_string(), false)
-        .expect("fresh user turn begins");
-    assert!(
-        runtime.cross_turn_tool_fingerprints.is_empty(),
-        "a fresh user turn must reset the cross-turn tally",
     );
 }
 
@@ -17467,49 +15760,283 @@ fn default_interactive_runtime_continues_past_legacy_iteration_backstop() {
     assert_eq!(summary.budget_exhausted, None);
 }
 
-#[test]
-fn repeated_successful_read_gets_one_grace_round_before_thrashing_turn_stops() {
-    struct RepeatingReadApi {
-        call_count: usize,
+/// One turn of a runtime by the road a screen takes or the one a helper takes.
+fn turn_by<C: ApiClient, T: ToolExecutor>(
+    streaming: bool,
+    runtime: &mut ConversationRuntime<C, T>,
+) -> TurnSummary {
+    if !streaming {
+        return runtime.run_turn("go", None).expect("the turn");
     }
+    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    tokio_runtime.block_on(async {
+        let (render_tx, mut shown) = tokio::sync::mpsc::channel(256);
+        // A long turn fills a channel that nobody reads.
+        tokio::spawn(async move { while shown.recv().await.is_some() {} });
+        let prompter: Arc<dyn crate::permission::PermissionPrompter> = Arc::new(AllowAsyncPrompterForOverflow);
+        runtime
+            .run_turn_streaming_with_images("go", Vec::new(), render_tx, prompter)
+            .await
+            .expect("the turn")
+    })
+}
 
-    impl ApiClient for RepeatingReadApi {
+/// Asks the same two things each time, in other words each time, for ever.
+struct GoesRound {
+    requests: usize,
+}
+
+impl ApiClient for GoesRound {
+    fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        self.requests += 1;
+        let at = self.requests;
+        Ok(vec![
+            AssistantEvent::TextDelta(format!("Attempt {at}.")),
+            AssistantEvent::ToolUse {
+                id: format!("run-{at}"),
+                name: "bash".to_string(),
+                input: format!(r#"{{"command":"ls","description":"Attempt {at}"}}"#),
+            },
+            AssistantEvent::ToolUse {
+                id: format!("edit-{at}"),
+                name: "edit_file".to_string(),
+                input: r#"{"path":"same.rs"}"#.to_string(),
+            },
+            AssistantEvent::MessageStop,
+        ])
+    }
+}
+
+/// A turn nobody watches ends once its requests brought nothing new twenty
+/// times in a row, an edit that went well each time included, and says that its
+/// task is not finished. One that somebody watches goes on, and so does one
+/// that is told something new.
+#[test]
+fn a_turn_that_goes_round_ends_where_nobody_watches_it() {
+    for streaming in [false, true] {
+        for (attendance, news, ends) in [
+            (crate::Attendance::Unattended, false, true),
+            (crate::Attendance::Attended, false, false),
+            (crate::Attendance::Unattended, true, false),
+        ] {
+            let case = format!("streaming={streaming} {attendance:?} news={news}");
+            let edits = Arc::new(AtomicUsize::new(0));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                GoesRound { requests: 0 },
+                StaticToolExecutor::new()
+                    .register("bash", |_| Ok("same.rs".to_string()))
+                    .register("edit_file", move |_| {
+                        let at = edits.fetch_add(1, Ordering::SeqCst);
+                        Ok(if news { format!("edited {at}") } else { "edited".to_string() })
+                    }),
+                PermissionPolicy::new(PermissionMode::DangerFullAccess),
+                vec!["system".to_string()],
+            )
+            .with_max_iterations(25);
+            runtime.set_attendance(attendance);
+
+            let summary = turn_by(streaming, &mut runtime);
+
+            // Only a turn that ran out of something has the next one go on where it stopped.
+            assert_eq!(runtime.budget_closer_pending, !ends, "{case}");
+            if !ends {
+                assert_eq!(summary.budget_exhausted, Some(BudgetExhausted::Iterations), "{case}");
+                continue;
+            }
+            assert_eq!(
+                (summary.iterations, summary.budget_exhausted),
+                (20, Some(BudgetExhausted::ToolRepetition)),
+                "{case}"
+            );
+            let last = runtime.session().messages.last().expect("a message");
+            assert_eq!(last.role, MessageRole::Assistant, "the turn closes on an answer: {case}");
+            let closer = crate::final_assistant_text(&summary);
+            assert!(closer.contains(crate::WENT_ROUND) && closer.contains("not finished"), "{case}: {closer}");
+            assert!(!closer.contains("budget") && !closer.contains("Continue"), "{case}: {closer}");
+        }
+    }
+}
+
+/// Words that reach a turn while a tool runs give it another row: ten the
+/// same, then twenty more.
+#[test]
+fn words_to_a_turn_that_goes_round_begin_its_row_anew() {
+    for streaming in [false, true] {
+        let steering: super::SteeringQueue = Arc::new(Mutex::new(Vec::new()));
+        let (queue, runs) = (Arc::clone(&steering), AtomicUsize::new(0));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            GoesRound { requests: 0 },
+            StaticToolExecutor::new()
+                .register("bash", move |_| {
+                    if runs.fetch_add(1, Ordering::SeqCst) == 9 {
+                        queue.lock().expect("the queue").push("look in src".to_string());
+                    }
+                    Ok("same.rs".to_string())
+                })
+                .register("edit_file", |_| Ok("edited".to_string())),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_steering_queue(steering)
+        .with_max_iterations(40);
+
+        let summary = turn_by(streaming, &mut runtime);
+
+        assert_eq!(
+            (summary.iterations, summary.budget_exhausted),
+            (30, Some(BudgetExhausted::ToolRepetition)),
+            "streaming={streaming}"
+        );
+    }
+}
+
+/// An edit that fails the same way each time is a row as well, and so is one
+/// that is refused. Either begins at the fourth: the third says what to try.
+#[test]
+fn a_row_of_the_same_failure_or_refusal_ends_a_turn_too() {
+    struct EditsAgain {
+        requests: usize,
+    }
+    impl ApiClient for EditsAgain {
         fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
-            self.call_count += 1;
+            self.requests += 1;
             Ok(vec![
                 AssistantEvent::ToolUse {
-                    id: format!("read-{}", self.call_count),
-                    name: "read_file".to_string(),
-                    input: r#"{"path":"same.rs","offset":1,"limit":100}"#.to_string(),
+                    id: format!("edit-{}", self.requests),
+                    name: "edit_file".to_string(),
+                    input: r#"{"path":"same.rs"}"#.to_string(),
                 },
                 AssistantEvent::MessageStop,
             ])
         }
     }
 
-    let mut runtime = ConversationRuntime::new(
-        Session::new(),
-        RepeatingReadApi { call_count: 0 },
-        StaticToolExecutor::new().register("read_file", |_| Ok("same contents".to_string())),
-        PermissionPolicy::new(PermissionMode::DangerFullAccess),
-        vec!["system".to_string()],
-    )
-    .with_max_iterations(6);
+    for streaming in [false, true] {
+        for mode in [PermissionMode::DangerFullAccess, PermissionMode::ReadOnly] {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                EditsAgain { requests: 0 },
+                StaticToolExecutor::new()
+                    .register("edit_file", |_| Err(ToolError::new("old_string is not in the file"))),
+                PermissionPolicy::new(mode).with_tool_requirement("edit_file", PermissionMode::WorkspaceWrite),
+                vec!["system".to_string()],
+            )
+            .with_max_iterations(30);
 
-    let summary = runtime
-        .run_turn("keep reading", None)
-        .expect("repetition is a graceful turn stop");
+            let summary = turn_by(streaming, &mut runtime);
 
-    assert_eq!(summary.iterations, TOOL_REPETITION_THRESHOLD + 2);
-    // The repetition guard stopped this turn, NOT the iteration cap of 6 — the
-    // point this assertion has always made. It now names the cause instead of
-    // inferring it from an absent marker: reporting `None` here was
-    // indistinguishable from a clean end, so the host counted a loop the harness
-    // had to kill as a converged turn and reset its escalation state.
-    assert_eq!(
-        summary.budget_exhausted,
-        Some(BudgetExhausted::ToolRepetition)
-    );
+            assert_eq!(
+                (summary.iterations, summary.budget_exhausted),
+                (23, Some(BudgetExhausted::ToolRepetition)),
+                "streaming={streaming} {mode:?}"
+            );
+        }
+    }
+}
+
+/// A turn starts as many helpers one after another as its work needs. That they
+/// answer the same, or that it edits nothing itself, says nothing against it.
+#[test]
+fn a_turn_that_starts_helper_after_helper_is_not_ended() {
+    struct Delegates {
+        requests: usize,
+    }
+    impl ApiClient for Delegates {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.requests += 1;
+            let part = self.requests;
+            let said = if part > 26 {
+                AssistantEvent::TextDelta("all parts are done".to_string())
+            } else {
+                AssistantEvent::ToolUse {
+                    id: format!("part-{part}"),
+                    name: "Agent".to_string(),
+                    input: format!(r#"{{"description":"part {part}","prompt":"do part {part}"}}"#),
+                }
+            };
+            Ok(vec![said, AssistantEvent::MessageStop])
+        }
+    }
+
+    for streaming in [false, true] {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Delegates { requests: 0 },
+            StaticToolExecutor::new().register("Agent", |_| Ok("done".to_string())),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+
+        let summary = turn_by(streaming, &mut runtime);
+
+        assert_eq!((summary.iterations, summary.budget_exhausted), (27, None), "streaming={streaming}");
+        assert_eq!(crate::final_assistant_text(&summary), "all parts are done", "streaming={streaming}");
+    }
+}
+
+/// A compaction rewrites the results it keeps and does not begin the row anew:
+/// ten the same, a compaction, ten the same. Nor does the advice on single reads,
+/// which zo gives at the third of them and again after the compaction.
+#[test]
+fn a_compaction_does_not_begin_the_row_anew() {
+    const RUN: (&str, &str) = ("bash", r#"{"command":"cat log"}"#);
+    const READ: (&str, &str) = ("read_file", r#"{"path":"log"}"#);
+
+    struct FullAtTheTenth {
+        requests: usize,
+        call: (&'static str, &'static str),
+    }
+    impl ApiClient for FullAtTheTenth {
+        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            if is_compaction_request(&request) {
+                return Ok(compaction_summary_events());
+            }
+            self.requests += 1;
+            Ok(vec![
+                AssistantEvent::ToolUse {
+                    id: format!("run-{}", self.requests),
+                    name: self.call.0.to_string(),
+                    input: self.call.1.to_string(),
+                },
+                AssistantEvent::Usage(TokenUsage {
+                    input_tokens: if self.requests == 10 { 150_000 } else { 100 },
+                    output_tokens: 4,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    output_tokens_details: None,
+                }),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    for (streaming, call) in [(false, RUN), (true, RUN), (false, READ), (true, READ)] {
+        let log = "a line of the log that says the same each time\n".repeat(400);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            FullAtTheTenth { requests: 0, call },
+            StaticToolExecutor::new().register(call.0, move |_| Ok(log.clone())),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(100_000)
+        .with_max_iterations(30);
+
+        let summary = turn_by(streaming, &mut runtime);
+
+        let folded = summary.auto_compaction.expect("the turn is compacted after its tenth request");
+        assert!(folded.removed_message_count > 0, "streaming={streaming} {call:?}: {folded:?}");
+        assert_eq!(
+            (summary.iterations, summary.budget_exhausted),
+            (20, Some(BudgetExhausted::ToolRepetition)),
+            "streaming={streaming} {call:?}"
+        );
+    }
 }
 
 #[test]
@@ -18373,7 +16900,7 @@ fn a_repeated_held_denial_keeps_naming_the_hold() {
     let first = runtime.fold_repeated_mode_denial("write_file", super::denial_result_body(&reason));
     assert!(first.contains("started without --allow-writes"), "{first}");
     let repeat = runtime.fold_repeated_mode_denial("write_file", super::denial_result_body(&reason));
-    assert!(repeat.contains("occurrence #2"), "{repeat}");
+    assert!(repeat.starts_with("denied — same permission class"), "{repeat}");
     assert!(repeat.contains("started without --allow-writes"), "{repeat}");
     assert!(!repeat.contains("ask the user to change it"), "{repeat}");
 }
@@ -18680,11 +17207,12 @@ fn repeated_mode_denials_fold_within_a_turn() {
         second.starts_with("denied — same permission class"),
         "second same-class denial folds: {second}"
     );
-    assert!(second.contains("occurrence #2"), "{second}");
     assert!(
         second.len() < first.len(),
         "folded body must be shorter than the full wall"
     );
+    let third = runtime.fold_repeated_mode_denial("bash", denial("echo ho"));
+    assert_eq!(third, second, "a repeat is told in the same words each time");
 
     // A different tool in the same class folds independently.
     let other_tool = runtime.fold_repeated_mode_denial("PowerShell", denial("dir"));
@@ -18695,7 +17223,7 @@ fn repeated_mode_denials_fold_within_a_turn() {
     assert_eq!(plain, "boom");
 
     // A new turn resets the tally (mirrors begin-of-turn clears).
-    runtime.mode_denial_counts.clear();
+    runtime.mode_denials_told.clear();
     let fresh = runtime.fold_repeated_mode_denial("bash", denial("git status"));
     assert!(fresh.contains("Permission audit:"), "{fresh}");
 }

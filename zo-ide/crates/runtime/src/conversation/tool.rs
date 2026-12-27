@@ -22,7 +22,6 @@ use std::time::Duration;
 
 use core_types::tool_names::CoreTool;
 use serde_json::Value;
-use zerocode_core::surface_execution::SurfaceExecution;
 
 use super::ConversationRuntime;
 use super::MAX_SLEEP_TOOL_DURATION_MS;
@@ -43,7 +42,6 @@ pub type ConcurrentResultDispatchFn =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolExecutionResult {
     pub text: String,
-    pub surface: Option<SurfaceExecution>,
     /// The pictures this call made, each `(media_type, base64)`. They stand in
     /// its own result, whatever ran beside it.
     pub images: Vec<(String, String)>,
@@ -51,14 +49,8 @@ pub struct ToolExecutionResult {
 
 impl From<String> for ToolExecutionResult {
     fn from(text: String) -> Self {
-        Self { text, surface: None, images: Vec::new() }
+        Self { text, images: Vec::new() }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedToolCall {
-    pub name: String,
-    pub input: String,
 }
 
 impl<C, T> ConversationRuntime<C, T> {
@@ -181,6 +173,10 @@ pub trait ToolExecutor {
     /// for the model: what a fold tells again.
     fn background_commands(&self) -> Option<String> { None }
 
+    /// Whether a helper that the host's tools started still works. The host of a
+    /// helper says no: it cannot tell one it started from one beside it.
+    fn helper_at_work(&self) -> bool { false }
+
     /// A finished call, before hooks add text to its result. The host can
     /// report successful skill loads with the provider's original call id.
     fn note_successful_tool(&self, _call_id: &str, _tool: &str, _output: &str) {}
@@ -206,14 +202,6 @@ pub trait ToolExecutor {
         input: &str,
     ) -> Result<ToolExecutionResult, ToolError> {
         self.execute(tool_name, input).map(ToolExecutionResult::from)
-    }
-
-    fn resolve_call(
-        &self,
-        _tool_name: &str,
-        _input: &str,
-    ) -> Result<Option<ResolvedToolCall>, ToolError> {
-        Ok(None)
     }
 
     /// The permission mode `tool_name` declares it needs, where the

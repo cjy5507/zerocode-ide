@@ -234,6 +234,35 @@ fn an_attended_poll_starts_in_the_background_and_ends_as_written_once() {
     let _ = fs::remove_dir_all(cwd);
 }
 
+/// The work browser is what `PATH` holds under its name: an answer that offers
+/// `Computer` names it, and its command is one like any other — the shim the
+/// window installs, run once, with the page as its output.
+#[cfg(unix)]
+#[test]
+fn the_work_browser_on_path_is_named_beside_computer_and_run_by_the_shell() {
+    mod surface_host {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/zerocode-core/tests/support/surface_host.rs"));
+    }
+    let cwd = sandbox_disabled_cwd("bash-browser-cwd");
+    fs::write(cwd.join("reply-read"), "fixture page").expect("the page");
+    let host = surface_host::SurfaceHost::start(&cwd, None, zerocode_core::agent_shims::SurfaceShim::Browser);
+    let environment = EnvGuard::set_many(host.environment());
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(cwd.clone()).chain(std::env::split_paths(&inherited))).expect("a PATH");
+    let _environment = environment.set_also("PATH", path);
+
+    let offered = GlobalToolRegistry::builtin()
+        .with_tool_reach(crate::ToolReach::everywhere())
+        .search("select:Computer", 1);
+    assert!(offered.note.is_some_and(|note| note.contains("work browser")), "{:?}", offered.matches);
+    let said = run_tool_in_cwd("bash", &json!({ "command": "zerocode-browser read browser-1" }), &cwd)
+        .expect("the browser command runs");
+    let said: serde_json::Value = serde_json::from_str(&said).expect("json");
+    assert_eq!(said["stdout"], "fixture page", "{said}");
+    assert_eq!(fs::read_to_string(cwd.join("calls")).expect("the calls"), "read\n");
+    let _ = fs::remove_dir_all(&cwd);
+}
+
 #[test]
 fn bash_tool_surfaces_destructive_safety_warning() {
     // A command matching a known destructive pattern still runs but
@@ -277,12 +306,48 @@ fn repl_executes_python_code_in_a_persistent_kernel() {
 
     // The whole point of the kernel: dispatch-level calls share one namespace,
     // so a variable from an earlier call answers a later expression.
-    run_tool("REPL", &json!({"language": "python", "code": "seen = 123"}))
+    run_tool("REPL", &json!({"code": "seen = 123"}))
         .expect("assignment should succeed");
     let result = run_tool("REPL", &json!({"language": "python", "code": "seen + 1"}))
         .expect("follow-up should succeed");
     let output: serde_json::Value = serde_json::from_str(&result).expect("json");
     assert_eq!(output["value"], "124");
+}
+
+/// A helper runs under its parent's session id, and its cells in a kernel of
+/// its own: it sees none of its parent's variables and works in its own folder.
+#[test]
+fn a_helpers_cells_run_in_a_kernel_and_a_folder_of_their_own() {
+    let _env = env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let folders = ["repl-parent-cwd", "repl-helper-cwd"].map(temp_path);
+    let [parent, helper] = folders.each_ref().map(|folder| {
+        fs::create_dir_all(folder).expect("a folder");
+        ToolContext::new().with_cwd(folder.clone())
+    });
+    let helper = helper.with_plan_owner("repl-kernel-helper");
+    parent.set_session_id("repl-kernel-parent");
+    helper.set_session_id("repl-kernel-parent");
+    let cell = |context: &ToolContext, code: &str| {
+        let said = execute_tool(context, "REPL", &json!({"language": "python", "code": code})).expect("the cell runs");
+        serde_json::from_str::<serde_json::Value>(&said).expect("json")["value"].clone()
+    };
+
+    cell(&parent, "seen = 1");
+    let [parents, helpers] = [&parent, &helper].map(|context| {
+        let folder = cell(context, "import os; os.getcwd()");
+        (cell(context, "'seen' in globals()"), folder)
+    });
+    for scope in ["repl-kernel-parent", "repl-kernel-helper"] {
+        crate::repl_kernel::remove_kernel(scope);
+    }
+    for folder in folders {
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    assert_eq!((&parents.0, &helpers.0), (&json!("True"), &json!("False")));
+    assert_ne!(parents.1, helpers.1, "the helper's cell ran in its parent's folder");
 }
 
 #[test]
@@ -294,13 +359,15 @@ fn given_empty_code_when_repl_then_rejects_with_error() {
 }
 
 #[test]
-fn given_unsupported_language_when_repl_then_rejects_with_error() {
-    let result = run_tool("REPL", &json!({"language": "ruby", "code": "puts 1"}));
-
-    let error = result.expect_err("unsupported REPL language should fail");
-    assert!(error
-        .to_string()
-        .contains("unsupported REPL language: ruby"));
+fn another_language_is_refused_with_the_way_to_bash() {
+    for language in ["ruby", "js", "sh"] {
+        let error = run_tool("REPL", &json!({"language": language, "code": "1"}))
+            .expect_err("the REPL runs Python alone")
+            .to_string();
+        for words in ["REPL runs Python", language, "with Bash", "\"code\": string"] {
+            assert!(error.contains(words), "{language}: no {words:?} in {error}");
+        }
+    }
 }
 
 #[test]

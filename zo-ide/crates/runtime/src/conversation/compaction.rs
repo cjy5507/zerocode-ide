@@ -317,20 +317,12 @@ pub enum BudgetExhausted {
     /// transcript uncached on every call — a burn the output-token breaker
     /// never sees, because such turns generate little.
     InputTokens,
-    /// The turn ran too many consecutive verify-class rounds (`Workflow` /
-    /// `WorkflowValidate` / `SpawnMultiAgent` / `Agent`) with no file mutation — a
-    /// "verification treadmill" that keeps planning/validating/spawning without
-    /// making progress. Stopped gracefully so it hands back to the user instead
-    /// of self-verifying forever. See `verify_treadmill`.
-    VerificationTreadmill,
-    /// The tool-call repetition guard ended the turn: the same call kept being
-    /// re-issued with identical input, within one turn or across turns, on a
-    /// turn with no fresh progress to show for it. See `repetition`.
+    /// The turn went round: its last requests asked the same and were told the
+    /// same, and nobody watched it. See `going_round`.
     ///
     /// This stop used to report `None` — indistinguishable from a clean end —
     /// so a host reading the summary treated a loop the harness had to kill as a
-    /// converged turn, and reset the very escalation state the pattern should
-    /// have been feeding.
+    /// converged turn.
     ToolRepetition,
 }
 
@@ -1226,7 +1218,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             // threshold. Promote to full compaction so the transcript is actually
             // summarized (and sealed to the vault) and the loop ends.
             if self.consecutive_microcompacts >= MICROCOMPACT_THRASH_PROMOTION
-                && (self.has_repeated_tool_call() || self.has_cross_turn_repeated_tool_call())
+                && self.has_repeated_tool_call()
             {
                 if let Some(config) = self.compaction_config_if_possible() {
                     return Some(config);
@@ -1257,7 +1249,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             // cannot recover this session, so summarize before precompaction
             // is due.
             if self.consecutive_microcompacts >= MICROCOMPACT_THRASH_PROMOTION
-                && (self.has_repeated_tool_call() || self.has_cross_turn_repeated_tool_call())
+                && self.has_repeated_tool_call()
             {
                 if let Some(config) = self.compaction_config_if_possible() {
                     return Some(config);
@@ -1543,9 +1535,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// round after round, each firing paying a whole-prefix re-bill at
     /// cache-write price to reclaim a sliver. The one exit is the thrash escape
     /// (`consecutive_microcompacts >= MICROCOMPACT_THRASH_PROMOTION` AND
-    /// `has_repeated_tool_call() || has_cross_turn_repeated_tool_call()`), which
-    /// needs a re-read signal the band does not supply on its own. Sessions do
-    /// not pass through the
+    /// `has_repeated_tool_call()`), which needs a re-read signal the band does
+    /// not supply on its own. Sessions do not pass through the
     /// band, they sit pinned at its floor: measured over three days,
     /// 27 of 57 cost-bearing pure-divergence cache-break rows sat at
     /// `prev_cache_read` 740–750k, exactly the precompaction threshold then in
@@ -1944,13 +1935,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             .retain(|reminder| !is_compaction_status_reminder(reminder));
     }
 
-    /// How many full compactions within one turn may still clear the
-    /// repetition-guard state. The first rounds legitimately need the clear
-    /// (evicted results → legitimate recovery re-reads); a third round in the
-    /// SAME turn is the signature of a repetition loop farming the clear to
-    /// stay invisible, so from then on the guard state survives compaction.
-    const REPETITION_CLEAR_MAX_FULL_COMPACTIONS_PER_TURN: usize = 2;
-
     /// Shared post-swap bookkeeping for BOTH auto compaction and the manual
     /// `/compact` command: swap in the compacted session
     /// and re-assert the post-compaction prompt sections — the
@@ -1966,7 +1950,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         if result.removed_message_count == 0 {
             return false;
         }
-        self.resolved_tool_use_fingerprints.get_mut().clear();
         self.session = result.compacted_session;
         // The stretches of dropped thinking name messages of the transcript
         // this round rewrote.
@@ -1981,43 +1964,19 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // estimate's ratio was measured on the history the summary replaced.
         self.consecutive_microcompacts = 0;
         self.context_estimate_ratio = None;
-        self.full_compactions_this_turn = self.full_compactions_this_turn.saturating_add(1);
         // A real compaction just shrank the transcript back below the ceiling:
         // re-arm the pre-compaction early-warning latch so the next climb toward
         // the threshold surfaces the heads-up once more (see `precompaction_warned`).
         self.precompaction_warned = false;
-        if self.full_compactions_this_turn <= Self::REPETITION_CLEAR_MAX_FULL_COMPACTIONS_PER_TURN {
-            // A summarized transcript is a fresh start: clear the cross-turn
-            // re-read tally so a pre-compaction loop signal cannot linger and
-            // mis-fire. The PER-TURN repetition state must reset with the
-            // transcript as well (a mid-turn promotion lands here while the
-            // turn is still running). The evicted results are exactly what
-            // "use the result you already have" pointed at — with them
-            // summarized away, surviving counts and armed fingerprints would
-            // skip the model's legitimate recovery re-reads and the loop the
-            // compaction was promoted to break would sail right through it.
-            // Mirrors the mutation-success clear in `note_tool_repetition`.
-            //
-            // Gated on the per-turn full-compaction count: past the cap this
-            // clear is exactly what keeps a repetition loop alive ("loop →
-            // inflate context → compact → guard reset → same loop"), so the
-            // repetition state now SURVIVES further rounds and the guard can
-            // finally accumulate across cycles and trip. The cost of the rare
-            // false positive (a genuinely huge turn compacting a third time,
-            // then re-reading an evicted result a few times) is a bounded
-            // advisory/stop, far cheaper than an unbounded compaction cycle.
-            self.cross_turn_tool_fingerprints.clear();
-            self.tool_fingerprint_counts.clear();
-            self.pathless_fingerprints.clear();
-            self.serial_read_batches = 0;
-            self.serial_reads_nudged = false;
-            self.tool_repetition_pending_hard_stop_fps.clear();
-            self.tool_repetition_hard_stop_fps.clear();
-            self.read_file_ranges_by_path.clear();
-            self.read_file_redundant_advised_paths.clear();
-            self.cross_turn_tool_repetition_pending_hard_stop_fps.clear();
-            self.cross_turn_tool_repetition_hard_stop_fps.clear();
-        }
+        // A summarized transcript is a fresh start: the results that the count
+        // of this turn's calls and the lines shown speak of are gone, so a read
+        // that fetches them back is no repeat.
+        self.tool_fingerprint_counts.clear();
+        self.pathless_fingerprints.clear();
+        self.serial_read_batches = 0;
+        self.serial_reads_nudged = false;
+        self.read_file_ranges_by_path.clear();
+        self.read_file_redundant_advised_paths.clear();
 
         // Re-assert the compaction notice through the transient-reminder
         // channel (it rides the newest user wire message) so the model is

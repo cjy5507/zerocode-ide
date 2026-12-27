@@ -821,7 +821,7 @@ mod tests {
                     })
                     .unwrap_or_else(|| panic!("{place}: `{id}` was refused"));
                 let repeat = REPEATS.contains(&id);
-                if repeat != output.contains("occurrence #2") {
+                if repeat != output.contains("same permission class") {
                     unfolded.push(format!("{place}: {id}: {output}"));
                 }
                 // A repeat names the phase and what not to do, as the

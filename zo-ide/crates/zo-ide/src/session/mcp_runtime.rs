@@ -364,7 +364,7 @@ impl RuntimeMcpState {
         // its base64, so the payload is not sent twice.
         let images = take_tool_call_images(&mut result);
         render_tool_call_result(qualified_tool_name, &result)
-            .map(|text| runtime::ToolExecutionResult { text, surface: None, images })
+            .map(|text| runtime::ToolExecutionResult { text, images })
     }
 
     /// Show the model what a server offers now, where its own answer differed

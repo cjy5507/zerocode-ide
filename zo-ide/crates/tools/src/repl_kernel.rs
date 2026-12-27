@@ -1,11 +1,11 @@
 //! Session-persistent Python kernel behind the `REPL` tool.
 //!
-//! The one-shot REPL path (`python3 -c <code>`) forgets everything between
-//! calls, so every follow-up pays to re-read and re-parse state the model
-//! already computed. This module keeps ONE Python process per (session,
-//! language) alive across tool calls: variables, imports, functions, and
-//! parsed data survive turns — and context compaction, since the state lives
-//! in the child process rather than in the transcript.
+//! A program started anew for each call forgets everything between calls, so
+//! every follow-up pays to re-read and re-parse state the model already
+//! computed. This module keeps ONE Python process per conversation alive across
+//! tool calls: variables, imports, functions, and parsed data survive turns —
+//! and context compaction, since the state lives in the child process rather
+//! than in the transcript.
 //!
 //! Design constraints, in order:
 //! - **No runtime dependencies.** The bootstrap is stdlib-only Python fed via
@@ -38,8 +38,8 @@ use serde_json::json;
 use super::error::ToolError;
 
 /// Default per-exec deadline. A persistent kernel read with no deadline would
-/// hang the tool forever on an infinite loop, so unlike the one-shot path the
-/// persistent path always has one; mirrors the `bash` tool's default.
+/// hang the tool forever on an infinite loop, so there always is one; mirrors
+/// the `bash` tool's default.
 const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_millis(120_000);
 
 /// Byte caps applied on the Rust side before the result enters the transcript.
@@ -57,9 +57,9 @@ pub(crate) const BRIDGE_REPORT_MAX_BYTES: usize = MAX_STREAM_BYTES;
 /// milliseconds; seconds mean a broken install and should fail loudly.
 const SPAWN_PROBE_TIMEOUT: Duration = Duration::from_millis(10_000);
 
-/// Most kernels one zo process keeps alive at once. Sessions are serial in
-/// practice, but `/clear` mints a new session id while the old session's
-/// kernel would otherwise idle forever — beyond this bound the
+/// Most kernels one zo process keeps alive at once: a conversation's, one for
+/// each of its helpers that ran a cell, and those of the conversations `/clear`
+/// left behind, which would otherwise idle forever. Beyond this bound the
 /// longest-idle kernel is killed when a new one is admitted.
 const MAX_KERNELS: usize = 8;
 
@@ -244,9 +244,9 @@ while True:
 
 /// One live kernel: the child process, its stdin, and the reader-thread
 /// channel its stdout frames arrive on. Held behind a per-kernel mutex so two
-/// concurrent tool calls against the same session serialize (one namespace,
+/// concurrent tool calls of the same conversation serialize (one namespace,
 /// one cell at a time — the same rule Jupyter enforces) without blocking
-/// kernels of other sessions.
+/// kernels of other conversations.
 struct KernelHandle {
     child: Child,
     stdin: ChildStdin,
@@ -431,8 +431,8 @@ fn prune_stale_snapshots(dir: &std::path::Path) {
 
 /// Execute `code` in the persistent kernel for `scope`, spawning one if
 /// needed. `reset` discards any existing kernel first. `scope` is the
-/// isolation key — callers pass the session id so concurrent sessions (and
-/// sub-agents with their own session ids) never share a namespace.
+/// isolation key — callers pass the conversation, so concurrent sessions and
+/// helpers never share a namespace.
 pub(crate) fn execute_persistent_python(
     scope: &str,
     code: &str,
@@ -556,7 +556,7 @@ pub(crate) fn remove_kernel(scope: &str) {
 /// [`MAX_KERNELS`]. Only idle kernels are candidates: a kernel whose mutex is
 /// held is mid-exec, and `try_lock` skipping it is what keeps eviction from
 /// ever tearing down live work. All-busy at the cap leaves the cap soft — one
-/// extra kernel beats blocking a session behind another session's cell.
+/// extra kernel beats blocking a conversation behind another one's cell.
 fn evict_longest_idle_if_full(map: &mut HashMap<String, Arc<Mutex<KernelHandle>>>) {
     if map.len() < MAX_KERNELS {
         return;
@@ -573,7 +573,7 @@ fn evict_longest_idle_if_full(map: &mut HashMap<String, Arc<Mutex<KernelHandle>>
         if let Some(handle) = map.remove(&scope) {
             // try_lock only: a blocking lock here would hold the REGISTRY
             // mutex while waiting out another call's exec (up to its full
-            // timeout), stalling every session's kernel ops. If a racer
+            // timeout), stalling every conversation's kernel ops. If a racer
             // grabbed the kernel between the probe above and now (it cloned
             // the Arc before we took the map lock), the kernel is merely left
             // unregistered — it idles until zo exits and its stdin EOFs, a
@@ -612,8 +612,8 @@ fn spawn_kernel(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // Same rule as the one-shot path: a todo-store override given to this zo
-    // is its own and must not leak into children.
+    // A todo-store override given to this zo is its own and must not leak into
+    // children, as for the Bash runner (`STRIPPED_SESSION_SCOPE_ENV`).
     command.env_remove("ZO_TODO_STORE");
     if let Some(snapshot) = snapshot {
         command.env("ZO_KERNEL_SNAPSHOT", snapshot);

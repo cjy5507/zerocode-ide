@@ -40,7 +40,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::turn_loop::{bash_result_exited_zero, command_is_check_shaped};
-use super::repetition::{fingerprint_tool_call, legacy_repetition_call, TOOL_REPETITION_THRESHOLD};
+use super::repetition::{fingerprint_tool_call, TOOL_REPETITION_THRESHOLD};
 use super::tool::is_concurrency_safe;
 use super::{ApiClient, ContentBlock, ConversationMessage, ConversationRuntime, ToolExecutor};
 use crate::model_router::{RouteTaskComplexity, RubricAxis, COMPLEXITY_AXIS, INTENT_AXIS, RISK_AXIS};
@@ -219,8 +219,8 @@ pub struct StepDecision {
     /// Rungs from the turn's effort: `-1`, `0`, `+1` or `+2`.
     pub delta: i8,
     pub reason: StepReason,
-    /// A strong stuck signal: a red check, the repetition advisory's count,
-    /// or two error batches in a row.
+    /// A strong stuck signal: a red check, the same call a third time, or two
+    /// error batches in a row.
     pub strong: bool,
     /// A weak stuck signal: a second identical call, one error batch.
     pub slipping: bool,
@@ -744,16 +744,17 @@ fn unix_millis() -> u64 {
 pub(super) const SKILL_EFFORT_PREFIX: &str = "[zo:skill-effort]";
 
 /// The shell tool's name, as its results name it.
-const BASH_TOOL: &str = "bash";
+pub(super) const BASH_TOOL: &str = "bash";
 
 /// The desktop tool's name, as a direct call names it.
-const COMPUTER_TOOL: &str = "Computer";
+pub(super) const COMPUTER_TOOL: &str = "Computer";
 
 /// Whether a call drives the desktop: `Computer` itself, or `Computer`
 /// reached through `CapabilityInvoke`.
 fn is_desktop_call(tool_name: &str, tool_input: &str) -> bool {
     tool_name == COMPUTER_TOOL
-        || legacy_repetition_call(tool_name, tool_input).is_some_and(|call| call.name == COMPUTER_TOOL)
+        || crate::permissions::carried_call(tool_name, tool_input)
+            .is_some_and(|(name, _)| name == COMPUTER_TOOL)
 }
 
 /// The command a bash tool input carries, for the check-shaped test.

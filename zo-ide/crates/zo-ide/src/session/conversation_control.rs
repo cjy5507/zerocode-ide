@@ -182,7 +182,6 @@ impl PlainSession {
                 if let Some(summary) = &restored {
                     let count = summary.restored.len() + summary.deleted.len();
                     if count > 0 {
-                        runtime.reset_surface_repetition_state();
                         let mut note = core_types::session::ConversationMessage::user_text(
                             crate::tui::strings::workspace_restored_reminder(summary.target_turn_index, count),
                         );

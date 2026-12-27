@@ -1212,7 +1212,6 @@ mod tests {
             if name == "mcp__ctx7__query" {
                 Ok(runtime::ToolExecutionResult {
                     text: format!("docs for {}", input["q"].as_str().unwrap_or("")),
-                    surface: None,
                     images: vec![("image/png".to_string(), "QUJD".to_string())],
                 })
             } else {
