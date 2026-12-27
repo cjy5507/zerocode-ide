@@ -306,7 +306,7 @@ fn repl_executes_python_code_in_a_persistent_kernel() {
 
     // The whole point of the kernel: dispatch-level calls share one namespace,
     // so a variable from an earlier call answers a later expression.
-    run_tool("REPL", &json!({"language": "python", "code": "seen = 123"}))
+    run_tool("REPL", &json!({"code": "seen = 123"}))
         .expect("assignment should succeed");
     let result = run_tool("REPL", &json!({"language": "python", "code": "seen + 1"}))
         .expect("follow-up should succeed");
@@ -359,13 +359,15 @@ fn given_empty_code_when_repl_then_rejects_with_error() {
 }
 
 #[test]
-fn given_unsupported_language_when_repl_then_rejects_with_error() {
-    let result = run_tool("REPL", &json!({"language": "ruby", "code": "puts 1"}));
-
-    let error = result.expect_err("unsupported REPL language should fail");
-    assert!(error
-        .to_string()
-        .contains("unsupported REPL language: ruby"));
+fn another_language_is_refused_with_the_way_to_bash() {
+    for language in ["ruby", "js", "sh"] {
+        let error = run_tool("REPL", &json!({"language": language, "code": "1"}))
+            .expect_err("the REPL runs Python alone")
+            .to_string();
+        for words in ["REPL runs Python", language, "with Bash", "\"code\": string"] {
+            assert!(error.contains(words), "{language}: no {words:?} in {error}");
+        }
+    }
 }
 
 #[test]

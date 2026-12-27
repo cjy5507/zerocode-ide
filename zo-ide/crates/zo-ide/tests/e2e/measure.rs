@@ -942,7 +942,7 @@ pub const PROGRAMS_OVER: &str = "r23-programs-over";
 fn program_sse(seconds: u64, input_tokens: u32) -> String {
     let mut body = message_start("msg_r23_program", input_tokens);
     let code = format!(
-        "left={}; while [ ! -e {PROGRAMS_OVER} ] && [ $left -gt 0 ]; do left=$((left - 1)); sleep 0.1; done",
+        "import os, time\nfor _ in range({}):\n    if os.path.exists('{PROGRAMS_OVER}'):\n        break\n    time.sleep(0.1)",
         seconds * 10
     );
     append_tool_use(
@@ -950,7 +950,7 @@ fn program_sse(seconds: u64, input_tokens: u32) -> String {
         0,
         "toolu_r23_program",
         "REPL",
-        &json!({"language": "sh", "code": code}).to_string(),
+        &json!({"code": code}).to_string(),
     );
     finish_tool_message(&mut body, input_tokens);
     body

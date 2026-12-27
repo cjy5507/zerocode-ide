@@ -1,11 +1,11 @@
 //! Session-persistent Python kernel behind the `REPL` tool.
 //!
-//! The one-shot REPL path (`python3 -c <code>`) forgets everything between
-//! calls, so every follow-up pays to re-read and re-parse state the model
-//! already computed. This module keeps ONE Python process per (session,
-//! language) alive across tool calls: variables, imports, functions, and
-//! parsed data survive turns — and context compaction, since the state lives
-//! in the child process rather than in the transcript.
+//! A program started anew for each call forgets everything between calls, so
+//! every follow-up pays to re-read and re-parse state the model already
+//! computed. This module keeps ONE Python process per conversation alive across
+//! tool calls: variables, imports, functions, and parsed data survive turns —
+//! and context compaction, since the state lives in the child process rather
+//! than in the transcript.
 //!
 //! Design constraints, in order:
 //! - **No runtime dependencies.** The bootstrap is stdlib-only Python fed via
@@ -38,8 +38,8 @@ use serde_json::json;
 use super::error::ToolError;
 
 /// Default per-exec deadline. A persistent kernel read with no deadline would
-/// hang the tool forever on an infinite loop, so unlike the one-shot path the
-/// persistent path always has one; mirrors the `bash` tool's default.
+/// hang the tool forever on an infinite loop, so there always is one; mirrors
+/// the `bash` tool's default.
 const DEFAULT_EXEC_TIMEOUT: Duration = Duration::from_millis(120_000);
 
 /// Byte caps applied on the Rust side before the result enters the transcript.
@@ -612,8 +612,8 @@ fn spawn_kernel(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // Same rule as the one-shot path: a todo-store override given to this zo
-    // is its own and must not leak into children.
+    // A todo-store override given to this zo is its own and must not leak into
+    // children, as for the Bash runner (`STRIPPED_SESSION_SCOPE_ENV`).
     command.env_remove("ZO_TODO_STORE");
     if let Some(snapshot) = snapshot {
         command.env("ZO_KERNEL_SNAPSHOT", snapshot);

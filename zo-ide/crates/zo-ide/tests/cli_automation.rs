@@ -1690,7 +1690,7 @@ async fn stop_a_run_whose_helper_waits_for_a_program(tool: &str, work: &Value) {
     let program = format!(": > '{}'; sleep 7; : > '{}'", started.display(), ended.display());
     let (address, requests, server) = spawn_cancel_sse_server(vec![
         preamble_and_call_sse("맡깁니다", "toolu_helper", tool, work),
-        preamble_and_call_sse("프로그램을 돌립니다", "toolu_program", "REPL", &json!({"language": "sh", "code": program})),
+        preamble_and_call_sse("프로그램을 돌립니다", "toolu_program", "REPL", &cell_that_runs(&program)),
         plain_text_sse("msg_after_stop", "새 답"),
     ])
     .await;
@@ -1719,7 +1719,7 @@ async fn a_stopped_run_merges_what_its_fan_out_finished_in_worktrees() {
     git(&f.cwd, &["-c", "user.name=dev", "-c", "user.email=dev@example.test", "commit", "-q", "--allow-empty", "-m", "start"]);
     let program = format!("pwd > '{}'/started-$$; sleep 2; : > made-$$", f.root.path().display());
     let member = json!({"subagent_type": "general-purpose", "prompt": "run the program"});
-    let in_a_worktree = preamble_and_call_sse("돌립니다", "toolu_program", "REPL", &json!({"language": "sh", "code": program}));
+    let in_a_worktree = preamble_and_call_sse("돌립니다", "toolu_program", "REPL", &cell_that_runs(&program));
     let (address, requests, server) = spawn_cancel_sse_server(vec![
         preamble_and_call_sse("나눕니다", "toolu_members", "SpawnMultiAgent", &json!({"agents": [member, member]})),
         in_a_worktree.clone(),
@@ -1734,8 +1734,10 @@ async fn a_stopped_run_merges_what_its_fan_out_finished_in_worktrees() {
     server.abort();
 
     assert_eq!(output.status.code(), Some(1), "{}", diagnostic(&output));
-    for started in named(f.root.path(), "started-") {
-        let folder = fs::read_to_string(started).unwrap();
+    let folders: std::collections::BTreeSet<String> =
+        named(f.root.path(), "started-").iter().map(|started| fs::read_to_string(started).unwrap()).collect();
+    assert_eq!(folders.len(), 2, "the members worked in one folder: {folders:?}");
+    for folder in folders {
         assert!(!Path::new(folder.trim()).starts_with(&f.cwd), "a member without a worktree of its own: {folder}");
     }
     assert_eq!(named(&f.cwd, "made-").len(), 2, "the members' work is not in the checkout\n{}", diagnostic(&output));
@@ -1755,7 +1757,7 @@ async fn a_stopped_run_starts_no_waiting_member_in_a_worktree() {
     let program = format!("pwd >> '{}'; sleep 2", began.display());
     let member = json!({"subagent_type": "general-purpose", "prompt": "run the program"});
     let members = json!({"concurrency": 1, "agents": [member, member]});
-    let in_a_worktree = preamble_and_call_sse("돌립니다", "toolu_program", "REPL", &json!({"language": "sh", "code": program}));
+    let in_a_worktree = preamble_and_call_sse("돌립니다", "toolu_program", "REPL", &cell_that_runs(&program));
     let (address, _requests, server) = spawn_cancel_sse_server(vec![
         preamble_and_call_sse("나눕니다", "toolu_members", "SpawnMultiAgent", &members),
         in_a_worktree.clone(),
@@ -1858,6 +1860,13 @@ fn one_shot_with_full_access(f: &Fixture, address: std::net::SocketAddr) -> Comm
     let mut command = f.command(&args, None);
     command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
     command
+}
+
+/// The input of a REPL call whose cell waits for `program`, a shell line. No stop
+/// reaches the program.
+#[cfg(unix)]
+fn cell_that_runs(program: &str) -> Value {
+    json!({"code": format!("import subprocess; subprocess.run(['sh', '-c', {}])", json!(program))})
 }
 
 /// Run `command`, press Ctrl-C once `at_work` says so, and wait for its end.
