@@ -6511,14 +6511,16 @@ return zcEncode({ ok: true, value: zcSettleFacts(zcSettleWatch(request.watch), r
 /// frame of it is on its way. A page without a ring says it asked for nothing,
 /// and the blank page a tab began with (`leaves`: it was opened for another)
 /// that it is still loading. A page is `bare` that `read` would answer with not
-/// a word, and that shows nothing without words either.
+/// a word, and that shows nothing without words either: also one whose headers
+/// came and whose first byte did not, for it has no root to look in yet.
 const BROWSER_ARRIVE_BODY: &str = r#"
 const { born, asked } = window.__GUEST_STATE__?.ring?.going?.(request.since) || { born: 0, asked: [] };
 const watch = zcSettleWatch(request.watch), blank = location.href === "about:blank";
 const drawn = "img, svg, canvas, video, iframe, frame, object, embed, input, button, select, textarea";
+const page = document.body || document.documentElement;
 return zcEncode({ ok: true, value: { now: Date.now(), born, asked,
   loading: document.readyState === "loading" || (request.leaves && blank),
-  bare: !blank && ![...document.querySelectorAll(drawn)].some(zcVisible) && !zcShown(document.body || document.documentElement).length,
+  bare: !blank && ![...document.querySelectorAll(drawn)].some(zcVisible) && !(page && zcShown(page).length),
   arriving: zcArriving(watch.roots, watch, request.parseWait), still: Math.round(performance.now() - watch.last) } });
 "#;
 
