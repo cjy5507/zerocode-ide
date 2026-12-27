@@ -13,7 +13,7 @@ pub(crate) use form::{automate_fields, automate_fill, eval_script};
 pub(crate) const BROWSER_CALLBACK_DEADLINE: Duration = Duration::from_secs(5);
 const BROWSER_CALLBACK_CAP: usize = 256_000;
 const BROWSER_READ_CAP: usize = 20_000;
-pub(crate) const BROWSER_READ_FULL_CAP: usize = 80_000;
+const BROWSER_READ_FULL_CAP: usize = 80_000;
 const BROWSER_DOM_CAP: usize = 20_000;
 pub(crate) const BROWSER_TITLE_CAP: usize = 500;
 const BROWSER_URL_CAP: usize = 2_000;
@@ -54,6 +54,10 @@ pub(crate) struct BrowserReadReport {
     pub(crate) dom: Option<String>,
     /// The page's text went on past `text` (t-158182).
     pub(crate) truncated: bool,
+    /// The document and a digest of all its words, whatever of them was asked
+    /// for: a reading with the same one found the page as it was. Nothing where
+    /// the page keeps its clock to itself.
+    pub(crate) seen: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -4325,25 +4329,28 @@ pub(crate) fn network_lines(take: &RingTake) -> String {
 /// its frames and open shadow roots show. A selector read also
 /// returns a reduced DOM copy; it never returns live form values or arbitrary
 /// attributes from the logged-in page.
+///
+/// Behind an act of its agent it asks past the page from before that act
+/// ([`read_past`]).
 pub(crate) async fn automate_read(
     app: &AppHandle,
     state: &AppState,
     label: &str,
     selector: Option<&str>,
+    full: bool,
 ) -> Result<BrowserReadReport, BrowserRefusal> {
     let pane = browser_pane_of(app, state, label)?;
-    read_pane_with_cap(&pane, selector, BROWSER_READ_CAP).await
-}
-
-pub(crate) async fn automate_read_with_cap(
-    app: &AppHandle,
-    state: &AppState,
-    label: &str,
-    selector: Option<&str>,
-    cap: usize,
-) -> Result<BrowserReadReport, BrowserRefusal> {
-    let pane = browser_pane_of(app, state, label)?;
-    read_pane_with_cap(&pane, selector, cap).await
+    let cap = if full {
+        BROWSER_READ_FULL_CAP
+    } else {
+        BROWSER_READ_CAP
+    };
+    read_past(
+        given_before_act(label),
+        || read_pane_with_cap(&pane, selector, cap),
+        |act| await_act(app, state, label, act),
+    )
+    .await
 }
 
 async fn read_pane_with_cap(
@@ -4358,17 +4365,22 @@ async fn read_pane_with_cap(
         &serde_json::json!({ "selector": selector }),
         &format!(
             r#"
-const selected = request.selector === null
-  ? {{ element: document.body || document.documentElement }}
-  : zcSelect(request.selector);
+{BROWSER_OBSERVE_HELPERS}
+const page = document.body || document.documentElement;
+const selected = request.selector === null ? {{ element: page }} : zcSelect(request.selector);
 if (selected.code) return zcFail(selected.code);
 const element = selected.element;
 const whole = zcShown(element).join("\n\n");
+// Which page this is, for the read behind the agent's next act: its document
+// and all its words.
+let seen = "";
+try {{ seen = zcEpoch() + " " + zcDigest(element === page ? whole : zcShown(page).join("\n\n")); }} catch (_) {{}}
 const value = {{
   title: String(document.title || "").slice(0, {BROWSER_TITLE_CAP}),
   url: zcSafeUrl(location.href).slice(0, {BROWSER_URL_CAP}),
   text: "",
   dom: request.selector === null ? null : zcDom(element).slice(0, {BROWSER_DOM_CAP}),
+  seen,
   truncated: false
 }};
 // The text is cut to what the encoder sends beside the rest (t-158182): a
@@ -4432,6 +4444,7 @@ fn parse_read_value(
             .get("truncated")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
+        seen: field("seen", BROWSER_TITLE_CAP),
     })
 }
 
@@ -6560,7 +6573,7 @@ impl Unread {
 }
 
 /// What was done on a tab, as far as its agent has not read it.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct Acts {
     /// The last act, until a look has waited out what it set off.
     last: Option<Act>,
@@ -6571,6 +6584,10 @@ struct Acts {
     line: Option<(Unread, Option<tokio::time::Instant>)>,
     /// When its agent last acted here, until a window has spent that act.
     press: Option<tokio::time::Instant>,
+    /// The last act, waited for or not, and when it was noted.
+    acted: Option<(Act, tokio::time::Instant)>,
+    /// What its agent last read here ([`BrowserReadReport::seen`]).
+    given: Option<String>,
 }
 
 impl Acts {
@@ -6597,10 +6614,11 @@ pub(crate) fn note_act(label: &str, act: Act, unread: Unread) {
     let mut tabs = acts_on_tabs();
     let acts = tabs.entry(label.to_string()).or_default();
     (acts.last, acts.unread) = (Some(act), Some(unread));
+    acts.acted = Some((act, tokio::time::Instant::now()));
 }
 
 fn noted(label: &str) -> Option<Acts> {
-    acts_on_tabs().get(label).copied()
+    acts_on_tabs().get(label).cloned()
 }
 
 /// How long an act lets its page open a window: what Chromium gives a person's
@@ -6755,6 +6773,73 @@ pub(crate) fn shown(label: &str) {
         let unseen = unseen.unwrap_or(Unread::Written);
         acts.line = Some((unseen, Some(tokio::time::Instant::now())));
     }
+}
+
+/// How long a read asks again for a page that still says what its agent last
+/// read there, and how often. Never once the act behind it is
+/// [`BROWSER_ARRIVE_MS`] old: what that brings has come.
+pub(crate) const BROWSER_SAME_WORDS: Duration = Duration::from_millis(600);
+const BROWSER_SAME_WORDS_POLL: Duration = Duration::from_millis(100);
+
+/// The tab's agent is given this page of it. A walk's reads are not its.
+pub(crate) fn note_given(label: &str, seen: &str) {
+    if crate::computer_use::confirm::agents_own() {
+        let given = (!seen.is_empty()).then(|| seen.to_string());
+        acts_on_tabs().entry(label.to_string()).or_default().given = given;
+    }
+}
+
+/// The page a tab's agent read before it acted there.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Former {
+    pub(crate) seen: String,
+    /// When the act was sent, by the wall clock.
+    pub(crate) sent: u64,
+    /// Until when a read that finds this page still asks for another.
+    pub(crate) until: tokio::time::Instant,
+}
+
+/// That page, where the agent was shown none since its act.
+pub(crate) fn given_before_act(label: &str) -> Option<Former> {
+    let own = crate::computer_use::confirm::agents_own();
+    let acts = noted(label).filter(|acts| own && acts.unread >= Some(Unread::Leaving))?;
+    let (seen, (act, at)) = (acts.given?, acts.acted?);
+    let until = (at + Duration::from_millis(BROWSER_ARRIVE_MS))
+        .min(tokio::time::Instant::now() + BROWSER_SAME_WORDS);
+    let sent = act.0;
+    Some(Former { seen, sent, until })
+}
+
+/// A reading of a page, by `read`. One that finds the `former` page is made
+/// again until another stands there or the time is over. What the other one
+/// comes with is waited for by `arrive`, as behind an act that lasted until it
+/// was found, and then it is read. A page that stood is answered as it was
+/// first found: an address it took on since is the next page's.
+pub(crate) async fn read_past<P, F, Q, G>(
+    former: Option<Former>,
+    mut read: P,
+    arrive: Q,
+) -> Result<BrowserReadReport, BrowserRefusal>
+where
+    P: FnMut() -> F,
+    F: std::future::Future<Output = Result<BrowserReadReport, BrowserRefusal>>,
+    Q: FnOnce(Act) -> G,
+    G: std::future::Future<Output = ()>,
+{
+    let report = read().await?;
+    let Some(former) = former.filter(|former| former.seen == report.seen) else {
+        return Ok(report);
+    };
+    while tokio::time::Instant::now() < former.until {
+        tokio::time::sleep(BROWSER_SAME_WORDS_POLL).await;
+        let again = tokio::time::timeout(BROWSER_SAME_WORDS, read()).await;
+        // Another page, or one that does not answer: it is on its way out.
+        if !matches!(&again, Ok(Ok(again)) if again.seen == former.seen) {
+            arrive((former.sent, epoch_ms_now().unsigned_abs())).await;
+            return read().await;
+        }
+    }
+    Ok(report)
 }
 
 /// The rest of a line (`a; b; c`) was written for another page than the one
@@ -6946,7 +7031,13 @@ pub(crate) async fn await_new_tab(state: &AppState, label: &str) {
 /// Stand until what the tab's last act set off has come, so that a look sent
 /// right behind the act reads what the act brought.
 pub(crate) async fn await_last_act(app: &AppHandle, state: &AppState, label: &str) {
-    let Some(act) = last_act(label) else { return };
+    if let Some(act) = last_act(label) {
+        await_act(app, state, label, act).await;
+    }
+}
+
+/// The same for one act on the tab.
+async fn await_act(app: &AppHandle, state: &AppState, label: &str, act: Act) {
     let Ok(pane) = browser_pane_of(app, state, label) else {
         return;
     };

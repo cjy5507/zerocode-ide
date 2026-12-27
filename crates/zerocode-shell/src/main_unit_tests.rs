@@ -34653,11 +34653,13 @@ mod browser_look_settle_pin {
     use super::*;
     use cmd::browser::{
         BROWSER_MARK_HELPERS, BROWSER_MARKS_BODY, BROWSER_NEW_TAB_WAIT, BROWSER_OBSERVE_HELPERS,
-        BROWSER_REMEASURE_BODY, BROWSER_SAME_LINE, BROWSER_SETTLE_BODY, BrowserLook, BrowserReadReport, CLICK_SAID,
-        CLICK_SAID_KEY, HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, PageBox, SettleReport, Unread,
-        arrive_with, boxes_heard_no, held_refusal, hold_settle, input_report, input_said, last_act, line_unread,
-        look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, note_act,
-        note_box, note_new_tab, of_line, page_failure, pressed_rect, read_parsed, settle_held,
+        BROWSER_REMEASURE_BODY, BROWSER_SAME_LINE, BROWSER_SAME_WORDS, BROWSER_SETTLE_BODY, BrowserLook,
+        BrowserReadReport, BrowserRefusal, CLICK_SAID, CLICK_SAID_KEY, Former,
+        HeldSettle, PAGE_SEND_FAILED, PAGE_TIMED_OUT, PageBox, SettleReport, Unread,
+        arrive_with, boxes_heard_no, given_before_act, held_refusal, hold_settle, input_report, input_said, last_act,
+        line_unread, look_after_held_settle, look_after_press, look_of, marks_json, marks_lines, note_act,
+        note_box, note_given, note_new_tab, of_line, page_failure, pressed_rect, read_parsed, read_past,
+        settle_held,
         settle_later_json, settle_with, shown, stand_while, take_boxes, take_held_settle,
         take_new_tabs, unread_since,
         unseen_since, waited_for,
@@ -34665,7 +34667,7 @@ mod browser_look_settle_pin {
     use serde_json::json;
     use std::time::Duration;
     use zerocode_core::agent_browser::{
-        AT_MS_KEY, BROWSER_PARSE_WAIT_MS, BROWSER_SETTLE_MS, BROWSER_SETTLE_QUIET_MS, Settle,
+        AT_MS_KEY, BROWSER_ARRIVE_MS, BROWSER_PARSE_WAIT_MS, BROWSER_SETTLE_MS, BROWSER_SETTLE_QUIET_MS, Settle,
         SettleWhy,
     };
     use zerocode_core::screen_action::{Observe, snapshot};
@@ -34936,6 +34938,7 @@ mod browser_look_settle_pin {
             text: "Mice\nKeys".into(),
             dom: None,
             truncated: false,
+            seen: String::new(),
         };
         let head = "제목: Shop\n주소: https://shop.test/\n";
         assert_eq!(read_words(page(), ""), format!("{head}\nMice\nKeys\n"));
@@ -34944,6 +34947,115 @@ mod browser_look_settle_pin {
             read_words(page(), fields),
             format!("{head}{fields}\nMice\nKeys\n")
         );
+    }
+
+    /// A read behind an act that finds the page its agent read before the act
+    /// asks for another one: until that stands there, which it lets arrive, and
+    /// no longer than its time. Any other read answers as it comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_behind_an_act_asks_past_the_words_from_before_it() {
+        /// What it found and when, after how long it said so, and whether it
+        /// let another page arrive, for 200 ms. `page` is what stands there by
+        /// then; a reading takes 5 ms, or never ends.
+        async fn read(page: fn(u64) -> &'static str) -> (String, String, u64, bool) {
+            let began = tokio::time::Instant::now();
+            let passed = move || u64::try_from(began.elapsed().as_millis()).unwrap();
+            let (sent, arrived) = (epoch_ms_now().unsigned_abs(), std::cell::Cell::new(false));
+            let former = Former {
+                seen: "old".into(),
+                sent,
+                until: began + BROWSER_SAME_WORDS,
+            };
+            let reading = || async move {
+                let taken = passed();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                match page(taken) {
+                    "hangs" => std::future::pending().await,
+                    "gone" => Err(BrowserRefusal::Sent("gone".into())),
+                    seen => Ok(BrowserReadReport {
+                        title: taken.to_string(),
+                        url: String::new(),
+                        text: String::new(),
+                        dom: None,
+                        truncated: false,
+                        seen: seen.into(),
+                    }),
+                }
+            };
+            let arrive = |(from, until): (u64, u64)| {
+                assert!(from == sent && until >= sent, "the act, until another page was found");
+                arrived.set(true);
+                tokio::time::sleep(Duration::from_millis(200))
+            };
+            let report = read_past(Some(former), reading, arrive).await.expect("a page");
+            (report.seen, report.title, passed(), arrived.get())
+        }
+        let found = |seen: &str, at: u64, after, arrived| {
+            (seen.to_string(), at.to_string(), after, arrived)
+        };
+        assert_eq!(read(|_| "new").await, found("new", 0, 5, false), "another at once");
+        // The last wait is begun within the time, and the reading behind it is
+        // heard to its end; the first reading is the answer.
+        assert_eq!(read(|_| "old").await, found("old", 0, 635, false), "it stands");
+        let late = |now| if now < 150 { "old" } else { "new" };
+        assert_eq!(read(late).await, found("new", 415, 420, true));
+        let emptied = |now| match now {
+            0..150 => "old",
+            150..400 => "Searching... 0 results",
+            _ => "new",
+        };
+        assert_eq!(read(emptied).await, found("new", 415, 420, true), "no page half-way");
+        let leaving = |now| if now < 50 { "old" } else if now < 150 { "gone" } else { "new" };
+        assert_eq!(read(leaving).await, found("new", 310, 315, true));
+        let silent = |now| if now < 50 { "old" } else if now < 150 { "hangs" } else { "new" };
+        assert_eq!(read(silent).await, found("new", 905, 910, true));
+
+        // The page from before an act that may have brought another: not before
+        // its agent acted, nor where it only wrote.
+        let tab = "browser-same-words";
+        let given = || given_before_act(tab);
+        let former = |seen: &str, sent, until| {
+            let seen = seen.into();
+            Some(Former { seen, sent, until })
+        };
+        note_given(tab, "old");
+        assert_eq!(given(), None);
+        note_act(tab, (1, 1), Unread::Written);
+        assert_eq!(given(), None);
+        let acted = tokio::time::Instant::now();
+        note_act(tab, (2, 2), Unread::Leaving);
+        assert_eq!(given(), former("old", 2, acted + BROWSER_SAME_WORDS));
+        // What the act brings has come when it is three seconds old.
+        tokio::time::advance(Duration::from_millis(2_900)).await;
+        let come = acted + Duration::from_millis(BROWSER_ARRIVE_MS);
+        assert_eq!(given(), former("old", 2, come));
+        // A walk reads for itself.
+        computer_use::confirm::recorded(false, async {
+            assert_eq!(given(), None);
+            note_given(tab, "a walk's");
+        })
+        .await;
+        assert_eq!(given(), former("old", 2, come));
+        // Whatever look showed its agent the page the act was waited out for.
+        waited_for(tab, (2, 2));
+        assert_eq!(given(), former("old", 2, come));
+        shown(tab);
+        assert_eq!(given(), None, "it was shown the page");
+        // A page that does not say which it is, is compared with nothing.
+        note_given(tab, "");
+        note_act(tab, (3, 3), Unread::Leaving);
+        assert_eq!(given(), None);
+
+        // The door's own read goes that way, and what it found is its agent's
+        // once nothing is waited for any more.
+        let road = block_after(include_str!("cmd/browser.rs"), "pub(crate) async fn automate_read(");
+        let ways = ["read_past(", "given_before_act(label)", "read_pane_with_cap(", "await_act("];
+        assert!(ways.iter().all(|way| road.contains(way)), "{road}");
+        let door = block_after(shipped_backend(), "async fn dispatch_browser_command(");
+        let read = block_after(door, "(\"read\", 2) | (\"read\", 3) => {");
+        let steps = ["automate_read(", "read_aside(", "note_given(&read.label, &report.seen)"]
+            .map(|step| read.find(step).unwrap_or_else(|| panic!("no {step}")));
+        assert!(steps.is_sorted(), "{steps:?}");
     }
 
     /// An act is waited for by the looks that stand until it is done with,

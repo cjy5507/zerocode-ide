@@ -2199,8 +2199,9 @@ pub enum ScrollTarget {
 
 pub const BROWSER_SCROLL_PAGE_PERCENT: u16 = 80;
 
-/// Parse a scroll word. Endpoints, viewport steps and `dx,dy` are the door's own; every
-/// other word is a selector, and the page decides whether it is one.
+/// Parse a scroll word. Endpoints, viewport steps, `dx,dy` and a number alone (how far
+/// down) are the door's own; every other word is a selector, and the page decides
+/// whether it is one.
 pub fn parse_scroll(word: &str) -> Result<ScrollTarget, String> {
     let word = word.trim();
     if word.is_empty() {
@@ -2212,11 +2213,14 @@ pub fn parse_scroll(word: &str) -> Result<ScrollTarget, String> {
     if word == "bottom" {
         return Ok(ScrollTarget::Bottom);
     }
-    if word == "page-up" {
+    if matches!(word, "page-up" | "up") {
         return Ok(ScrollTarget::PageUp);
     }
-    if word == "page-down" {
+    if matches!(word, "page-down" | "down") {
         return Ok(ScrollTarget::PageDown);
+    }
+    if let Ok(dy) = word.parse::<i64>() {
+        return Ok(ScrollTarget::By(0, dy));
     }
     if let Some((dx, dy)) = word.split_once(',')
         && let (Ok(dx), Ok(dy)) = (dx.trim().parse::<i64>(), dy.trim().parse::<i64>())
@@ -3204,6 +3208,10 @@ printf 'ok\n200'
         assert_eq!(parse_scroll("bottom"), Ok(ScrollTarget::Bottom));
         assert_eq!(parse_scroll("page-up"), Ok(ScrollTarget::PageUp));
         assert_eq!(parse_scroll("page-down"), Ok(ScrollTarget::PageDown));
+        assert_eq!(parse_scroll("up"), Ok(ScrollTarget::PageUp));
+        assert_eq!(parse_scroll("down"), Ok(ScrollTarget::PageDown));
+        assert_eq!(parse_scroll("1500"), Ok(ScrollTarget::By(0, 1500)));
+        assert_eq!(parse_scroll("-400"), Ok(ScrollTarget::By(0, -400)));
         assert_eq!(parse_scroll("0,-400"), Ok(ScrollTarget::By(0, -400)));
         assert_eq!(
             parse_scroll("#comments > li:nth-child(3)"),
