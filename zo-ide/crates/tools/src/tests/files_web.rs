@@ -2054,3 +2054,67 @@ fn an_overwritten_file_reads_back_without_the_content_it_was_sent() {
     assert!(!shown.contains("new line 5 of the port"), "the content just sent is not sent back: {shown}");
     assert!(shown.contains("old line 5"), "what the overwrite took away stays: {shown}");
 }
+
+/// A turn that nobody watches is known to go round by the same calls and the
+/// same answers (`going_round.rs` of `runtime`). So what one of these tools
+/// reads twice comes back in the same words, however long it took this time and
+/// however late it is. A tool that reads belongs in the list below.
+#[test]
+fn what_is_read_twice_is_told_in_the_same_words() {
+    let local = allow_local_web();
+    let folder = sandbox_disabled_cwd("read-twice");
+    fs::create_dir_all(folder.join("more")).expect("a folder");
+    fs::write(folder.join("a.rs"), "fn a() {}\n").expect("a file");
+    let slow = folder.join("slow");
+    let answers_late = slow.clone();
+    let server = TestServer::spawn(Arc::new(move |_request_line: &str| {
+        if answers_late.exists() {
+            thread::sleep(Duration::from_millis(40));
+        }
+        HttpResponse::html(200, "OK", r#"<a class="result__a" href="https://docs.rs/reqwest">Reqwest docs</a>"#)
+    }));
+    let _base = Var::set(&local.0, "ZO_WEB_SEARCH_BASE_URL", format!("http://{}/search", server.addr()));
+    let _agents = Var::set(&local.0, "ZO_AGENT_STORE", folder.join("agents"));
+    let context = ToolContext::new()
+        .with_cwd(folder.clone())
+        .with_tasks(runtime::task_registry::TaskRegistry::new_in_memory());
+    context.set_session_id("read-twice");
+    let calls = [
+        ("read_file", json!({"path": "a.rs"})),
+        ("glob_search", json!({"pattern": "*.rs"})),
+        ("grep_search", json!({"pattern": "fn a"})),
+        ("bash", json!({"command": "cat a.rs; [ ! -e slow ] || sleep 0.04"})),
+        ("REPL", json!({"code": "import os, time\ntime.sleep(0.04 * os.path.exists('slow'))\n1 + 1"})),
+        ("WebSearch", json!({"query": "rust web search"})),
+        ("WebFetch", json!({"url": format!("http://{}/page", server.addr())})),
+        ("ToolSearch", json!({"query": "select:REPL"})),
+        ("TaskList", json!({})),
+        ("ListAgents", json!({})),
+        ("SendMessage", json!({"to": "nobody", "message": "hello"})),
+    ];
+    let ask = || {
+        calls.each_ref().map(|(tool, input)| {
+            execute_tool(&context, tool, input).unwrap_or_else(|error| panic!("{tool}: {error}"))
+        })
+    };
+
+    // The first cell starts the interpreter, and says so.
+    ask();
+    let at_once = ask();
+    for file in 0..2_000 {
+        fs::write(folder.join(format!("more/{file}.txt")), "").expect("a file to walk past");
+    }
+    fs::write(slow, "").expect("the mark that slows them");
+    // A clock of whole seconds goes on as well.
+    thread::sleep(Duration::from_millis(1_100));
+    let later = ask();
+    crate::repl_kernel::remove_kernel("read-twice");
+    let _ = fs::remove_dir_all(folder);
+    let mut told_anew = Vec::new();
+    for ((tool, _), (once, twice)) in calls.iter().zip(at_once.iter().zip(&later)) {
+        if once != twice {
+            told_anew.push(format!("{tool} says it anew:\n{once}\n{twice}"));
+        }
+    }
+    assert!(told_anew.is_empty(), "{}", told_anew.join("\n\n"));
+}

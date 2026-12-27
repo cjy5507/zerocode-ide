@@ -43,6 +43,7 @@ const LONGER_THAN_A_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// What is new each time and tells nothing: a shell call's note, the file that holds a run cut in memory, and in
 /// the answers of the two tools that say how long they took: times, marks, the hash of a cut answer with its times.
+/// zo's other tools that read write no clock (`what_is_read_twice_is_told_in_the_same_words` in `tools`). One of an outside tool is news.
 static NOTE: LazyLock<Regex> = LazyLock::new(|| pattern(r#",?\s*"description":\s*"(?:[^"\\]|\\.)*""#));
 const TELL_THE_TIME: [&str; 2] = ["Computer", "Jev"];
 const TIMES: &str = r"\w+Ms|(?:\w+_)?ms|snapshotId|sha256";
