@@ -908,22 +908,32 @@ impl Display for ApiError {
             }
             Self::UnsupportedProvider(provider) => {
                 let setting = provider.metadata();
-                let own_server = format!("{} for a server of your own", setting.base_url_env);
+                let (key, url) = (setting.auth_env, setting.base_url_env);
+                // zo reads the window's accounts anew each time, and a variable only when it starts. A word stands
+                // behind each value that is copied: a double click takes a full stop along with it.
                 let way = match provider {
-                    ProviderKind::Anthropic => format!("Sign in to Claude: {}", crate::sign_in::CLAUDE.road),
-                    ProviderKind::OpenAi => {
-                        format!("Sign in to ChatGPT: {}; or export {}, or {own_server}", crate::sign_in::CHATGPT.road, setting.auth_env)
-                    }
-                    ProviderKind::Google => format!("Sign in to Gemini: {}; or export {own_server}", crate::sign_in::GEMINI.road),
+                    ProviderKind::Anthropic => format!("Sign in to Claude: {}, then retry.", crate::sign_in::CLAUDE.road),
+                    ProviderKind::OpenAi => format!(
+                        "Sign in to ChatGPT in the window's Settings › Codex accounts and choose that account, then \
+                         retry. Or start zo again with {key} set, with {url} set to a server of your own, or, after \
+                         `codex login`, with CODEX_HOME set to its folder (~/.codex)."
+                    ),
+                    // The key first: an agent in zo's own process cannot run on an Antigravity login, and zo takes
+                    // that login before a key.
+                    ProviderKind::Google => format!(
+                        "Start zo again with {key} set, or with {url} set to a server of your own. The \
+                         conversation itself, though not all of its agents, can also run on an Antigravity account: \
+                         choose one in the window's Settings › Antigravity accounts, then retry."
+                    ),
                     // The Grok CLI's login does not pass here by itself: the switch lets it speak.
                     ProviderKind::Xai => format!(
-                        "Export {}, or {own_server}; or, to use the Grok CLI's login (`grok login`), export {EXPERIMENTAL_PROVIDERS_ENV}=1",
-                        setting.auth_env
+                        "Start zo again with {key} set, with {url} set to a server of your own, or, after \
+                         `grok login`, with {EXPERIMENTAL_PROVIDERS_ENV}=1 set."
                     ),
                     // It asks for no key, only for its address.
-                    ProviderKind::Ollama => format!("Export {}={}", setting.base_url_env, setting.default_base_url),
+                    ProviderKind::Ollama => format!("Start zo again with {url}={} set.", setting.default_base_url),
                 };
-                write!(f, "{provider} is not set up on this machine{HINT_SEPARATOR}{way}, then retry.")
+                write!(f, "{provider} is not set up on this machine.{HINT_SEPARATOR}{way}")
             }
             Self::MissingAuthRouteCredentials { provider, route } => write!(
                 f,

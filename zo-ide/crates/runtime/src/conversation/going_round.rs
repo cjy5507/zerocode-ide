@@ -43,10 +43,11 @@ const LONGER_THAN_A_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// What is new each time and tells nothing: a shell call's note, the file that holds a run cut in memory, and in
 /// the answers of the two tools that say how long they took: times, marks, the hash of a cut answer with its times.
+/// The times stand here by name: one of that shape, `modifiedMs`, says when a recipe was saved and is news.
 /// zo's other tools that read write no clock (`what_is_read_twice_is_told_in_the_same_words` in `tools`). One of an outside tool is news.
 static NOTE: LazyLock<Regex> = LazyLock::new(|| pattern(r#",?\s*"description":\s*"(?:[^"\\]|\\.)*""#));
 const TELL_THE_TIME: [&str; 2] = ["Computer", "Jev"];
-const TIMES: &str = r"\w+Ms|(?:\w+_)?ms|snapshotId|sha256";
+const TIMES: &str = r"duration\w+|elapsedMs|waitedMs|resolveMs|(?:look_|at_epoch_)?ms|snapshotId|sha256";
 static TIME: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r#""(?:{TIMES})":\s*"?[^",\s}}]+"?"#)));
 static OUTPUT_FILE: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"{}[\\/]+[\w.-]+", crate::bash::RAW_SPILLS)));
 
@@ -308,9 +309,9 @@ mod tests {
             let printed = |at: u32| told(BASH_TOOL, line, &run(lines, &format!(r#"{{"{mark}": {at}}}"#), "/tmp/run.log"));
             assert_ne!(printed(3), printed(4), "{lines} {mark}");
         }
-        // A count is no time, whatever its name ends with.
-        let found = |items: u32| told("Computer", "{}", &json!({"items": items}).to_string());
-        assert_ne!(found(3), found(4));
+        // When a recipe was saved is news, also where its name says a time.
+        let recipe = |saved: u32| told("Computer", "{}", &json!({"recipes": [{"name": "a", "modifiedMs": saved}]}).to_string());
+        assert_ne!(recipe(3), recipe(4));
 
         let mut failed = batch(BASH_TOOL, line, "a\nb");
         let ContentBlock::ToolResult { is_error, .. } = &mut failed[1].blocks[0] else { panic!("the answer") };

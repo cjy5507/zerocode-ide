@@ -1194,10 +1194,11 @@ where
             self.record_lifecycle_hook_audit("lifecycle_hook_started", event, command_count, None);
         }
 
-        // The end of a conversation belongs to no turn: the stop of its last one is
-        // no reason to leave out what the person wants done at the end.
-        let stop = (event != HookEvent::SessionEnd).then_some(&self.hook_abort_signal);
-        let result = self.hook_runner.run_lifecycle_event_with_context(event, context, stop);
+        let result = self.hook_runner.run_lifecycle_event_with_context(
+            event,
+            context,
+            Some(&self.hook_abort_signal),
+        );
         if command_count > 0 {
             self.record_lifecycle_hook_audit(
                 "lifecycle_hook_finished",

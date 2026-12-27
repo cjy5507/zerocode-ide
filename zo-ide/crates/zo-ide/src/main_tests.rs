@@ -286,6 +286,6 @@ fn a_refusal_names_the_folder_zo_was_started_in() {
     // A turn that failed in a session that ran.
     assert_eq!(
         super::terminal_exit_line("turn cancelled by user", Some(Path::new("/tmp/elsewhere")), true),
-        "zo stopped: turn cancelled by user"
+        "zo stopped in /tmp/elsewhere: turn cancelled by user"
     );
 }
