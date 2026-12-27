@@ -3,16 +3,18 @@
 //! unpacked *beside* the running one, and the one rename that swaps them.
 //!
 //! Every judgement lives in `update_runtime` and is pure; this file only
-//! touches the file system, and touches the running bundle in exactly one
-//! place — [`swap_in`], which `relaunch_window` calls right before the
-//! restart. Nothing here overwrites a running binary: the new bundle
+//! touches the file system (and starts the staged app once, [`start_once`]),
+//! and touches the running bundle in exactly one place — [`swap_in`], which
+//! `relaunch_window` calls right before the restart. Nothing here overwrites a running binary: the new bundle
 //! is renamed into place and the old one renamed aside, so the process that
 //! is still running keeps the inodes it mapped
 //! (deploy-overwrite-kills-running-binary).
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
+use crate::proc::quiet_command;
 use crate::update_runtime::{
     self, FailureWord, HistoryCache, RELEASES_CACHE_FILE, retired_bundle_path, staged_bundle_path,
 };
@@ -173,6 +175,22 @@ fn unpack_app(archive: impl Read, staged: &Path) -> Result<(), StageError> {
     Ok(())
 }
 
+/// Start the staged app's `executable` once, for its version alone, while the
+/// person works. macOS checks a newly written app whole at its first start
+/// (2.9 s before `main`, measured 2026-12-27) and keeps the answer through the
+/// rename, so the restart finds the check done (0.02 s). Nobody waits for the
+/// run, and the update stands however it ends.
+pub(crate) fn start_once(executable: PathBuf) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let _ = quiet_command(executable)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    })
+}
+
 /// The one swap: the running bundle steps aside as `<Name>.app.old` (a
 /// previous `.old` is removed first) and the staged bundle takes its name.
 /// Two renames on one volume; the running process keeps its inodes.
@@ -301,6 +319,32 @@ mod tests {
             swap_in(&bundle, &staged).is_err(),
             "nothing staged is an error, not a swap"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_staged_app_is_started_once_for_its_version_alone() {
+        let home = tempfile::tempdir().unwrap();
+        let bundle = fake_bundle(home.path(), "old");
+        let says = b"#!/bin/sh\necho \"$@\" >> \"$0.asked\"\n";
+        let tarball = archive(
+            home.path(),
+            "Demo.app",
+            &[("Contents/MacOS/demo", says, 0o755)],
+        );
+        let staged = stage_beside(&bundle, &tarball).expect("staged");
+        start_once(staged.join("Contents/MacOS/demo"))
+            .join()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(staged.join("Contents/MacOS/demo.asked")).unwrap(),
+            "--version\n"
+        );
+        // An app that does not start costs the update nothing.
+        start_once(staged.join("Contents/MacOS/missing"))
+            .join()
+            .unwrap();
+        swap_in(&bundle, &staged).expect("swapped");
     }
 
     #[test]

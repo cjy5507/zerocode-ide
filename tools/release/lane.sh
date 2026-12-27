@@ -1074,6 +1074,9 @@ swap_app() {
   [ -n "$app" ] || { log "no .app bundle under $(target_dir root-release)"; return 1; }
   stub_log "swap-app"
   rm -rf "$new" && copy_tree "$app" "$new" || return 1
+  # macOS checks a new app whole at its first start (2.9 s) and keeps the answer through the mv: paid here, not at the
+  # person's restart. An app that cannot say its version takes nobody's place.
+  is_dry || "$new/Contents/MacOS/$APP_BIN" --version > /dev/null || { log "the new app does not start"; return 1; }
   rm -rf "$old"; [ -d "$cur" ] && { mv "$cur" "$old" || return 1; }
   mv "$new" "$cur" || return 1
   record_installed app "$SHA"

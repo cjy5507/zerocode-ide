@@ -443,17 +443,20 @@ pub(crate) fn update_install(
         }
         return Ok(report(&state, &held, None));
     }
-    let bundle = std::env::current_exe()
+    let running = std::env::current_exe()
         .ok()
-        .and_then(|exe| feed::app_bundle_of(&exe));
-    let phase = match bundle {
+        .and_then(|exe| Some((feed::app_bundle_of(&exe)?, exe)));
+    let phase = match running {
         None => Phase::Failed {
             word: FailureWord::NotABundle,
             detail: String::new(),
         },
-        Some(bundle) => match update_store::stage_beside(&bundle, &archive) {
+        Some((bundle, exe)) => match update_store::stage_beside(&bundle, &archive) {
             Ok(staged) => {
                 let _ = std::fs::remove_file(&archive);
+                if let Ok(inside) = exe.strip_prefix(&bundle) {
+                    update_store::start_once(staged.join(inside));
+                }
                 let mut guard = held.lock();
                 guard.archive = None;
                 guard.staged = Some((version.clone(), staged));

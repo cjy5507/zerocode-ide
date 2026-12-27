@@ -709,6 +709,12 @@ class Syntax(LaneCase):
         just = (REPO / "justfile").read_text()
         self.assertIn('"createUpdaterArtifacts":false', just.split("package-macos:")[1].split("package-windows:")[0])
 
+    def test_the_new_app_is_started_once_before_it_takes_the_name(self):
+        swap = (REPO / "tools/release/lane.sh").read_text().split("\nswap_app() {")[1].split("\n}\n")[0]
+        started = swap.index('"$new/Contents/MacOS/$APP_BIN" --version')
+        self.assertLess(swap.index('copy_tree "$app" "$new"'), started)
+        self.assertLess(started, swap.index('mv "$cur" "$old"'))
+
     def test_installer_uses_updater_public_key(self):
         expected = json.loads(
             (REPO / "crates" / "zerocode-shell" / "tauri.conf.json").read_text(encoding="utf-8")
