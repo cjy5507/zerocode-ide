@@ -8352,13 +8352,13 @@ impl App {
         // 턴 task 가 패닉으로 죽었으면 세션이 돌아오지 않는다 — 그때도 화면
         // 정리는 마쳤으니 훅·영속만 건너뛴다.
         let session = self.session.as_mut()?;
-        session.fire_session_end(hook_reason(reason));
+        session.record_end(hook_reason(reason));
         if let Some(reporter) = self.ui.reporter.as_ref() {
             reporter
                 .session_end(&session.handle.id, hook_reason(reason))
                 .await;
         }
-        let _ = session.persist();
+        session.fire_session_end(hook_reason(reason));
         // 요약은 **영속 뒤**에 뜬다: 재개 힌트는 트랜스크립트가 실재하고 비어
         // 있지 않을 때만 서기 때문이다(codex `rollout_path_is_resumable`).
         summary::session_summary(
@@ -8837,7 +8837,7 @@ impl App {
                 self.subagent_frame_relay = None;
                 let previous_summary = self.session.take().map(|mut previous| {
                     let reason = if clear_terminal { "clear" } else { "new" };
-                    previous.fire_session_end(reason);
+                    previous.record_end(reason);
                     if let Some(reporter) = self.ui.reporter.as_ref() {
                         if let Ok(rt) = tokio::runtime::Handle::try_current() {
                             tokio::task::block_in_place(|| {
@@ -8845,7 +8845,7 @@ impl App {
                             });
                         }
                     }
-                    let _ = previous.persist();
+                    previous.fire_session_end(reason);
                     summary::session_summary(
                         self.ui.usage,
                         &previous.handle.id,
@@ -9026,7 +9026,7 @@ impl App {
                 let mut previous_summary = None;
                 if let Some(mut previous) = self.session.take() {
                     let reason = hook_reason(ExitReason::UserExit);
-                    previous.fire_session_end(reason);
+                    previous.record_end(reason);
                     if let Some(reporter) = self.ui.reporter.as_ref() {
                         if let Ok(rt) = tokio::runtime::Handle::try_current() {
                             tokio::task::block_in_place(|| {
@@ -9034,7 +9034,7 @@ impl App {
                             });
                         }
                     }
-                    let _ = previous.persist();
+                    previous.fire_session_end(reason);
                     previous_summary = summary::session_summary(
                         self.ui.usage,
                         &previous.handle.id,
