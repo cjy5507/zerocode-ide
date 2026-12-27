@@ -2870,7 +2870,7 @@ async fn tty_plain_one_shot_cancel_restores_paste_mode_on_error() {
         .expect("TTY --plain must restore bracketed paste on cancel error");
     assert!(off > on, "PASTE_MODE_OFF must follow PASTE_MODE_ON: {stdout_text:?}");
     assert!(
-        stdout_text.contains("zo stopped: turn cancelled by user") && !stdout_text.contains("could not start"),
+        stdout_text.contains("zo stopped in ") && stdout_text.contains(": turn cancelled by user"),
         "the run had begun: {stdout_text:?}"
     );
     assert_eq!(requests.lock().await.len(), 1);

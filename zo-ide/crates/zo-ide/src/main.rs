@@ -119,14 +119,14 @@ fn say_on_the_terminal(error: &str, json_output: bool, had_started: bool) {
     }
 }
 
-/// That line: zo's own reason, on one line. A zo that never got to work also names the
-/// folder it was started in, because a conversation is looked up in that folder's store.
+/// That line: whether the open session had gone to its front end, the folder zo stands in — a
+/// conversation is looked up in that folder's store — and zo's own reason, on one line.
 fn terminal_exit_line(error: &str, cwd: Option<&std::path::Path>, had_started: bool) -> String {
     let said = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    let ended = if had_started { "zo stopped" } else { "zo could not start" };
     match cwd {
-        _ if had_started => format!("zo stopped: {said}"),
-        Some(cwd) => format!("zo could not start in {}: {said}", cwd.display()),
-        None => format!("zo could not start: {said}"),
+        Some(cwd) => format!("{ended} in {}: {said}", cwd.display()),
+        None => format!("{ended}: {said}"),
     }
 }
 
