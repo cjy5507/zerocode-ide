@@ -90,7 +90,7 @@ This file is the short form: the routing above, the roads, the command names, th
 |---|---|
 | `browser-tabs.md` | you work in a built-in browser tab: opening, the person's pause or hand and `workspace_paused`, the revision a mutation carries, `upload`, `diagnose`, `tabs`, `console`, `network` |
 | `web-forms.md` | a page has a form: `fields`, `fill`, a script step, dates, suggestion lists, dialogs, a read-only field a window picks |
-| `observation.md` | you judge what a look shows: the bounds on unchanged looks, `--no-screenshot`, OCR, `observe --diff --settle`, `watch`, marks |
+| `observation.md` | you judge what a look shows: `--no-screenshot`, OCR, `observe --diff --settle`, `watch`, marks |
 | `handoff-recipes.md` | a look shows no progress, an action must be undone, the person must act (`handoff`, a one-time code), or you save, run or schedule a recipe |
 | `app-and-desktop.md` | the core loop and every `zerocode-computer` verb for one app's window, and the desktop verbs with no app named |
 | `batch-hearing-qa.md` | `batch`, a window with no tree (a mirrored phone, a remote desktop), listening for a sound, a QA scenario with `compare` and `verdict` |
@@ -205,7 +205,7 @@ keys), and two items with one shortcut, or one found in menus too large or
 unreadable to read whole, answer `ambiguous_target`. A menu is read and pressed
 without opening it (`observation.md`, Menus and sheets).
 
-The looks a walk and every other action rely on (the bounds on unchanged looks, `--no-screenshot`, OCR) are in `observation.md`. A walk's answer is read like this:
+The looks a walk and every other action rely on (`--no-screenshot`, OCR) are in `observation.md`. A walk's answer is read like this:
 
 Use the returned state to plan the next stage; a refused
 walk is not a reason to repeat the same goal unchanged.

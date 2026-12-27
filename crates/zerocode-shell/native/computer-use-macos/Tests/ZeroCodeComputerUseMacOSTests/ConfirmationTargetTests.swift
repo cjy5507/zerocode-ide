@@ -248,6 +248,17 @@ final class ConfirmationTargetTests: XCTestCase {
         XCTAssertEqual(outer.sent(from: card), ["Pay $49"])
     }
 
+    /// A page sends its form from what is ticked, chosen or stepped in it as from
+    /// a field of one line; not from a link or a button, which hear the Return
+    /// themselves, nor from a field of several lines.
+    func testAReturnOnWhatIsTickedOrChosenIsReadWithTheButtonsOfItsForm() {
+        for role in ["AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXSlider", "AXIncrementor", "AXDateTimeArea", "AXLink", "AXButton", "AXTextArea"] {
+            let field = Shown(role, title: "Express")
+            let form = Shown("AXWebArea", title: "Shop", [Shown("AXGroup", [Shown("AXGroup", [field]), Shown("AXButton", title: "Pay $49", presses: true)])])
+            XCTAssertEqual(form.sent(from: field), ["AXLink", "AXButton", "AXTextArea"].contains(role) ? [] : ["Pay $49"], role)
+        }
+    }
+
     /// A window's own field has its window's default button, a page without a
     /// button sends nothing by one, and a box larger than a form is the page.
     func testAReturnElsewhereIsReadAsItWas() {
