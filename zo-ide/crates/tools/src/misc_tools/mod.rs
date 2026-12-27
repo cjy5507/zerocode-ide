@@ -2879,7 +2879,6 @@ fn run_send_message_to_main(
         "agentId": caller.agent_id,
         "mode": "notify",
         "delivered": receipt == agent_tools::MainMessageReceipt::Delivered,
-        "sentAt": epoch_seconds_now(),
         "info": match receipt {
             agent_tools::MainMessageReceipt::Delivered => {
                 "Delivered to the main conversation. If its turn is running it is folded in at \
@@ -3002,7 +3001,6 @@ pub(crate) fn run_send_message(
             "to": input.to,
             "delivered": false,
             "agentStatus": "not_found",
-            "sentAt": epoch_seconds_now(),
             "info": format!(
                 "No spawned agent matches '{}'; check the name/id or spawn a new Agent.",
                 input.to
@@ -3069,7 +3067,6 @@ pub(crate) fn run_send_message(
                 "agentStatus": "running",
                 "mode": "resume",
                 "delivered": true,
-                "sentAt": epoch_seconds_now(),
                 "info": info,
                 "receipt": receipt.as_str(),
                 "execution": resumed.manifest.lifecycle.execution,
@@ -3082,7 +3079,6 @@ pub(crate) fn run_send_message(
             "agentStatus": manifest.status,
             "mode": "resume",
             "delivered": false,
-            "sentAt": epoch_seconds_now(),
             "error": error.to_string(),
             "receipt": SteerReceipt::Rejected.as_str(),
             "reason": error.to_string(),
@@ -3104,7 +3100,6 @@ fn steer_receipt_response(
         "agentStatus": "running",
         "mode": "steer",
         "delivered": outcome.delivered(),
-        "sentAt": epoch_seconds_now(),
         "info": match outcome.receipt {
             SteerReceipt::Consumed => "Read by the running agent's turn; it is acting on \
                 the message now, and its result is still delivered on completion.",

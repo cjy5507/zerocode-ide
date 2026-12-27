@@ -254,7 +254,6 @@ struct KernelHandle {
     /// Monotonic request counter; responses are matched on it so a stale
     /// frame from a timed-out call can never satisfy a later call.
     next_request: u64,
-    started: Instant,
     /// Last successful exec — the LRU axis for [`MAX_KERNELS`] eviction.
     last_used: Instant,
     /// Variable names this kernel restored from its scope's snapshot at
@@ -272,10 +271,6 @@ pub(crate) struct KernelExecOutput {
     pub stdout: String,
     pub stderr: String,
     pub error: Option<String>,
-    pub duration_ms: u128,
-    /// Age of the kernel process at reply time — lets the tool output say
-    /// "same kernel as before" without the model tracking it.
-    pub kernel_uptime_secs: u64,
     pub fresh_kernel: bool,
     /// On a fresh kernel: the variables it restored from the scope's
     /// snapshot, so the model knows state carried over instead of assuming
@@ -479,7 +474,6 @@ pub(crate) fn execute_persistent_python(
         let mut guard = kernel
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let started = Instant::now();
         match exec_on_kernel(&mut guard, code, timeout, bridge) {
             Ok(frame) => {
                 guard.last_used = Instant::now();
@@ -489,8 +483,6 @@ pub(crate) fn execute_persistent_python(
                     stdout: cap_stream(frame.stdout),
                     stderr: cap_stream(frame.stderr),
                     error: frame.error,
-                    duration_ms: started.elapsed().as_millis(),
-                    kernel_uptime_secs: guard.started.elapsed().as_secs(),
                     fresh_kernel,
                     restored_vars: if fresh_kernel {
                         guard.restored_vars.clone()
@@ -658,7 +650,6 @@ fn spawn_kernel(
         stdin,
         frames,
         next_request: 0,
-        started: Instant::now(),
         last_used: Instant::now(),
         restored_vars: Vec::new(),
     };

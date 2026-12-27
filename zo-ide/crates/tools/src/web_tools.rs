@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use reqwest::{Client, RequestBuilder, Response};
 use serde::Deserialize;
@@ -33,8 +33,6 @@ pub(crate) struct WebSearchInput {
 pub(crate) struct WebSearchOutput {
     pub query: String,
     pub results: Vec<WebSearchResultItem>,
-    #[serde(rename = "durationSeconds")]
-    pub duration_seconds: f64,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -239,11 +237,10 @@ fn human_byte_size(bytes: usize) -> String {
 }
 
 fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, ToolError> {
-    let started = Instant::now();
     run_http(async {
         let client = shared_http_client();
         if let Some(direct_url) = direct_search_url(&input.query)? {
-            return execute_direct_url_search(input, &client, direct_url, started).await;
+            return execute_direct_url_search(input, &client, direct_url).await;
         }
 
         let search_url = build_search_url(&input.query)?;
@@ -268,7 +265,7 @@ fn execute_web_search(input: &WebSearchInput) -> Result<WebSearchOutput, ToolErr
             hits = extract_search_hits_from_generic_links(&page.text);
         }
 
-        Ok(finish_web_search(input, hits, started, None))
+        Ok(finish_web_search(input, hits, None))
     })
 }
 
@@ -276,7 +273,6 @@ async fn execute_direct_url_search(
     input: &WebSearchInput,
     client: &Client,
     direct_url: String,
-    started: Instant,
 ) -> Result<WebSearchOutput, ToolError> {
     let response = send_web_request(
         client.get(direct_url.clone()),
@@ -299,13 +295,12 @@ async fn execute_direct_url_search(
         url: final_url.clone(),
     }];
 
-    Ok(finish_web_search(input, hits, started, Some(&final_url)))
+    Ok(finish_web_search(input, hits, Some(&final_url)))
 }
 
 fn finish_web_search(
     input: &WebSearchInput,
     mut hits: Vec<SearchHit>,
-    started: Instant,
     direct_url: Option<&str>,
 ) -> WebSearchOutput {
     apply_search_filters_and_limits(input, &mut hits);
@@ -343,7 +338,6 @@ fn finish_web_search(
                 content: hits,
             },
         ],
-        duration_seconds: started.elapsed().as_secs_f64(),
     }
 }
 

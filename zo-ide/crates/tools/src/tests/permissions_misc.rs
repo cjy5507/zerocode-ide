@@ -691,7 +691,6 @@ fn send_message_reports_honest_non_delivery_for_unknown_agent() {
     // non-delivery, never a "recorded, best-effort" pretense.
     assert_eq!(output["delivered"], false);
     assert_eq!(output["agentStatus"], "not_found");
-    assert!(output["sentAt"].as_str().is_some());
 }
 
 #[test]

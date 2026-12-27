@@ -41,11 +41,11 @@ const MAY_HAVE_WAITED: Duration = Duration::from_secs(1);
 /// A row whose last rounds may have waited has to last this long too.
 const LONGER_THAN_A_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 
-/// What is new each time and tells nothing: a shell call's note, the file that holds a run cut in memory, and what
-/// these tools of zo's own put into their answers: times, marks, the hash of a cut answer with its times in it.
+/// What is new each time and tells nothing: a shell call's note, the file that holds a run cut in memory, and in
+/// the answers of the two tools that say how long they took: times, marks, the hash of a cut answer with its times.
 static NOTE: LazyLock<Regex> = LazyLock::new(|| pattern(r#",?\s*"description":\s*"(?:[^"\\]|\\.)*""#));
-const TELL_THE_TIME: [&str; 6] = ["Computer", "Jev", "REPL", "SendMessage", "WebSearch", "glob_search"];
-const TIMES: &str = r"duration\w+|\w+Ms|(?:\w+_)?ms|uptimeSecs|sentAt|snapshotId|sha256";
+const TELL_THE_TIME: [&str; 2] = ["Computer", "Jev"];
+const TIMES: &str = r"\w+Ms|(?:\w+_)?ms|snapshotId|sha256";
 static TIME: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r#""(?:{TIMES})":\s*"?[^",\s}}]+"?"#)));
 static OUTPUT_FILE: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"{}[\\/]+[\w.-]+", crate::bash::RAW_SPILLS)));
 
@@ -259,43 +259,18 @@ mod tests {
         assert_eq!(read("1-7-0", 1), read("2-7-1", 1));
         assert_ne!(read("1-7-0", 1), read("1-7-0", 9));
 
-        // How long a search took: one that found little is told as it was stored.
-        let search = |took: u128, found: usize| {
-            let found = crate::GlobSearchOutput {
-                duration_ms: took,
-                num_files: found,
-                filenames: vec!["src/conversation/going_round.rs".to_string(); found],
-                truncated: false,
-                note: None,
-            };
-            told("glob_search", "{}", &serde_json::to_string_pretty(&found).expect("a search"))
-        };
-        for found in [0, 1, 40] {
-            assert_eq!(search(3, found), search(4, found), "{found}");
-        }
-        assert_ne!(search(3, 0), search(3, 1));
-        let cell = |value: &str, took: u64, alive: f64| {
-            let answer = json!({"value": value, "durationMs": took, "kernel": {"fresh": false, "uptimeSecs": alive}});
-            told("REPL", "{}", &serde_json::to_string_pretty(&answer).expect("a cell"))
-        };
-        assert_eq!(cell("7", 3, 1.5), cell("7", 41, 60.25));
-        assert_ne!(cell("7", 3, 1.5), cell("8", 3, 1.5));
-        // A cell that printed too much: what is left names the hash of all of it, its times included.
+        // An answer that was cut: what is left names the hash of all of it, its times included.
         let long = |last: &str, took: u32| {
-            let whole = json!({"stdout": "a row\n".repeat(8_000) + last, "durationMs": took}).to_string();
-            let cut = crate::truncate_tool_output(&whole, "REPL", &crate::TruncationConfig::default());
+            let whole = json!({"text": "a row\n".repeat(8_000) + last, "waitedMs": took}).to_string();
+            let cut = crate::truncate_tool_output(&whole, "Computer", &crate::TruncationConfig::default());
             assert!(cut.was_truncated);
             let kept = format!(r#"[full output preserved — call retrieve_tool_output {{"sha256": "{took:064}"}}; window it]"#);
             format!("{}\n{kept}", cut.content)
         };
-        assert_eq!(told("REPL", "{}", &long("done", 3)), told("REPL", "{}", &long("done", 4)));
-        assert_ne!(told("REPL", "{}", &long("done", 3)), told("REPL", "{}", &long("failed", 3)));
-        // The words before it are those that stand around a text from outside.
-        let web = |took: f64| format!("<<<BEGIN\n{}", json!({"results": [], "durationSeconds": took}));
-        assert_eq!(told("WebSearch", "{}", &web(0.25)), told("WebSearch", "{}", &web(1e-7)));
+        assert_eq!(told("Computer", "{}", &long("done", 3)), told("Computer", "{}", &long("done", 4)));
+        assert_ne!(told("Computer", "{}", &long("done", 3)), told("Computer", "{}", &long("failed", 3)));
         for (tool, [one, other]) in [
             ("Jev", [r#"{"answer": "yes", "elapsedMs": 212}"#, r#"{"answer": "yes", "elapsedMs": 90}"#]),
-            ("SendMessage", [r#"{"delivered": false, "sentAt": "17"}"#, r#"{"delivered": false, "sentAt": "18"}"#]),
             ("Computer", [r#"{"snapshotId": "a-1", "waitedMs": 40}"#, r#"{"snapshotId": "a-2", "waitedMs": 41}"#]),
             ("Computer", [r#"{"steps": [{"n": 1, "ms": 501}]}"#, r#"{"steps": [{"n": 1, "ms": 502}]}"#]),
             ("Computer", [r#"{"look_ms": 80, "at_epoch_ms": 1}"#, r#"{"look_ms": 95, "at_epoch_ms": 2}"#]),
