@@ -41,12 +41,12 @@ const MAY_HAVE_WAITED: Duration = Duration::from_secs(1);
 /// A row whose last rounds may have waited has to last this long too.
 const LONGER_THAN_A_WAIT: Duration = Duration::from_secs(2 * 60 * 60);
 
-/// What is new each time and tells nothing: a shell call's note, the times and marks that
-/// these tools of zo's own put into their answers, the file that holds a run cut in memory.
+/// What is new each time and tells nothing: a shell call's note, the file that holds a run cut in memory, and what
+/// these tools of zo's own put into their answers: times, marks, the hash of a cut answer with its times in it.
 static NOTE: LazyLock<Regex> = LazyLock::new(|| pattern(r#",?\s*"description":\s*"(?:[^"\\]|\\.)*""#));
 const TELL_THE_TIME: [&str; 6] = ["Computer", "Jev", "REPL", "SendMessage", "WebSearch", "glob_search"];
-static TIME: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r#""(?:duration\w+|elapsedMs|waitedMs|uptimeSecs|sentAt|snapshotId)":\s*"?[^",\s}]+"?"#));
+const TIMES: &str = r"duration\w+|elapsedMs|waitedMs|(?:look_|at_epoch_)?ms|uptimeSecs|sentAt|snapshotId|sha256";
+static TIME: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r#""(?:{TIMES})":\s*"?[^",\s}}]+"?"#)));
 static OUTPUT_FILE: LazyLock<Regex> = LazyLock::new(|| pattern(&format!(r"{}[\\/]+[\w.-]+", crate::bash::RAW_SPILLS)));
 
 fn pattern(words: &str) -> Regex { Regex::new(words).expect("a pattern") }
@@ -280,6 +280,16 @@ mod tests {
         };
         assert_eq!(cell("7", 3, 1.5), cell("7", 41, 60.25));
         assert_ne!(cell("7", 3, 1.5), cell("8", 3, 1.5));
+        // A cell that printed too much: what is left names the hash of all of it, its times included.
+        let long = |last: &str, took: u32| {
+            let whole = json!({"stdout": "a row\n".repeat(8_000) + last, "durationMs": took}).to_string();
+            let cut = crate::truncate_tool_output(&whole, "REPL", &crate::TruncationConfig::default());
+            assert!(cut.was_truncated);
+            let kept = format!(r#"[full output preserved — call retrieve_tool_output {{"sha256": "{took:064}"}}; window it]"#);
+            format!("{}\n{kept}", cut.content)
+        };
+        assert_eq!(told("REPL", "{}", &long("done", 3)), told("REPL", "{}", &long("done", 4)));
+        assert_ne!(told("REPL", "{}", &long("done", 3)), told("REPL", "{}", &long("failed", 3)));
         // The words before it are those that stand around a text from outside.
         let web = |took: f64| format!("<<<BEGIN\n{}", json!({"results": [], "durationSeconds": took}));
         assert_eq!(told("WebSearch", "{}", &web(0.25)), told("WebSearch", "{}", &web(1e-7)));
@@ -287,6 +297,8 @@ mod tests {
             ("Jev", [r#"{"answer": "yes", "elapsedMs": 212}"#, r#"{"answer": "yes", "elapsedMs": 90}"#]),
             ("SendMessage", [r#"{"delivered": false, "sentAt": "17"}"#, r#"{"delivered": false, "sentAt": "18"}"#]),
             ("Computer", [r#"{"snapshotId": "a-1", "waitedMs": 40}"#, r#"{"snapshotId": "a-2", "waitedMs": 41}"#]),
+            ("Computer", [r#"{"steps": [{"n": 1, "ms": 501}]}"#, r#"{"steps": [{"n": 1, "ms": 502}]}"#]),
+            ("Computer", [r#"{"look_ms": 80, "at_epoch_ms": 1}"#, r#"{"look_ms": 95, "at_epoch_ms": 2}"#]),
         ] {
             assert_eq!(told(tool, "{}", one), told(tool, "{}", other), "{tool}");
             let carried = json!({"name": tool, "input": {}}).to_string();
@@ -307,16 +319,21 @@ mod tests {
         assert_ne!(issue("the first part"), issue("the second part"));
 
         // How far the work of a tool from outside is, is what it was asked.
-        let job = |took: u32| json!({"state": "running", "elapsedMs": took}).to_string();
         let carried = r#"{"name":"mcp__jobs__state","input":{}}"#;
-        assert_ne!(told("mcp__jobs__state", "{}", &job(3)), told("mcp__jobs__state", "{}", &job(4)));
-        assert_ne!(told("CapabilityInvoke", carried, &job(3)), told("CapabilityInvoke", carried, &job(4)));
+        for mark in ["elapsedMs", "ms", "sha256"] {
+            let job = |at: u32| json!({"state": "running", mark: at}).to_string();
+            assert_ne!(told("mcp__jobs__state", "{}", &job(3)), told("mcp__jobs__state", "{}", &job(4)), "{mark}");
+            assert_ne!(told("CapabilityInvoke", carried, &job(3)), told("CapabilityInvoke", carried, &job(4)), "{mark}");
+        }
 
         // A time that a command printed is its answer, also where it printed nothing else.
-        for lines in [0, 400] {
-            let timed = |took: u32| told(BASH_TOOL, line, &run(lines, &format!(r#"{{"durationMs": {took}}}"#), "/tmp/run.log"));
-            assert_ne!(timed(3), timed(4), "{lines}");
+        for (lines, mark) in [(0, "durationMs"), (400, "durationMs"), (0, "ms"), (0, "sha256")] {
+            let printed = |at: u32| told(BASH_TOOL, line, &run(lines, &format!(r#"{{"{mark}": {at}}}"#), "/tmp/run.log"));
+            assert_ne!(printed(3), printed(4), "{lines} {mark}");
         }
+        // A count is no time, whatever its name ends with.
+        let found = |items: u32| told("Computer", "{}", &json!({"items": items}).to_string());
+        assert_ne!(found(3), found(4));
 
         let mut failed = batch(BASH_TOOL, line, "a\nb");
         let ContentBlock::ToolResult { is_error, .. } = &mut failed[1].blocks[0] else { panic!("the answer") };
