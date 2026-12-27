@@ -13387,6 +13387,9 @@ mod tests {
         assert_eq!(super::ToolOutcomeKind::from_stored("bash", receipt, true, false), super::ToolOutcomeKind::Interrupted);
         assert_eq!(super::ToolOutcomeKind::from_stored("bash", &echoed.to_string(), true, false), super::ToolOutcomeKind::Failed);
         assert_eq!(super::ToolOutcomeKind::from_stored("bash", receipt, true, true), super::ToolOutcomeKind::NotRun);
+        // A run past the result cap is stored as text, whose first line says how it ended.
+        assert_eq!(super::ToolOutcomeKind::from_stored("bash", "[bash] exit: exit_code:101\na log", false, false), super::ToolOutcomeKind::Failed);
+        assert_eq!(super::ToolOutcomeKind::from_stored("bash", "[bash]\na log", false, false), super::ToolOutcomeKind::Succeeded);
     }
 
     #[test]
@@ -24973,6 +24976,51 @@ mod tests {
 
         let rows = |ui: &super::Ui| ui.pending_history.iter().map(Line::plain).collect::<Vec<_>>();
         assert_eq!(rows(&resumed), rows(&live), "the steer moved above the call it followed");
+    }
+
+    /// A command that failed is drawn again as it was live, in each shape its
+    /// result is stored in; so is a search that found nothing.
+    #[test]
+    fn a_failed_command_is_drawn_again_as_it_was_live() {
+        use core_types::session::{ContentBlock, ConversationMessage};
+
+        let ids = BlockIdGen::default();
+        for (command, code) in [("cargo test", 101), ("grep needle notes", 1)] {
+            let input = json!({ "command": command });
+            let record = json!({
+                "stdout": "", "stderr": "", "interrupted": false,
+                "returnCodeInterpretation": format!("exit_code:{code}"),
+            });
+            for output in [
+                record.to_string(),
+                format!("{record}\n\nHook feedback: run the formatter first"),
+                format!("[bash] exit: exit_code:{code}\n"),
+            ] {
+                for view in [crate::tui::style::ConversationView::Turns, crate::tui::style::ConversationView::Full] {
+                    let mut live = test_ui();
+                    live.view = view;
+                    live.block(tool_call(&ids, "t1", "bash", &input));
+                    live.block(RenderBlock::ToolResult {
+                        id: ids.next(), tool_call_id: ToolCallId("t1".into()), is_error: false,
+                        body: format_tool_result_from_raw("bash", &output, false),
+                    });
+                    live.close_segment();
+                    live.retire_tool_cell();
+                    let drawn = history(&live);
+                    assert!(drawn.iter().any(|row| row.contains(&format!("exit {code}"))), "{output}: {drawn:#?}");
+
+                    let mut resumed = test_ui();
+                    resumed.view = view;
+                    resumed.replay(crate::session::plain_session::replay_items_from(&[
+                        ConversationMessage::assistant(vec![ContentBlock::ToolUse {
+                            id: "t1".into(), name: "bash".into(), input: input.to_string(),
+                        }]),
+                        ConversationMessage::tool_result("t1", "bash", &output, false),
+                    ]));
+                    assert_eq!(history(&resumed), drawn, "{output}");
+                }
+            }
+        }
     }
 
     /// A run of calls with nothing said between them is one block (t-51389):

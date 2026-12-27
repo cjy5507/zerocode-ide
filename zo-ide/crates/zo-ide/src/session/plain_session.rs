@@ -514,7 +514,9 @@ pub fn replay_items_from(messages: &[core_types::session::ConversationMessage]) 
                                         name, output, *is_error, message.decline.is_some_and(core_types::session::DeclineKind::is_tool_verdict),
                                     );
                                     *outcome = Some(verdict);
-                                    *error_slot = verdict != crate::tui::tools::ToolOutcomeKind::Succeeded;
+                                    // The record's own mark, as the live row had it: a command
+                                    // that failed carries none, and is drawn from its exit.
+                                    *error_slot = *is_error;
                                 }
                             }
                         }

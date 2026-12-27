@@ -225,22 +225,28 @@ impl BashCommandOutput {
     }
 }
 
-/// The envelope of a run back from its plain-text view, as far as the view's
-/// [first line](BashCommandOutput::first_line) tells it: for the screen, which
-/// gets a run past the result cap as text. A text that opens on no such line
-/// is output and nothing else.
+/// The envelope of a run back from its plain-text view, which is what is stored
+/// of a run past the result cap: how it ended, as far as the view's
+/// [first line](BashCommandOutput::first_line) and the note of a held output
+/// tell it. `None` for a text that opens on no such line.
 #[must_use]
-pub(crate) fn view_envelope(view: &str) -> serde_json::Value {
+pub(crate) fn view_envelope(view: &str) -> Option<serde_json::Value> {
     let (first, text) = view.split_once('\n').unwrap_or((view, ""));
-    let Some(notes) = first.strip_prefix(VIEW_OPENS) else {
-        return serde_json::json!({ "stdout": view });
-    };
+    let notes = first.strip_prefix(VIEW_OPENS)?;
     let note = |key: &str| notes.trim_start().split(" · ").find_map(|note| note.strip_prefix(key));
-    serde_json::json!({
+    Some(serde_json::json!({
         "stdout": text,
         "returnCodeInterpretation": note(ENDED),
         "backgroundTaskId": note(IN_BACKGROUND),
-    })
+        "backgroundOutputHeld": text.lines().any(|line| line == KEPT_HELD_NOTE),
+    }))
+}
+
+/// The record of a shell run as its stored result tells it: the envelope the
+/// result opens with, or what the text of a run past the result cap says of it.
+/// Whoever asks how a stored command ended asks here.
+pub(crate) fn stored_run(output: &str) -> Option<serde_json::Value> {
+    crate::compact::result_envelope(output).or_else(|| view_envelope(output))
 }
 
 /// The first line of a shell result the runtime answered with a dedicated

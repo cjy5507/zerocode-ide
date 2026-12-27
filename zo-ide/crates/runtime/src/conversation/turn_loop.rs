@@ -72,9 +72,11 @@ pub(super) fn truncate_on_boundary(s: &mut String, max: usize) {
 /// `interrupted: true`, and a backgrounded launch as `backgroundTaskId` — a
 /// background start proves nothing about the command's outcome. The `stdout`
 /// key doubles as a shape check so arbitrary JSON from another tool can never
-/// read as a green check.
+/// read as a green check. What a hook or a notice wrote after the envelope says
+/// nothing about the command, and a run past the result cap is stored as text
+/// whose first line says how it ended.
 pub fn bash_result_exited_zero(output: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(output) else {
+    let Some(value) = crate::bash::stored_run(output) else {
         return false;
     };
     bash_result_completed(&value)
@@ -302,6 +304,43 @@ mod tests {
 
     /// The tools a read-only phase's delegation block names.
     const DELEGATION_TOOLS: &[&str] = &["Agent", "SpawnMultiAgent", "Workflow", "SendMessage"];
+
+    /// Each way a run ends, in each shape its result is stored in: a check that
+    /// printed more than a result holds is as green as one that printed little.
+    #[test]
+    fn a_run_is_green_by_its_exit_in_each_shape_its_result_is_stored_in() {
+        use crate::bash::KEPT_HELD_NOTE;
+        use crate::{truncate_tool_output, BashCommandOutput, TruncationConfig};
+
+        let printed = (0..9_000).map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
+        let run = || BashCommandOutput { stdout: printed.clone(), ..BashCommandOutput::default() };
+        let ended = |word: &str| BashCommandOutput { return_code_interpretation: Some(word.to_string()), ..run() };
+        for (how, green, run) in [
+            ("exit 0", true, run()),
+            ("exit 1", false, ended("exit_code:1")),
+            ("a signal", false, ended("signal")),
+            ("stopped", false, BashCommandOutput { interrupted: true, ..ended("cancelled") }),
+            ("in the background", false, BashCommandOutput { background_task_id: Some("t1".to_string()), ..run() }),
+            (
+                "its output is held",
+                false,
+                BashCommandOutput { background_output_held: Some(true), stderr: KEPT_HELD_NOTE.to_string(), ..run() },
+            ),
+        ] {
+            let envelope = serde_json::to_string_pretty(&run).unwrap();
+            let cut = truncate_tool_output(&envelope, "bash", &TruncationConfig::default());
+            assert!(cut.content.contains("stdout middle elided"), "{how}: {}", cut.content);
+            for (shape, stored) in [("whole", envelope), ("cut", cut.content)] {
+                for said_after in ["", "\n\n[a hook's words]"] {
+                    let stored = format!("{stored}{said_after}");
+                    assert_eq!(bash_result_exited_zero(&stored), green, "{how}, {shape}{said_after}");
+                }
+            }
+        }
+        for text in ["", "8999 passed", "[Old tool result content cleared]", r#"{"content":"x"}"#] {
+            assert!(!bash_result_exited_zero(text), "{text}");
+        }
+    }
 
     #[test]
     fn an_assert_heredoc_is_check_shaped() {

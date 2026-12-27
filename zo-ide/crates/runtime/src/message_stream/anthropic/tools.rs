@@ -567,7 +567,10 @@ pub fn format_tool_result_from_raw(name: &str, raw: &str, is_error: bool) -> Too
         // a command that failed was drawn as one that passed with no output —
         // and a search past the cap as one that found nothing, so every other
         // tool shows the text it got.
-        Some(CoreTool::Bash) => ToolResultBody::Bash(format_bash_result(&crate::bash::view_envelope(raw))),
+        Some(CoreTool::Bash) => {
+            let run = crate::bash::view_envelope(raw).unwrap_or_else(|| serde_json::json!({ "stdout": raw }));
+            ToolResultBody::Bash(format_bash_result(&run))
+        }
         _ => format_generic_text_result(name, raw),
     }
 }
@@ -816,9 +819,14 @@ fn interpreted_exit_code(value: &Value) -> Option<i64> {
     })
 }
 
-/// The exit status of a shell result envelope. A plain tool error has no exit code.
+/// The exit status a stored shell result tells, whole or cut.
 #[must_use]
-pub fn stored_bash_exit_code(value: &Value) -> Option<i32> {
+pub fn stored_exit_code(output: &str) -> Option<i32> {
+    stored_bash_exit_code(&crate::bash::stored_run(output)?)
+}
+
+/// The exit status of a shell result envelope. A plain tool error has no exit code.
+fn stored_bash_exit_code(value: &Value) -> Option<i32> {
     ["stdout", "stderr", "exit_code", "exitCode", "returnCodeInterpretation"].iter()
         .any(|key| value.get(key).is_some()).then(|| bash_exit_code(value))
 }
