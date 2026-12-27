@@ -1131,15 +1131,17 @@ mod tests {
         .map(|key| EnvVarGuard::set(key, None))
         .collect();
         let named: [(ProviderKind, &str, &[&str]); 4] = [
-            (ProviderKind::OpenAi, crate::sign_in::CHATGPT.road, &["OPENAI_API_KEY", "OPENAI_BASE_URL"]),
-            (ProviderKind::Google, crate::sign_in::GEMINI.road, &["GOOGLE_API_KEY", "GOOGLE_BASE_URL"]),
-            (ProviderKind::Xai, "", &["XAI_API_KEY", "XAI_BASE_URL"]),
-            (ProviderKind::Ollama, "", &["OLLAMA_BASE_URL"]),
+            (ProviderKind::OpenAi, "Codex accounts and choose that account, then retry", &["OPENAI_API_KEY", "OPENAI_BASE_URL"]),
+            (ProviderKind::Google, "though not all of its agents, can also run on an Antigravity account", &["GOOGLE_API_KEY", "GOOGLE_BASE_URL"]),
+            (ProviderKind::Xai, "after `grok login`, with ZO_EXPERIMENTAL_PROVIDERS=1 set", &["XAI_API_KEY", "XAI_BASE_URL"]),
+            (ProviderKind::Ollama, "OLLAMA_BASE_URL=http://localhost:11434/v1 set", &["OLLAMA_BASE_URL"]),
         ];
         for (provider, login, settings) in named {
             let open = || super::ProviderClient::from_provider_kind_with_auth_route(provider, super::AuthRoute::Auto);
             let said = open().expect_err("nothing opens it here").to_string();
-            assert!(said.contains(login), "{said}");
+            // A terminal's last row draws both sentences on one line.
+            assert!(said.starts_with(&format!("{provider} is not set up on this machine.\n")) && said.contains(login), "{said}");
+            assert_eq!(said.contains("after `codex login`, with CODEX_HOME set"), provider == ProviderKind::OpenAi, "{said}");
             assert_eq!(said.contains(EXPERIMENTAL_PROVIDERS_ENV), provider == ProviderKind::Xai, "{said}");
             for &setting in settings {
                 assert!(said.contains(setting), "{said}");
