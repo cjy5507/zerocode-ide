@@ -7741,7 +7741,7 @@ impl App {
         // 정리 future 는 화면 상태를 통째로 안고 가므로 힙에 둔다.
         // `finish` 가 self 를 가져가므로 답은 그 **전에** 꺼낸다.
         let last_answer = std::mem::take(&mut self.ui.last_answer);
-        let failure = if reason == ExitReason::OutputClosed || self.ui.painter.failed() { None } else { self.session().invocation_failure().map(str::to_string) };
+        let failure = if reason == ExitReason::OutputClosed || self.ui.painter.failed() { None } else { run_failure(self.session.as_ref()) };
         let summary = Box::pin(self.finish(reason)).await;
         if let Some(failure) = failure { return Err(failure.into()); }
         Ok((reason, summary, last_answer))
@@ -8127,7 +8127,9 @@ impl App {
             return;
         };
         let said = std::mem::take(&mut self.ui.said_while_redraw_waits);
-        if self.ui.start.is_some() {
+        // No turns to draw again: none was asked yet, or a turn's task ended
+        // and took the conversation with it.
+        if self.ui.start.is_some() || self.session.is_none() {
             return;
         }
         self.ui.flush_history();
@@ -10299,6 +10301,15 @@ where
     }
 }
 
+/// Why the run ends as a failure, for its last row and its exit code: its last
+/// turn failed, or a turn's task ended and took the conversation with it.
+fn run_failure(session: Option<&PlainSession>) -> Option<String> {
+    session.map_or_else(
+        || Some("a turn crashed, and zo could not go on with this conversation".to_string()),
+        |session| session.invocation_failure().map(str::to_string),
+    )
+}
+
 fn can_drive_autonomy_parts(
     opening: bool,
     ui: &Ui,
@@ -11164,6 +11175,14 @@ mod tests {
         DROPPED_BODY,
     };
     use serde_json::{Value, json};
+
+    /// A turn's task that ended took the conversation with it, and that run has
+    /// failed. Read as a run without a failure it would end with exit code 0 and
+    /// hand an earlier turn's answer to `--last-message`.
+    #[test]
+    fn a_run_that_lost_its_conversation_has_failed() {
+        assert!(super::run_failure(None).is_some());
+    }
 
     /// 유휴 화면은 프레임을 청하지 않는다 — 움직이는 것이 없으면 틱 팔이
     /// 꺼지고 루프는 다음 키·리사이즈까지 잠든다([`super::Ui::animating`]).
