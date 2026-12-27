@@ -14,7 +14,7 @@ use crate::subagent_panes::AgeRule;
 
 use super::{
     is_edit_or_write_tool, ApiClient, BudgetExhausted, ConversationRuntime, ToolExecutor,
-    TurnSummary,
+    TurnSummary, WENT_ROUND,
 };
 
 /// Short, factual label for a turn-budget kind, used in both the synthetic
@@ -27,19 +27,26 @@ fn budget_exhausted_label(kind: BudgetExhausted) -> &'static str {
         BudgetExhausted::OutputTokens => "Output-token budget",
         BudgetExhausted::InputTokens => "Input-token budget",
         BudgetExhausted::VerificationTreadmill => "Verification loop",
-        BudgetExhausted::ToolRepetition => "Tool-repetition guard",
+        BudgetExhausted::ToolRepetition => WENT_ROUND,
     }
 }
 
 /// The user-facing one-liner recorded when a turn stops on an exhausted budget:
 /// what ran out, that the work so far is preserved, and how to proceed. Kept
 /// short and factual — the same text is used for the synthetic closer message,
-/// the headless `eprintln`, and the streaming `System { Warn }` notice.
+/// the headless `eprintln`, and the streaming `System { Warn }` notice. A turn
+/// that went round used up no budget, and going on as before leads back into it.
 pub(super) fn budget_exhausted_notice(kind: BudgetExhausted, iterations: usize) -> String {
+    let why = budget_exhausted_label(kind);
+    if kind == BudgetExhausted::ToolRepetition {
+        return format!(
+            "[zo] Stopped after {iterations} iteration(s), the task not finished: {why}; the work \
+             above is preserved. Say what to do differently, or narrow the task."
+        );
+    }
     format!(
-        "[budget] {} exhausted after {iterations} iteration(s); the work above is \
-         preserved. Continue in a follow-up turn or narrow the task.",
-        budget_exhausted_label(kind)
+        "[budget] {why} exhausted after {iterations} iteration(s); the work above is \
+         preserved. Continue in a follow-up turn or narrow the task."
     )
 }
 
@@ -66,7 +73,9 @@ pub(super) fn deadline_notice(iterations: usize, rule: AgeRule) -> String {
 /// it is the harness speaking, not the model. Left unexplained, the next turn
 /// reads "I've stopped here because I kept planning…" as its OWN last words and
 /// is biased toward quitting again, a self-reinforcing stall no amount of
-/// prompting undoes. This reminder is where that gets corrected.
+/// prompting undoes. This reminder is where that gets corrected. A turn that went
+/// round gets none, for it also says to go on; its closer names zo as the one who
+/// stopped it.
 ///
 /// It carries no marker into the closer text itself: that message is also the
 /// turn's `assistant_messages` tail, which [`super::final_assistant_text`]
@@ -556,6 +565,11 @@ where
         iterations: usize,
         assistant_messages: &mut Vec<ConversationMessage>,
     ) -> Result<(), String> {
+        // Arm the next turn's continuation reminder: this closer is now in the
+        // transcript under the assistant role, and the following turn must read
+        // it as a harness cutoff rather than as its own give-up. Not after a turn
+        // that went round: going on where it stopped would lead back into it.
+        self.budget_closer_pending = kind != BudgetExhausted::ToolRepetition;
         let message = budget_exhausted_message(kind, iterations);
         self.push_closer(message, iterations, assistant_messages)
     }
@@ -568,6 +582,7 @@ where
         rule: AgeRule,
         assistant_messages: &mut Vec<ConversationMessage>,
     ) -> Result<(), String> {
+        self.budget_closer_pending = true;
         let text = deadline_notice(iterations, rule);
         let message = ConversationMessage::assistant(vec![ContentBlock::Text { text }]);
         self.push_closer(message, iterations, assistant_messages)
@@ -579,10 +594,6 @@ where
         iterations: usize,
         assistant_messages: &mut Vec<ConversationMessage>,
     ) -> Result<(), String> {
-        // Arm the next turn's continuation reminder: this closer is now in the
-        // transcript under the assistant role, and the following turn must read
-        // it as a harness cutoff rather than as its own give-up.
-        self.budget_closer_pending = true;
         self.record_assistant_iteration(iterations, &message, 0);
         self.session
             .push_message(message)

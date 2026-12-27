@@ -275,7 +275,8 @@ struct SpawnedAgentCaps {
 impl SpawnedAgentCaps {
     /// Unattended: the documented caps, with their continuation windows.
     /// Attended: none — the person at the parent's keyboard is the breaker,
-    /// as in Claude Code, and the repetition guard still catches a loop.
+    /// as in Claude Code, and a helper that goes round is ended all the same
+    /// ([`runtime::BudgetExhausted::ToolRepetition`]).
     fn for_attendance(attendance: runtime::Attendance) -> Self {
         match attendance {
             runtime::Attendance::Attended => Self {
@@ -1569,10 +1570,7 @@ fn run_agent_job_on<C: runtime::ApiClient>(
             continuation.cumulative_iterations,
             continuation.cumulative_tool_calls,
         );
-        let budget_error = format!(
-            "budget exhausted: {} — partial result preserved",
-            budget_exhausted_kind_label(kind)
-        );
+        let budget_error = format!("{} — partial result preserved", what_stopped_it(kind, ""));
         let history_snapshot = token_history
             .lock()
             .map(|guard| guard.clone())
@@ -1734,7 +1732,18 @@ fn budget_exhausted_kind_label(kind: runtime::BudgetExhausted) -> &'static str {
         runtime::BudgetExhausted::OutputTokens => "output-token budget",
         runtime::BudgetExhausted::InputTokens => "input-token budget",
         runtime::BudgetExhausted::VerificationTreadmill => "verification loop",
-        runtime::BudgetExhausted::ToolRepetition => "tool-repetition guard",
+        runtime::BudgetExhausted::ToolRepetition => runtime::WENT_ROUND,
+    }
+}
+
+/// What ended a helper before its task was done, as its caller reads it, with
+/// how far it had come (`after`). One that went round used up no budget.
+fn what_stopped_it(kind: runtime::BudgetExhausted, after: &str) -> String {
+    let why = budget_exhausted_kind_label(kind);
+    if kind == runtime::BudgetExhausted::ToolRepetition {
+        format!("stopped{after}, the task not finished: {why}")
+    } else {
+        format!("budget exhausted: {why}{after}")
     }
 }
 
@@ -1751,14 +1760,17 @@ fn agent_budget_exhausted_result(
     iterations: usize,
     tool_calls: usize,
 ) -> String {
-    let banner = format!(
-        "[budget exhausted: {} after {iterations} iteration(s), {tool_calls} tool call(s)]",
-        budget_exhausted_kind_label(kind)
-    );
+    let after = format!(" after {iterations} iteration(s), {tool_calls} tool call(s)");
+    let banner = format!("[{}]", what_stopped_it(kind, &after));
     if final_text.trim().is_empty() {
+        let next = if kind == runtime::BudgetExhausted::ToolRepetition {
+            "Say what to do differently"
+        } else {
+            "Continue in a follow-up turn"
+        };
         format!(
             "{banner}\nNo final text; partial work is recorded in the agent transcript. \
-             Continue in a follow-up turn or re-run with a narrower task."
+             {next} or re-run with a narrower task."
         )
     } else {
         format!("{banner}\n{final_text}")
@@ -2937,12 +2949,12 @@ mod tests {
         ));
     }
 
-    /// A sub-agent whose turn the repetition guard killed used to report
+    /// A sub-agent whose turn was ended for going round used to report
     /// `budget_exhausted: None` — indistinguishable from a clean end — so it fell
     /// through `agent_terminal_disposition`'s `None` arm and the parent received
     /// a loop the harness had to kill as a `Completed` result carrying whatever
     /// partial text was lying around. It is now an honest budget failure whose
-    /// caller-facing banner names the guard.
+    /// caller-facing banner says why it was stopped, and that it was.
     #[test]
     fn a_repetition_killed_subagent_is_a_budget_failure_not_a_silent_completion() {
         let killed = continuation_summary(
@@ -2969,13 +2981,15 @@ mod tests {
             30,
         );
         assert!(
-            banner.contains("tool-repetition guard"),
-            "the banner must name the guard that stopped the agent: {banner}"
+            banner.contains(runtime::WENT_ROUND) && banner.contains("not finished") && !banner.contains("budget"),
+            "the banner must say why the agent was stopped, and that it was: {banner}"
         );
         assert!(
             banner.contains("partial work"),
             "the partial result must survive the banner: {banner}"
         );
+        let silent = agent_budget_exhausted_result("", runtime::BudgetExhausted::ToolRepetition, 20, 20);
+        assert!(!silent.contains("Continue"), "to go on leads back into the loop: {silent}");
     }
 
     #[test]

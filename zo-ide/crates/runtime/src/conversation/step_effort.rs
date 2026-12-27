@@ -219,8 +219,8 @@ pub struct StepDecision {
     /// Rungs from the turn's effort: `-1`, `0`, `+1` or `+2`.
     pub delta: i8,
     pub reason: StepReason,
-    /// A strong stuck signal: a red check, the repetition advisory's count,
-    /// or two error batches in a row.
+    /// A strong stuck signal: a red check, the same call a third time, or two
+    /// error batches in a row.
     pub strong: bool,
     /// A weak stuck signal: a second identical call, one error batch.
     pub slipping: bool,

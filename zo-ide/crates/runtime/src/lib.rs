@@ -187,7 +187,7 @@ pub use conversation::{
     StreamingTurnError, ToolError, ToolExecutionResult, ToolExecutor, ToolTextKind, TurnSummary,
     DEFAULT_STREAMING_CHANNEL_CAPACITY, DEFAULT_TURN_DEADLINE_SECS,
     COMPLETION_RECEIPT_LEAD, COMPLETION_RECEIPT_SEPARATOR, DEFAULT_TURN_INPUT_TOKEN_BUDGET,
-    DEFAULT_TURN_OUTPUT_TOKEN_BUDGET, STEERING_ECHO_PREFIX,
+    DEFAULT_TURN_OUTPUT_TOKEN_BUDGET, STEERING_ECHO_PREFIX, WENT_ROUND,
 };
 pub use conversation::{parse_peer_message, peer_message_frame, PeerMessage, PEER_MESSAGE_FRAME_OPEN};
 /// Provider failure classification carried on [`RuntimeError`]. Re-exported so

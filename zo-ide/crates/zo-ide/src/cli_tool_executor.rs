@@ -228,6 +228,11 @@ impl ToolExecutor for CliToolExecutor {
         self.tool_registry.context().background_commands()
     }
 
+    /// Any helper of this process: it has one conversation at a time.
+    fn helper_at_work(&self) -> bool {
+        tools::any_agent_worker_is_live()
+    }
+
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         self.execute_result(tool_name, input).map(|result| result.text)
     }

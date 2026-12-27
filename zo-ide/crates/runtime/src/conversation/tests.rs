@@ -174,8 +174,8 @@ fn tool_repetition_tally_survives_interleaved_fanout() {
 #[test]
 fn read_file_fingerprint_preserves_line_window() {
     // Different windows over the same path are real exploration progress. The
-    // repetition guard may normalize JSON key order, but it must not erase
-    // `offset`/`limit` and turn normal paged source reading into a false loop.
+    // count of a call may normalize JSON key order, but it must not erase
+    // `offset`/`limit` and take normal paged source reading for a repeat.
     let a = fingerprint_tool_call("read_file", "{\"path\":\"x.rs\",\"offset\":56,\"limit\":775}");
     let b = fingerprint_tool_call("read_file", "{\"path\":\"x.rs\",\"offset\":56,\"limit\":815}");
     let full = fingerprint_tool_call("read_file", "{\"path\":\"x.rs\"}");
@@ -15761,6 +15761,245 @@ fn default_interactive_runtime_continues_past_legacy_iteration_backstop() {
     assert_eq!(summary.budget_exhausted, None);
 }
 
+/// One turn of a runtime by the road a screen takes or the one a helper takes.
+fn turn_by<C: ApiClient, T: ToolExecutor>(
+    streaming: bool,
+    runtime: &mut ConversationRuntime<C, T>,
+) -> TurnSummary {
+    if !streaming {
+        return runtime.run_turn("go", None).expect("the turn");
+    }
+    let tokio_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    tokio_runtime.block_on(async {
+        let (render_tx, mut shown) = tokio::sync::mpsc::channel(256);
+        // A long turn fills a channel that nobody reads.
+        tokio::spawn(async move { while shown.recv().await.is_some() {} });
+        let prompter: Arc<dyn crate::permission::PermissionPrompter> = Arc::new(AllowAsyncPrompterForOverflow);
+        runtime
+            .run_turn_streaming_with_images("go", Vec::new(), render_tx, prompter)
+            .await
+            .expect("the turn")
+    })
+}
+
+/// Asks the same two things each time, in other words each time, for ever.
+struct GoesRound {
+    requests: usize,
+}
+
+impl ApiClient for GoesRound {
+    fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        self.requests += 1;
+        let at = self.requests;
+        Ok(vec![
+            AssistantEvent::TextDelta(format!("Attempt {at}.")),
+            AssistantEvent::ToolUse {
+                id: format!("run-{at}"),
+                name: "bash".to_string(),
+                input: format!(r#"{{"command":"ls","description":"Attempt {at}"}}"#),
+            },
+            AssistantEvent::ToolUse {
+                id: format!("edit-{at}"),
+                name: "edit_file".to_string(),
+                input: r#"{"path":"same.rs"}"#.to_string(),
+            },
+            AssistantEvent::MessageStop,
+        ])
+    }
+}
+
+/// A turn nobody watches ends once its requests brought nothing new twenty
+/// times in a row, an edit that went well each time included, and says that its
+/// task is not finished. One that somebody watches goes on, and so does one
+/// that is told something new.
+#[test]
+fn a_turn_that_goes_round_ends_where_nobody_watches_it() {
+    for streaming in [false, true] {
+        for (attendance, news, ends) in [
+            (crate::Attendance::Unattended, false, true),
+            (crate::Attendance::Attended, false, false),
+            (crate::Attendance::Unattended, true, false),
+        ] {
+            let case = format!("streaming={streaming} {attendance:?} news={news}");
+            let edits = Arc::new(AtomicUsize::new(0));
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                GoesRound { requests: 0 },
+                StaticToolExecutor::new()
+                    .register("bash", |_| Ok("same.rs".to_string()))
+                    .register("edit_file", move |_| {
+                        let at = edits.fetch_add(1, Ordering::SeqCst);
+                        Ok(if news { format!("edited {at}") } else { "edited".to_string() })
+                    }),
+                PermissionPolicy::new(PermissionMode::DangerFullAccess),
+                vec!["system".to_string()],
+            )
+            .with_max_iterations(25);
+            runtime.set_attendance(attendance);
+
+            let summary = turn_by(streaming, &mut runtime);
+
+            // Only a turn that ran out of something has the next one go on where it stopped.
+            assert_eq!(runtime.budget_closer_pending, !ends, "{case}");
+            if !ends {
+                assert_eq!(summary.budget_exhausted, Some(BudgetExhausted::Iterations), "{case}");
+                continue;
+            }
+            assert_eq!(
+                (summary.iterations, summary.budget_exhausted),
+                (20, Some(BudgetExhausted::ToolRepetition)),
+                "{case}"
+            );
+            let last = runtime.session().messages.last().expect("a message");
+            assert_eq!(last.role, MessageRole::Assistant, "the turn closes on an answer: {case}");
+            let closer = crate::final_assistant_text(&summary);
+            assert!(closer.contains(crate::WENT_ROUND) && closer.contains("not finished"), "{case}: {closer}");
+            assert!(!closer.contains("budget") && !closer.contains("Continue"), "{case}: {closer}");
+        }
+    }
+}
+
+/// Words that reach a turn while a tool runs give it another row: ten the
+/// same, then twenty more.
+#[test]
+fn words_to_a_turn_that_goes_round_begin_its_row_anew() {
+    for streaming in [false, true] {
+        let steering: super::SteeringQueue = Arc::new(Mutex::new(Vec::new()));
+        let (queue, runs) = (Arc::clone(&steering), AtomicUsize::new(0));
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            GoesRound { requests: 0 },
+            StaticToolExecutor::new()
+                .register("bash", move |_| {
+                    if runs.fetch_add(1, Ordering::SeqCst) == 9 {
+                        queue.lock().expect("the queue").push("look in src".to_string());
+                    }
+                    Ok("same.rs".to_string())
+                })
+                .register("edit_file", |_| Ok("edited".to_string())),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_steering_queue(steering)
+        .with_max_iterations(40);
+
+        let summary = turn_by(streaming, &mut runtime);
+
+        assert_eq!(
+            (summary.iterations, summary.budget_exhausted),
+            (30, Some(BudgetExhausted::ToolRepetition)),
+            "streaming={streaming}"
+        );
+    }
+}
+
+/// An edit that fails the same way each time is a row as well, and so is one
+/// that is refused. Either begins at the fourth: the third says what to try.
+#[test]
+fn a_row_of_the_same_failure_or_refusal_ends_a_turn_too() {
+    struct EditsAgain {
+        requests: usize,
+    }
+    impl ApiClient for EditsAgain {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.requests += 1;
+            Ok(vec![
+                AssistantEvent::ToolUse {
+                    id: format!("edit-{}", self.requests),
+                    name: "edit_file".to_string(),
+                    input: r#"{"path":"same.rs"}"#.to_string(),
+                },
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    for streaming in [false, true] {
+        for mode in [PermissionMode::DangerFullAccess, PermissionMode::ReadOnly] {
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                EditsAgain { requests: 0 },
+                StaticToolExecutor::new()
+                    .register("edit_file", |_| Err(ToolError::new("old_string is not in the file"))),
+                PermissionPolicy::new(mode).with_tool_requirement("edit_file", PermissionMode::WorkspaceWrite),
+                vec!["system".to_string()],
+            )
+            .with_max_iterations(30);
+
+            let summary = turn_by(streaming, &mut runtime);
+
+            assert_eq!(
+                (summary.iterations, summary.budget_exhausted),
+                (23, Some(BudgetExhausted::ToolRepetition)),
+                "streaming={streaming} {mode:?}"
+            );
+        }
+    }
+}
+
+/// A compaction rewrites the results it keeps and does not begin the row anew:
+/// ten the same, a compaction, ten the same. Nor does the advice on single reads,
+/// which zo gives at the third of them and again after the compaction.
+#[test]
+fn a_compaction_does_not_begin_the_row_anew() {
+    const RUN: (&str, &str) = ("bash", r#"{"command":"cat log"}"#);
+    const READ: (&str, &str) = ("read_file", r#"{"path":"log"}"#);
+
+    struct FullAtTheTenth {
+        requests: usize,
+        call: (&'static str, &'static str),
+    }
+    impl ApiClient for FullAtTheTenth {
+        fn stream(&mut self, request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            if is_compaction_request(&request) {
+                return Ok(compaction_summary_events());
+            }
+            self.requests += 1;
+            Ok(vec![
+                AssistantEvent::ToolUse {
+                    id: format!("run-{}", self.requests),
+                    name: self.call.0.to_string(),
+                    input: self.call.1.to_string(),
+                },
+                AssistantEvent::Usage(TokenUsage {
+                    input_tokens: if self.requests == 10 { 150_000 } else { 100 },
+                    output_tokens: 4,
+                    cache_creation_input_tokens: 0,
+                    cache_read_input_tokens: 0,
+                    output_tokens_details: None,
+                }),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    for (streaming, call) in [(false, RUN), (true, RUN), (false, READ), (true, READ)] {
+        let log = "a line of the log that says the same each time\n".repeat(400);
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            FullAtTheTenth { requests: 0, call },
+            StaticToolExecutor::new().register(call.0, move |_| Ok(log.clone())),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        )
+        .with_auto_compaction_input_tokens_threshold(100_000)
+        .with_max_iterations(30);
+
+        let summary = turn_by(streaming, &mut runtime);
+
+        let folded = summary.auto_compaction.expect("the turn is compacted after its tenth request");
+        assert!(folded.removed_message_count > 0, "streaming={streaming} {call:?}: {folded:?}");
+        assert_eq!(
+            (summary.iterations, summary.budget_exhausted),
+            (20, Some(BudgetExhausted::ToolRepetition)),
+            "streaming={streaming} {call:?}"
+        );
+    }
+}
+
 #[test]
 fn run_turn_exits_when_abort_signal_is_set_before_next_iteration() {
     struct NeverCalledApi;
@@ -16622,7 +16861,7 @@ fn a_repeated_held_denial_keeps_naming_the_hold() {
     let first = runtime.fold_repeated_mode_denial("write_file", super::denial_result_body(&reason));
     assert!(first.contains("started without --allow-writes"), "{first}");
     let repeat = runtime.fold_repeated_mode_denial("write_file", super::denial_result_body(&reason));
-    assert!(repeat.contains("occurrence #2"), "{repeat}");
+    assert!(repeat.starts_with("denied — same permission class"), "{repeat}");
     assert!(repeat.contains("started without --allow-writes"), "{repeat}");
     assert!(!repeat.contains("ask the user to change it"), "{repeat}");
 }
@@ -16929,11 +17168,12 @@ fn repeated_mode_denials_fold_within_a_turn() {
         second.starts_with("denied — same permission class"),
         "second same-class denial folds: {second}"
     );
-    assert!(second.contains("occurrence #2"), "{second}");
     assert!(
         second.len() < first.len(),
         "folded body must be shorter than the full wall"
     );
+    let third = runtime.fold_repeated_mode_denial("bash", denial("echo ho"));
+    assert_eq!(third, second, "a repeat is told in the same words each time");
 
     // A different tool in the same class folds independently.
     let other_tool = runtime.fold_repeated_mode_denial("PowerShell", denial("dir"));
@@ -16944,7 +17184,7 @@ fn repeated_mode_denials_fold_within_a_turn() {
     assert_eq!(plain, "boom");
 
     // A new turn resets the tally (mirrors begin-of-turn clears).
-    runtime.mode_denial_counts.clear();
+    runtime.mode_denials_told.clear();
     let fresh = runtime.fold_repeated_mode_denial("bash", denial("git status"));
     assert!(fresh.contains("Permission audit:"), "{fresh}");
 }

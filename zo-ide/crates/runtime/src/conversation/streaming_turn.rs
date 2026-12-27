@@ -888,8 +888,7 @@ where
         self.serial_reads_nudged = false;
         self.read_file_ranges_by_path.clear();
         self.read_file_redundant_advised_paths.clear();
-        self.mode_denial_counts.clear();
-        self.tool_loop_break_requested = false;
+        self.mode_denials_told.clear();
         self.verify_treadmill_run = 0;
         self.turn_progress_results = 0;
         self.heuristic_stop_nudges = 0;
@@ -1197,6 +1196,7 @@ where
         let mut iterations = 0;
         let mut tool_calls = 0;
         let mut tool_failure_streak = super::ToolFailureStreak::default();
+        let mut rounds = Vec::new();
         let mut empty_retries = 0;
         let mut empty_recovery_attempted = false;
         let mut truncation_continuations = 0;
@@ -1247,11 +1247,11 @@ where
         let mut tools_ran: Option<crate::request_timings::ToolRuns> = None;
 
         'outer: loop {
-            if self.tool_loop_break_requested {
-                // Mirrors the sync loop: the repetition guard is a real
+            if super::going_round::goes_round(&rounds) {
+                // Mirrors the sync loop: a turn that goes round is a real
                 // non-convergent stop, so it carries a marker, a closer, and a
-                // visible notice instead of ending the turn silently.
-                let error = RuntimeError::new("turn hit the tool-repetition guard");
+                // visible notice instead of ending silently.
+                let error = RuntimeError::new(super::WENT_ROUND);
                 self.clear_empty_retry_reminder(empty_retries);
                 self.record_turn_failed(iterations, &error);
                 budget_exhausted = Some(BudgetExhausted::ToolRepetition);
@@ -3325,7 +3325,7 @@ where
                         // behavior, not a task failure. Show the first one as
                         // a quiet hint and fold later mode denials out of the
                         // transcript; exceptional denials stay warnings.
-                        let mode_denial_seen = !self.mode_denial_counts.is_empty();
+                        let mode_denial_seen = !self.mode_denials_told.is_empty();
                         // The banner names the call that was refused, not
                         // the wrapper it came through.
                         if let Some((level, text)) = permission_denial_notice(
@@ -3486,6 +3486,7 @@ where
                     self.publish_folded_tail();
                 }
             }
+            self.note_round(&mut rounds, tools_began);
             // Re-anchor the live plan after this tool batch (mirrors the sync
             // turn loop) so the next streamed request keeps the plan in view.
             self.nudge_serial_reads_after_batch();

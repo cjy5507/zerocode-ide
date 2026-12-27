@@ -130,7 +130,7 @@ pub(super) fn record_tool_fingerprint(counts: &mut HashMap<u64, usize>, fp: u64)
 /// Whether a call asks something new although its words are the same: advice is
 /// about the work done since, and a look at a window or a page shows what is
 /// there now. Its words do not say that it repeats, so it is not counted.
-fn asks_anew(tool_name: &str, input: &str) -> bool {
+pub(super) fn asks_anew(tool_name: &str, input: &str) -> bool {
     tool_name == core_types::tool_names::ADVISOR
         || tool_name == COMPUTER_TOOL
         || (tool_name == BASH_TOOL && input.contains(BROWSER_CLI))
@@ -261,20 +261,16 @@ where
     /// denial of a (tool, audit-class) pair keeps its full reason and
     /// remediation, every later one collapses to a single line. The class is
     /// the "Permission audit: …" sentence, which is identical across
-    /// *different* inputs denied by the same mode — exactly the case the
-    /// per-input fingerprint guard cannot see. Mode denials are
+    /// *different* inputs denied by the same mode. Mode denials are
     /// deterministic, so repeating the full audit wall only bloats the
-    /// transcript and goads the model into re-litigating the mode.
+    /// transcript and goads the model into re-litigating the mode. The line
+    /// holds no count: it would make each refusal a new answer, and a turn that
+    /// is refused the same for ever goes round (`going_round`).
     pub(super) fn fold_repeated_mode_denial(&mut self, tool_name: &str, body: String) -> String {
         let Some(class) = super::denial_audit_class(&body).map(str::to_owned) else {
             return body;
         };
-        let count = self
-            .mode_denial_counts
-            .entry((tool_name.to_owned(), class.clone()))
-            .and_modify(|count| *count += 1)
-            .or_insert(1);
-        if *count <= 1 {
+        if self.mode_denials_told.insert((tool_name.to_owned(), class.clone())) {
             return body;
         }
         // A refusal no mode change lifts keeps naming its cause on a repeat:
@@ -290,14 +286,14 @@ where
         if let Some(on_repeat) = lifts_nothing {
             format!(
                 "denied — same permission class as an earlier `{shown}` denial this turn \
-                 (occurrence #{count}; {class}). This denial is deterministic: do not retry \
+                 ({class}). This denial is deterministic: do not retry \
                  the class. {on_repeat}",
                 shown = core_types::tool_names::wire_tool_name(tool_name),
             )
         } else {
             format!(
                 "denied — same permission class as an earlier `{shown}` denial this turn \
-                 (occurrence #{count}; {class}). This denial is deterministic: do not retry \
+                 ({class}). This denial is deterministic: do not retry \
                  the class; continue with tools allowed in the current mode or ask the user \
                  to change it.",
                 shown = core_types::tool_names::wire_tool_name(tool_name),

@@ -3880,8 +3880,11 @@ impl RawSpill {
     }
 }
 
+/// The folder of the files that hold a run or a background command whole.
+pub(crate) const RAW_SPILLS: &str = "zo-bash-raw";
+
 fn raw_spill_dir() -> PathBuf {
-    std::env::temp_dir().join("zo-bash-raw")
+    std::env::temp_dir().join(RAW_SPILLS)
 }
 
 pub(crate) fn prepare_raw_spill_dir() -> io::Result<PathBuf> {

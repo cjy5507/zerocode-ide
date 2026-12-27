@@ -14,6 +14,7 @@ mod compaction;
 mod config;
 mod error;
 mod fallback;
+mod going_round;
 mod helpers;
 mod overflow_recovery;
 mod reminders;
@@ -53,6 +54,7 @@ pub use config::{
     ClassifierFallback, DEFAULT_TURN_DEADLINE_SECS,
     DEFAULT_TURN_INPUT_TOKEN_BUDGET, DEFAULT_TURN_OUTPUT_TOKEN_BUDGET,
 };
+pub use going_round::WENT_ROUND;
 pub use side_question::{NoSideQuestion, SentRequest, SideAnswer, SideQuestion};
 pub use turn_loop::bash_result_exited_zero;
 // `parse_auto_compaction_threshold` is only touched from `#[cfg(test)]`,
@@ -324,9 +326,8 @@ const DEFAULT_MAX_STOP_LOOPS: usize = 10;
 const HEURISTIC_STOP_MAX_NUDGES: u32 = 1;
 
 /// The turn-loop iteration cap. Persistent interactive turns are unbounded by
-/// default because a human can interrupt them and the repetition guard already
-/// stops identical tool-call thrash. Unattended callers install their own finite
-/// caps; `ZO_MAX_ITERATIONS` remains an explicit operator override.
+/// default because a human can interrupt them. Unattended callers install their
+/// own finite caps; `ZO_MAX_ITERATIONS` remains an explicit operator override.
 fn default_max_iterations() -> usize {
     std::env::var("ZO_MAX_ITERATIONS")
         .ok()
@@ -977,10 +978,9 @@ pub struct ConversationRuntime<C, T> {
     serial_read_batches: u8,
     /// Whether this turn already had its one nudge.
     serial_reads_nudged: bool,
-    /// Who can stop this turn ([`Attendance`]). The repetition guard ends an
-    /// unattended turn it judges stuck; an attended one is only told — the
-    /// person at the keyboard is the breaker there, the way it is in Claude
-    /// Code and Codex.
+    /// Who can stop this turn ([`Attendance`]). An unattended turn that goes
+    /// round is ended ([`going_round`]); an attended one is not — the person at
+    /// the keyboard is the breaker there, the way it is in Claude Code and Codex.
     attendance: Attendance,
     /// Consecutive rounds on which the tier-1 microcompact fired without the
     /// session dropping back under its trim floor — the microcompact-thrashing
@@ -1014,18 +1014,13 @@ pub struct ConversationRuntime<C, T> {
     /// proactive compaction if the floor already met their threshold. Every
     /// full compaction rewrites it; a replaced session drops it.
     post_compaction_context_tokens: Option<u64>,
-    /// Per-turn tally of permission denials by (tool, audit-class) — the
-    /// audit class is the "Permission audit: active mode is X; required mode
+    /// The permission denials this turn was told of, by (tool, audit class) —
+    /// the audit class is the "Permission audit: active mode is X; required mode
     /// is Y" sentence, which is identical across *different* inputs denied by
     /// the same mode. The first denial of a class keeps its full reason;
     /// later ones fold to one line (mode denials are deterministic, so a wall
     /// of repeats only bloats the transcript). Cleared at each turn start.
-    mode_denial_counts: HashMap<(String, String), usize>,
-    /// Set when [`Self::note_tool_repetition`] sees a tool call repeat
-    /// [`TOOL_REPETITION_HARD_STOP`] times this turn: the turn loop ends the turn
-    /// after the current tool batch rather than re-requesting the model straight
-    /// back into the same no-progress loop. Reset at turn start.
-    tool_loop_break_requested: bool,
+    mode_denials_told: HashSet<(String, String)>,
     /// Consecutive verify-class rounds (`Workflow` / `WorkflowValidate` /
     /// `SpawnMultiAgent` / `Agent`) this turn that changed no file — the
     /// "verification treadmill" tally. A file-mutating batch resets it to 0; a
@@ -1056,7 +1051,8 @@ pub struct ConversationRuntime<C, T> {
     /// cutoff rather than the model's own decision to quit. Deliberately NOT
     /// cleared by the per-turn reset (it is written at the end of one turn and
     /// read at the start of the next); consumed by
-    /// [`Self::install_turn_budget_continuation_reminder`].
+    /// [`Self::install_turn_budget_continuation_reminder`]. A turn that went
+    /// round does not set it: the next one is not to go on where it stopped.
     budget_closer_pending: bool,
     /// The files this turn's own file tools wrote, as each tool left it — the
     /// only files the spec-literal gate may rewrite (t-132606). Started over
@@ -1788,8 +1784,7 @@ where
             dropped_thinking_spans: Vec::new(),
             context_estimate_ratio: None,
             post_compaction_context_tokens: None,
-            mode_denial_counts: HashMap::new(),
-            tool_loop_break_requested: false,
+            mode_denials_told: HashSet::new(),
             verify_treadmill_run: 0,
             turn_progress_results: 0,
             heuristic_stop_nudges: 0,
@@ -2185,8 +2180,7 @@ where
         self.serial_reads_nudged = false;
         self.read_file_ranges_by_path.clear();
         self.read_file_redundant_advised_paths.clear();
-        self.mode_denial_counts.clear();
-        self.tool_loop_break_requested = false;
+        self.mode_denials_told.clear();
         self.verify_treadmill_run = 0;
         self.turn_progress_results = 0;
         self.heuristic_stop_nudges = 0;
@@ -2321,6 +2315,7 @@ where
         let mut iterations = 0;
         let mut tool_calls = 0;
         let mut tool_failure_streak = ToolFailureStreak::default();
+        let mut rounds = Vec::new();
         let mut empty_retries = 0;
         let mut empty_recovery_attempted = false;
         let mut truncation_continuations = 0;
@@ -2332,15 +2327,15 @@ where
         let mut unanswered_attempts: Option<usize> = None;
 
         loop {
-            if self.tool_loop_break_requested {
-                // The repetition guard killed the loop. Report it like every
+            if going_round::goes_round(&rounds) {
+                // Nobody watches it, so the loop ends here. Report it like every
                 // other non-convergent stop: reporting `None` here made the
                 // host read a turn the harness had to kill as a clean one, so
                 // `clear_turn_failure()` wiped the escalation ladder and grind
                 // streak that this exact pattern should be feeding — and the
                 // transcript was left ending on tool results with no closing
                 // assistant message.
-                let error = RuntimeError::new("turn hit the tool-repetition guard");
+                let error = RuntimeError::new(WENT_ROUND);
                 self.record_turn_failed(iterations, &error);
                 budget_exhausted = Some(BudgetExhausted::ToolRepetition);
                 self.push_budget_exhausted_closer(
@@ -2945,6 +2940,8 @@ where
                 });
             }
 
+            // Every permission is settled: what follows is the tools' own time.
+            let tools_began = std::time::Instant::now();
             let mut precomputed: HashMap<usize, (ToolExecutionResult, ToolTextKind)> = HashMap::new();
             // The waves: consecutive reads and spawns run side by side when the
             // serial pass below reaches them (`parallel_waves`). This sync path
@@ -3217,6 +3214,7 @@ where
                     self.publish_folded_tail();
                 }
             }
+            self.note_round(&mut rounds, tools_began);
             // Re-anchor the live plan after this tool batch so the next model
             // request keeps the in-progress todo item in view across the turn.
             self.nudge_serial_reads_after_batch();

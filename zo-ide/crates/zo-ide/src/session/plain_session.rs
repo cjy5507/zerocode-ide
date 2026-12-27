@@ -4571,8 +4571,8 @@ mod turn_arming_tests {
             source.contains("headless: options.headless,"),
             "the host keeps the launch's headless flag for its turns"
         );
-        // The runtime's repetition guard reads the same answer: a person's
-        // turn is told that it repeats, never ended for it.
+        // What ends a turn that goes round reads the same answer: a person's
+        // turn is never ended for it.
         assert!(
             source[decided..budgets].contains("inner.set_attendance(attendance);")
                 && source[decided..budgets].contains("runtime::declare_attendance(attendance);"),

@@ -323,9 +323,8 @@ pub enum BudgetExhausted {
     /// making progress. Stopped gracefully so it hands back to the user instead
     /// of self-verifying forever. See `verify_treadmill`.
     VerificationTreadmill,
-    /// The tool-call repetition guard ended the turn: the same call kept being
-    /// re-issued with identical input, within one turn or across turns, on a
-    /// turn with no fresh progress to show for it. See `repetition`.
+    /// The turn went round: its last requests asked the same and were told the
+    /// same, and nobody watched it. See `going_round`.
     ///
     /// This stop used to report `None` — indistinguishable from a clean end —
     /// so a host reading the summary treated a loop the harness had to kill as a

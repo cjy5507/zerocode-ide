@@ -961,10 +961,9 @@ fn program_sse(seconds: u64, input_tokens: u32) -> String {
 /// The stamp is not decoration. A full compaction can land mid-turn and leave
 /// the preserved tail ending at the user's prompt with the `tool_use` that
 /// answered it summarized away — so the runtime asks again, and a mock that
-/// answers by content answers identically. zo then (correctly) stops the turn
-/// with its tool-repetition guard: "`bash` has been called with identical
-/// input 4 times without making progress". Stamping the command makes every
-/// call distinct, so the measurement observes compaction instead of the guard.
+/// answers by content answers identically, over and over, which ends a turn
+/// nobody watches for going round. Stamping the command makes every call
+/// distinct, so the measurement observes compaction alone.
 fn big_output_sse(payload_lines: usize, nonce: usize, input_tokens: u32) -> String {
     let mut body = message_start("msg_r23_big", input_tokens);
     // `seq` output is distinct per line and long enough per line to move the

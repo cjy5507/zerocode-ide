@@ -173,6 +173,10 @@ pub trait ToolExecutor {
     /// for the model: what a fold tells again.
     fn background_commands(&self) -> Option<String> { None }
 
+    /// Whether a helper that the host's tools started still works. The host of a
+    /// helper says no: it cannot tell one it started from one beside it.
+    fn helper_at_work(&self) -> bool { false }
+
     /// A finished call, before hooks add text to its result. The host can
     /// report successful skill loads with the provider's original call id.
     fn note_successful_tool(&self, _call_id: &str, _tool: &str, _output: &str) {}
