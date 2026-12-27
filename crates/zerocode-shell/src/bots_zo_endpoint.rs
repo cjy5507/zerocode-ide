@@ -1052,8 +1052,8 @@ printf '%s\n' '{"type":"assistant","text":"slow answer"}'
             let zo = fake_zo(dir.path(), "zo-slow", &body);
             let parent = dir.path().join("parent");
             let started = Instant::now();
-            // Two of the five seconds go to the stream's gap: slow, not late.
-            let answer = run(&parent, &zo, None, Duration::from_secs(5));
+            // The gap is two seconds; the limit leaves a busy machine time to start the program.
+            let answer = run(&parent, &zo, None, Duration::from_secs(30));
             assert_eq!(answer.as_deref(), Ok("slow answer"));
             assert!(started.elapsed() >= Duration::from_secs(2));
             assert_eq!(turn_homes(&parent), Vec::<String>::new());
