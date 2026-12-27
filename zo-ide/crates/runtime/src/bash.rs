@@ -4229,10 +4229,10 @@ fn render_capped(head: &[u8], tail: &[u8], total: usize, whole: Option<&str>) ->
 
 /// A text that was cut in memory, in three: what stands before the cut, the
 /// line there with the empty lines around it, and what stands after. The line
-/// is known by the spill of its own run, `whole`: one that the run printed, out
-/// of an old record, names another.
+/// is known by what it says of its own run's spill, `whole`: one that the run
+/// printed, out of an old record, names another.
 pub(crate) fn sides_of_the_cut<'a>(text: &'a str, whole: Option<&str>) -> Option<(&'a str, &'a str, &'a str)> {
-    let named = text.find(whole.unwrap_or(NOT_KEPT))?;
+    let named = text.find(&whole.map_or_else(|| String::from(NOT_KEPT), whole_output_pointer))?;
     let (before, rest) = text.split_at(text[..named].rfind(CUT_IN_MEMORY)?);
     let end = "]\n\n";
     let (line, after) = rest.split_at(rest.find(end)? + end.len());

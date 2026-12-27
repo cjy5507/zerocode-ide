@@ -220,13 +220,14 @@ pub fn cut_inline_output(run: &BashCommandOutput) -> String {
 /// `text` cut to `limit` at the place where it was cut in memory: the line
 /// there stays, which says how much the run printed and where all of it is.
 /// Cut elsewhere it lost that line, and the count at the new cut was of what
-/// memory held. The head has `head_thirds` of three parts of the room. `None`
-/// for a text that memory held whole. `whole` is the run's spill, which tells
-/// its own line from one it printed.
+/// memory held. The head has `head_thirds` of three parts of the room, and what
+/// one side leaves of its part goes to the other. `None` for a text that memory
+/// held whole. `whole` is the run's spill, which tells its own line from one it
+/// printed.
 fn cut_beside_the_line(text: &str, whole: Option<&str>, limit: usize, head_thirds: usize) -> Option<String> {
     let (before, line, after) = sides_of_the_cut(text, whole)?;
     let room = limit.checked_sub(line.chars().count())?;
-    let head = take_chars(before, room / 3 * head_thirds);
+    let head = take_chars(before, (room / 3 * head_thirds).max(room.saturating_sub(after.chars().count())));
     let end = take_last_chars(after, room - head.chars().count());
     Some(head + line + &end)
 }
@@ -1009,6 +1010,19 @@ mod tests {
             assert!(view.contains("a line of the long one 3999\n"), "the end of the long one");
             let shown = view.chars().count();
             assert!(shown > RESULT_MAX_CHARS - 100 && shown <= RESULT_MAX_CHARS, "{shown}");
+        }
+    }
+
+    /// What one side of the cut leaves of its room goes to the other: a run that
+    /// ends in one line, over and over, is shown so much more of its beginning.
+    #[test]
+    fn a_cut_run_fills_its_room_from_the_side_that_has_more() {
+        let line = format!("{}200000 bytes in all; whole output: /spill.log — Read it with offset/limit.]\n\n", crate::bash::CUT_IN_MEMORY);
+        let (much, little) = (unique_lines("a line of its own", 2_000), "the same line\n".repeat(4_000));
+        for stdout in [format!("{much}{line}{little}"), format!("{little}{line}{much}")] {
+            let run = BashCommandOutput { stdout, raw_output_path: Some("/spill.log".into()), ..BashCommandOutput::default() };
+            let view = truncate_tool_output(&serde_json::to_string(&run).expect("json"), "bash", &default_config()).content;
+            assert_eq!(view.chars().count(), RESULT_MAX_CHARS, "{}", &view[..200]);
         }
     }
 

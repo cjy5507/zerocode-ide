@@ -407,6 +407,7 @@ async fn a_long_output_asks_no_other_model_and_one_shortened_before_stays_as_it_
     session.push_message(ConversationMessage::assistant(vec![call])).unwrap();
     session.push_message(ConversationMessage::tool_result("toolu_old", "bash", SHORTENED, false)).unwrap();
     session.save_to_path(&path).unwrap();
+    drop(session); // the file is free for zo only then
 
     let service = ScriptedAnthropicService::tool_calls(&[("Bash", json!({"command": "seq 1 20000"}))], "fixture answer").await.unwrap();
     let args = ["--plain", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access", "--resume", "old", "count"];
@@ -423,7 +424,9 @@ async fn a_long_output_asks_no_other_model_and_one_shortened_before_stays_as_it_
         .collect();
     assert_eq!(results.len(), 2, "{results:?}");
     assert_eq!(results[0], SHORTENED);
-    assert!(results[1].contains("\n1\n2\n3\n") && results[1].contains("middle elided") && results[1].contains("\n19999\n20000"), "{}", results[1]);
+    for shown in ["\n1\n2\n3\n", "[output cut in the middle: 108894 bytes in all; whole output: ", "\n19999\n20000"] {
+        assert!(results[1].contains(shown), "{shown:?} in {}", results[1]);
+    }
 }
 
 /// `cat log | zo -p`: a pipe with no prompt beside it is one prompt, however

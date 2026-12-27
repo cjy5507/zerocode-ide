@@ -1024,11 +1024,13 @@ fn cargo_test_status(line: &str) -> Option<&'static str> {
 /// What the failed tests printed and the list of their names. `failures:`
 /// stands before each of the two, and the names are indented under theirs. When
 /// the list comes first, what they printed lost its beginning: the text begins
-/// in it (`| tail`), or was cut in memory there, before the line `cut`.
+/// in it (`| tail`), or was cut in memory there, before the line `cut`. What
+/// stands before the last summary is of an earlier test program.
 fn cargo_failures_section(lines: &[&str], cut: Option<usize>) -> Option<String> {
     let mut start = lines.iter().position(|line| line.trim() == "failures:")?;
     if lines.get(start + 1).is_some_and(|line| line.starts_with("    ")) {
-        start = cut.filter(|cut| *cut < start).unwrap_or(0);
+        let earlier = lines[..start].iter().rposition(|line| is_cargo_test_summary(line)).map_or(0, |last| last + 1);
+        start = cut.filter(|cut| *cut < start).unwrap_or(0).max(earlier);
     }
     let mut out = String::new();
     for line in &lines[start..] {
@@ -1659,19 +1661,21 @@ mod tests {
     }
 
     /// What the failed tests printed is shown also when the line that opens it
-    /// is gone: to a `| tail` that began after it, or to the cut in memory. A
-    /// failed test that printed the line of an old cut has not lost its beginning.
+    /// is gone: to a `| tail` that began after it, or to the cut in memory. It
+    /// does not begin in the log of an earlier test program, and a failed test
+    /// that printed the line of an old cut has not lost its beginning.
     #[test]
     fn a_test_log_without_the_opening_of_its_failures_shows_what_is_left_of_them() {
         let left = "expected true at the end\n\nfailures:\n    gamma::fails\n\n\
             test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
         let next = "\nrunning 1 test\ntest delta::passes ... ok\n\n\
             test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
-        let cut = format!("{}200000 bytes in all; whole output: /spill.log.]\n\n", crate::bash::CUT_IN_MEMORY);
+        let cut = format!("{}200000 bytes in all; whole output: /spill.log — Read it with offset/limit.]\n\n", crate::bash::CUT_IN_MEMORY);
         for (stdout, whole, kept, gone) in [
             (format!("{left}{next}"), None, String::from(left), "delta::passes ... ok"),
+            (format!("{next}{left}"), None, String::from(left), "delta::passes ... ok"),
             (format!("thread panicked{cut}{left}{next}"), None, format!("thread panicked{cut}{left}"), "delta::passes ... ok"),
-            (format!("running 2 tests\ntest alpha::passes ... ok{cut}{left}"), Some("/spill.log"), format!("{cut}{left}"), "alpha::passes ... ok"),
+            (format!("cat /spill.log\ntest alpha::passes ... ok{cut}{left}"), Some("/spill.log"), format!("{cut}{left}"), "alpha::passes ... ok"),
         ] {
             let run = BashCommandOutput { stdout, raw_output_path: whole.map(String::from), ..BashCommandOutput::default() };
             let view = compress_tool_output(&serde_json::to_string_pretty(&run).unwrap(), "bash", None).content;
