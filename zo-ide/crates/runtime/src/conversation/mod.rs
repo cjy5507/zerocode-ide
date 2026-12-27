@@ -33,7 +33,6 @@ pub use turn_end_gate::{COMPLETION_RECEIPT_LEAD, COMPLETION_RECEIPT_SEPARATOR};
 mod turn_loop;
 mod turn_support;
 mod verified_state;
-mod verify_treadmill;
 
 pub use api::{
     flush_pending_tool_events, prompt_cache_record_to_event, record_non_anthropic_prompt_cache_usage, record_non_anthropic_usage_beside_turn, push_output_block, push_refusal_category, redacted_thinking_data_to_string, refusal_category_of, response_to_events, ApiClient, ApiRequest,
@@ -94,13 +93,6 @@ use tool::{
     is_concurrency_safe, sleep_tool_cut_short, sleep_tool_execution_input, tool_execution_input,
     unblock_tool_execute, ToldCall,
 };
-// Turn-stop policy for the behavior heuristics, one rule for both live loops.
-// Child modules reach `TurnContinuity` through `super::`.
-use decision_core::{decide_turn_continuity, TurnContinuity};
-// Verification-treadmill guard: the loop-boundary predicate the sync + streaming
-// turn loops call to classify a tool batch. `note_verify_treadmill` (the counter
-// + advisory) is an inherent-impl method, reachable without an import.
-use verify_treadmill::{batch_had_successful_mutation, is_verify_class_tool};
 // Refusal/quota-fallback items the sync + streaming turn loops still reference.
 use fallback::{
     demotion_warn, is_refusal_stop_reason, no_answer_handover_warn, quota_fallback_swap_warn,
@@ -314,16 +306,6 @@ fn is_malformed_tool_call_stop_reason(reason: &str) -> bool {
 /// a misbehaving hook can never spin forever. Without a `followupMessage` the
 /// loop runs exactly once, so this is inert unless a Stop hook opts in.
 const DEFAULT_MAX_STOP_LOOPS: usize = 10;
-
-/// How many times per turn a *behavior heuristic* (the verification treadmill,
-/// the tool-call repetition guards) may be demoted from "end the turn" to "warn
-/// and keep going" on the strength of fresh objective progress. One: a
-/// demonstrably productive turn earns a single reprieve, and the guard's
-/// original stop still lands if the same pattern repeats. Turn-scoped and
-/// SHARED across every heuristic, so two different guards cannot each grant
-/// their own extension. Cost breakers are never eligible — see
-/// [`decision_core::turn_continuity`].
-const HEURISTIC_STOP_MAX_NUDGES: u32 = 1;
 
 /// The turn-loop iteration cap. Persistent interactive turns are unbounded by
 /// default because a human can interrupt them. Unattended callers install their
@@ -1021,32 +1003,7 @@ pub struct ConversationRuntime<C, T> {
     /// later ones fold to one line (mode denials are deterministic, so a wall
     /// of repeats only bloats the transcript). Cleared at each turn start.
     mode_denials_told: HashSet<(String, String)>,
-    /// Consecutive verify-class rounds (`Workflow` / `WorkflowValidate` /
-    /// `SpawnMultiAgent` / `Agent`) this turn that changed no file — the
-    /// "verification treadmill" tally. A file-mutating batch resets it to 0; a
-    /// pure research batch (read/grep/glob/bash) leaves it unchanged. At the soft
-    /// threshold [`Self::note_verify_treadmill`] injects an advisory; at the hard
-    /// threshold the turn stops gracefully with
-    /// [`BudgetExhausted::VerificationTreadmill`]. Reset at turn start (both turn
-    /// loops). See `verify_treadmill`.
-    verify_treadmill_run: usize,
-    /// Successful objective-progress tool results recorded this turn (see
-    /// [`count_progress_tool_results`]). The one ledger BOTH behavior heuristics
-    /// consult before ending a turn, so a nudge granted to one is charged
-    /// against the same watermark as the other. Reset at turn start (both loops).
-    turn_progress_results: usize,
-    /// Nudges spent this turn: how many times a behavior heuristic was demoted
-    /// from "end the turn" to "warn and keep going". Turn-scoped and SHARED
-    /// across every heuristic, so the extra work one turn can win stays bounded
-    /// by [`HEURISTIC_STOP_MAX_NUDGES`] no matter how many guards fire. Reset at
-    /// turn start (both loops).
-    heuristic_stop_nudges: u32,
-    /// [`Self::turn_progress_results`] as of the last heuristic firing. A later
-    /// heuristic is spared only when the turn progressed PAST this mark, so one
-    /// early burst of edits cannot excuse an unbounded run of stops. Reset at
-    /// turn start (both loops).
-    progress_marker_at_last_signal: usize,
-    /// Set when a turn ended on a harness budget/treadmill closer, so the NEXT
+    /// Set when a turn ended on a harness budget closer, so the NEXT
     /// turn carries the continuation reminder naming that closer as a harness
     /// cutoff rather than the model's own decision to quit. Deliberately NOT
     /// cleared by the per-turn reset (it is written at the end of one turn and
@@ -1485,48 +1442,6 @@ fn is_edit_or_write_tool(tool_name: &str) -> bool {
     crate::compact::is_edit_result_tool(tool_name)
 }
 
-impl<C, T> ConversationRuntime<C, T> {
-    /// Fold one completed tool result into this turn's objective-progress
-    /// ledger — the single source of truth both behavior heuristics read.
-    ///
-    /// Progress is deliberately narrow (successful `edit_file` / `write_file` /
-    /// `NotebookEdit` / `TodoWrite`, per [`count_progress_tool_results`]):
-    /// reads and bash probes are exactly what a non-converging grind produces in
-    /// bulk, so they must never buy it a reprieve.
-    pub(super) fn note_progress_tool_result(&mut self, result: &ConversationMessage) {
-        self.turn_progress_results = self
-            .turn_progress_results
-            .saturating_add(count_progress_tool_results(std::slice::from_ref(result)));
-    }
-
-    /// Decide whether a fired *behavior heuristic* ends the turn.
-    ///
-    /// A heuristic (verification treadmill, tool-call repetition) infers that the
-    /// turn is stuck from a proxy signal, and the proxy misfires on real work —
-    /// an orchestrator that delegates every edit looks exactly like a treadmill.
-    /// So a heuristic that fires on a turn which has produced fresh objective
-    /// progress spends the turn's single nudge and keeps going; everything else
-    /// stops. Resource breakers end the turn without asking here, so the wall
-    /// clock and the token budgets stay absolute.
-    pub(super) fn resolve_heuristic_stop(&mut self) -> TurnContinuity {
-        let progressed = self.turn_progress_results > self.progress_marker_at_last_signal;
-        let continuity = decide_turn_continuity(
-            progressed,
-            self.heuristic_stop_nudges,
-            HEURISTIC_STOP_MAX_NUDGES,
-        );
-        // Advance the watermark on EVERY firing, nudge or not: the next heuristic
-        // must be paid for with progress made after this one, so a single early
-        // burst of edits cannot excuse an unbounded run of stops.
-        self.progress_marker_at_last_signal = self.turn_progress_results;
-        if continuity == TurnContinuity::Nudge {
-            self.heuristic_stop_nudges = self.heuristic_stop_nudges.saturating_add(1);
-        }
-        continuity
-    }
-}
-
-
 /// Shared queue of mid-turn steering messages. A cloneable handle so the TUI
 /// command pump can push while the streaming turn holds `&mut self`.
 pub type SteeringQueue = Arc<Mutex<Vec<String>>>;
@@ -1785,10 +1700,6 @@ where
             context_estimate_ratio: None,
             post_compaction_context_tokens: None,
             mode_denials_told: HashSet::new(),
-            verify_treadmill_run: 0,
-            turn_progress_results: 0,
-            heuristic_stop_nudges: 0,
-            progress_marker_at_last_signal: 0,
             budget_closer_pending: false,
             turn_writes: turn_end::TurnWrites::default(),
             structured_output_tool: None,
@@ -2181,10 +2092,6 @@ where
         self.read_file_ranges_by_path.clear();
         self.read_file_redundant_advised_paths.clear();
         self.mode_denials_told.clear();
-        self.verify_treadmill_run = 0;
-        self.turn_progress_results = 0;
-        self.heuristic_stop_nudges = 0;
-        self.progress_marker_at_last_signal = 0;
         // Fold refusal history only at a PUBLIC boundary. Continuations are
         // additional legs of the same user turn and must not double-count it.
         if !is_continuation {
@@ -2954,8 +2861,8 @@ where
                     .map(|(idx, p)| (idx, p.tool_name.as_str(), &p.permission_outcome)),
             );
             let mut waves = waves.into_iter().peekable();
-            // Where THIS batch's results begin, so the treadmill can ask what the
-            // batch actually accomplished rather than what it merely attempted.
+            // Where THIS batch's results begin: what fails in a row is counted by
+            // batches.
             let batch_results_from = tool_results.len();
             let skill_effort = self.skill_effort_step();
             for (idx, p) in prepared.iter().enumerate() {
@@ -3150,34 +3057,7 @@ where
                     .push_message(result_message.clone())
                     .map_err(|error| RuntimeError::new(error.to_string()))?;
                 self.record_tool_finished(iterations, &result_message, p.effective_input.as_ref());
-                self.note_progress_tool_result(&result_message);
                 tool_results.push(result_message);
-            }
-            // Verification-treadmill circuit breaker: a batch that plans/validates/
-            // spawns (verify-class) but changes no file is a self-verification round.
-            // Too many in a row without progress stop the turn gracefully — the case
-            // the repetition guard misses because each round carries a new spec, so
-            // the identical-call fingerprint never matches. Same preserve+Ok closer
-            // as the other budgets.
-            let had_verify = tool_uses
-                .iter()
-                .any(|tool_use| is_verify_class_tool(&tool_use.name));
-            let had_mutation = batch_had_successful_mutation(&tool_results[batch_results_from..]);
-            if self.note_verify_treadmill(had_verify, had_mutation) == TurnContinuity::Stop {
-                let error = RuntimeError::new("turn hit the verification treadmill");
-                self.record_turn_failed(iterations, &error);
-                budget_exhausted = Some(BudgetExhausted::VerificationTreadmill);
-                self.push_budget_exhausted_closer(
-                    BudgetExhausted::VerificationTreadmill,
-                    iterations,
-                    &mut assistant_messages,
-                )
-                .map_err(RuntimeError::new)?;
-                eprintln!(
-                    "[zo] {}",
-                    budget_exhausted_notice(BudgetExhausted::VerificationTreadmill, iterations)
-                );
-                break;
             }
             // Mid-turn steering boundary — mirrors the streaming loop: fold
             // any steering delivered during this tool batch (a `SendMessage`

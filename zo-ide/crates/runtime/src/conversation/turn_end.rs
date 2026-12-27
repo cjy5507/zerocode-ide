@@ -26,7 +26,6 @@ fn budget_exhausted_label(kind: BudgetExhausted) -> &'static str {
         BudgetExhausted::ToolCalls => "Tool-call budget",
         BudgetExhausted::OutputTokens => "Output-token budget",
         BudgetExhausted::InputTokens => "Input-token budget",
-        BudgetExhausted::VerificationTreadmill => "Verification loop",
         BudgetExhausted::ToolRepetition => WENT_ROUND,
     }
 }
@@ -65,17 +64,16 @@ pub(super) fn deadline_notice(iterations: usize, rule: AgeRule) -> String {
     )
 }
 
-/// Reminder installed on the turn AFTER a budget/treadmill closer, naming that
+/// Reminder installed on the turn AFTER a budget closer, naming that
 /// closer as a harness cutoff rather than the model's own decision to stop.
 ///
 /// The closer is stored under the `assistant` role because the wire contract
 /// requires it (a user turn is never left without an assistant response) — but
 /// it is the harness speaking, not the model. Left unexplained, the next turn
-/// reads "I've stopped here because I kept planning…" as its OWN last words and
-/// is biased toward quitting again, a self-reinforcing stall no amount of
-/// prompting undoes. This reminder is where that gets corrected. A turn that went
-/// round gets none, for it also says to go on; its closer names zo as the one who
-/// stopped it.
+/// reads it as its OWN last words and is biased toward quitting again, a
+/// self-reinforcing stall no amount of prompting undoes. This reminder is where
+/// that gets corrected. A turn that went round gets none, for it also says to go
+/// on; its closer names zo as the one who stopped it.
 ///
 /// It carries no marker into the closer text itself: that message is also the
 /// turn's `assistant_messages` tail, which [`super::final_assistant_text`]
@@ -93,34 +91,17 @@ pub(super) fn turn_budget_continuation_reminder() -> &'static str {
      genuinely complete, summarize the outcome instead.</system-reminder>"
 }
 
-/// CC-style handback used as the assistant closer when the verification-treadmill
-/// breaker force-ends a turn. Unlike the terse budget one-liner, the fix here is
-/// human guidance (the loop won't converge on its own), so the closer reads as
-/// the agent stopping and handing back rather than "continue in a follow-up".
-fn verification_treadmill_handback() -> &'static str {
-    "I've stopped here because I kept planning, validating, and re-checking without \
-     actually changing any files — a self-verification loop that won't make progress on its \
-     own. The work and findings above are preserved. Rather than keep re-verifying the same \
-     thing, I'd like to hand this back: tell me how you'd like to proceed — confirm the \
-     approach, point me at what's blocking, or narrow the task — and I'll continue from here."
-}
-
 /// The synthetic assistant message appended when a turn stops on an exhausted
 /// budget (rather than a natural end), so the turn is well-formed — a user turn
 /// is never left with no assistant response — and the cutoff is visible in the
 /// transcript and on the headless path. Mirrors [`refusal_surfaced_message`].
-/// The verification-treadmill stop gets a CC-style handback instead of the terse
-/// budget line, since its fix is user direction, not "continue".
 fn budget_exhausted_message(kind: BudgetExhausted, iterations: usize) -> ConversationMessage {
     // Text kept verbatim: this message is the turn's `assistant_messages` tail,
     // so it is what `final_assistant_text` reports as the headless `result`.
     // The "a harness stopped you, not your own judgement" framing belongs in the
     // next turn's reminder ([`turn_budget_continuation_reminder`]), never in
     // output the user reads.
-    let text = match kind {
-        BudgetExhausted::VerificationTreadmill => verification_treadmill_handback().to_string(),
-        _ => budget_exhausted_notice(kind, iterations),
-    };
+    let text = budget_exhausted_notice(kind, iterations);
     ConversationMessage::assistant(vec![ContentBlock::Text { text }])
 }
 pub(super) fn build_turn_end_hook_context(

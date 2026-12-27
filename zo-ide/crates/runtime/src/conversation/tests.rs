@@ -15940,6 +15940,46 @@ fn a_row_of_the_same_failure_or_refusal_ends_a_turn_too() {
     }
 }
 
+/// A turn starts as many helpers one after another as its work needs. That they
+/// answer the same, or that it edits nothing itself, says nothing against it.
+#[test]
+fn a_turn_that_starts_helper_after_helper_is_not_ended() {
+    struct Delegates {
+        requests: usize,
+    }
+    impl ApiClient for Delegates {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.requests += 1;
+            let part = self.requests;
+            let said = if part > 26 {
+                AssistantEvent::TextDelta("all parts are done".to_string())
+            } else {
+                AssistantEvent::ToolUse {
+                    id: format!("part-{part}"),
+                    name: "Agent".to_string(),
+                    input: format!(r#"{{"description":"part {part}","prompt":"do part {part}"}}"#),
+                }
+            };
+            Ok(vec![said, AssistantEvent::MessageStop])
+        }
+    }
+
+    for streaming in [false, true] {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            Delegates { requests: 0 },
+            StaticToolExecutor::new().register("Agent", |_| Ok("done".to_string())),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+
+        let summary = turn_by(streaming, &mut runtime);
+
+        assert_eq!((summary.iterations, summary.budget_exhausted), (27, None), "streaming={streaming}");
+        assert_eq!(crate::final_assistant_text(&summary), "all parts are done", "streaming={streaming}");
+    }
+}
+
 /// A compaction rewrites the results it keeps and does not begin the row anew:
 /// ten the same, a compaction, ten the same. Nor does the advice on single reads,
 /// which zo gives at the third of them and again after the compaction.

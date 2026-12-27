@@ -1,18 +1,13 @@
 //! Portable benchmark/eval decision core for the Zo meta-harness.
 //!
-//! Holds the pure decision rules — among them the turn loops' stop policy
-//! ([`turn_continuity`]). Extracted from `core-types` so any crate can reuse
-//! the logic without depending on `compat-harness`, and so `core-types` stays
-//! a pure shared-types crate.
+//! Holds the pure decision rules. Extracted from `core-types` so any crate can
+//! reuse the logic without depending on `compat-harness`, and so `core-types`
+//! stays a pure shared-types crate.
 
 pub mod memory;
 pub mod spec_literal;
-pub mod turn_continuity;
 
 pub use memory::cited_targets;
 pub use spec_literal::{
     apply_case_fixes, detect_case_mismatched_literals, has_candidate_spec_literals, CaseMismatch,
 };
-// The live turn loops' stop policy: whether a behavior guard ends a turn or
-// first spends an advisory round.
-pub use turn_continuity::{decide_turn_continuity, TurnContinuity};

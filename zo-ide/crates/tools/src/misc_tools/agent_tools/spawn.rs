@@ -246,9 +246,8 @@ const EXPLORE_MAX_ITERATIONS: usize = 32;
 const _: () = assert!(EXPLORE_MAX_ITERATIONS < SPAWNED_AGENT_MAX_ITERATIONS);
 
 /// Maximum fresh turns granted after a recoverable budget cutoff. Two windows
-/// let a legitimate implementation finish while bounding total provider spend;
-/// hard-stop budgets (deadline, tool calls, verification treadmill) never earn
-/// a continuation.
+/// let a legitimate implementation finish while bounding total provider spend.
+/// Only the iteration cap earns one, no other end of a turn.
 const SPAWNED_AGENT_MAX_BUDGET_CONTINUATIONS: u8 = 2;
 
 /// Read-only agents cannot produce edit/plan events, so a substantial partial
@@ -929,10 +928,10 @@ struct AgentJobOutcome {
 fn agent_budget_can_auto_continue(kind: runtime::BudgetExhausted) -> bool {
     // A sub-agent continuation is a fresh model-loop window, not a fresh cost
     // budget. Only the local iteration guard is recoverable; token, deadline,
-    // tool-call, verification-treadmill, and tool-repetition cutoffs remain hard
-    // stops. The last two are loop-detection stops in particular: continuing one
-    // hands the model back the very context that produced the loop, so it would
-    // buy another identical round rather than progress.
+    // tool-call and tool-repetition cutoffs remain hard stops. The last is a
+    // loop-detection stop: continuing it hands the model back the very context
+    // that produced the loop, so it would buy another identical round rather
+    // than progress.
     kind == runtime::BudgetExhausted::Iterations
 }
 
@@ -1731,7 +1730,6 @@ fn budget_exhausted_kind_label(kind: runtime::BudgetExhausted) -> &'static str {
         runtime::BudgetExhausted::ToolCalls => "tool-call budget",
         runtime::BudgetExhausted::OutputTokens => "output-token budget",
         runtime::BudgetExhausted::InputTokens => "input-token budget",
-        runtime::BudgetExhausted::VerificationTreadmill => "verification loop",
         runtime::BudgetExhausted::ToolRepetition => runtime::WENT_ROUND,
     }
 }
@@ -2908,7 +2906,6 @@ mod tests {
             runtime::BudgetExhausted::OutputTokens,
             runtime::BudgetExhausted::Deadline,
             runtime::BudgetExhausted::ToolCalls,
-            runtime::BudgetExhausted::VerificationTreadmill,
             runtime::BudgetExhausted::ToolRepetition,
         ] {
             assert!(!should_auto_continue_budget(

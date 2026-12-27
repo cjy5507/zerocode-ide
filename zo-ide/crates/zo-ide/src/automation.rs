@@ -176,13 +176,12 @@ mod tests {
     use super::{Invocation, OutputSchema};
     use crate::session::stream::{tests::test_summary, TurnAborted};
 
-    const ALL_BUDGET_KINDS: [BudgetExhausted; 7] = [
+    const ALL_BUDGET_KINDS: [BudgetExhausted; 6] = [
         BudgetExhausted::Iterations,
         BudgetExhausted::Deadline,
         BudgetExhausted::ToolCalls,
         BudgetExhausted::OutputTokens,
         BudgetExhausted::InputTokens,
-        BudgetExhausted::VerificationTreadmill,
         BudgetExhausted::ToolRepetition,
     ];
 

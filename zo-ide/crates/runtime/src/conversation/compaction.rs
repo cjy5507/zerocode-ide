@@ -317,12 +317,6 @@ pub enum BudgetExhausted {
     /// transcript uncached on every call — a burn the output-token breaker
     /// never sees, because such turns generate little.
     InputTokens,
-    /// The turn ran too many consecutive verify-class rounds (`Workflow` /
-    /// `WorkflowValidate` / `SpawnMultiAgent` / `Agent`) with no file mutation — a
-    /// "verification treadmill" that keeps planning/validating/spawning without
-    /// making progress. Stopped gracefully so it hands back to the user instead
-    /// of self-verifying forever. See `verify_treadmill`.
-    VerificationTreadmill,
     /// The turn went round: its last requests asked the same and were told the
     /// same, and nobody watched it. See `going_round`.
     ///

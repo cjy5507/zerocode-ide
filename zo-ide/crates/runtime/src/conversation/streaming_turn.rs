@@ -19,9 +19,9 @@ use super::overflow_recovery::{picture_overflow_notice, OverflowRecovery, Overfl
 use super::{
     ask_user_question_async, budget_exhausted_notice, build_assistant_message, deadline_notice,
     build_async_permission_request, collect_pending_tool_uses, empty_stream_exhausted_message,
-    batch_had_successful_mutation, format_tool_result_from_raw, permission_denial_notice,
+    format_tool_result_from_raw, permission_denial_notice,
     is_malformed_tool_call_stop_reason, is_refusal_stop_reason, is_truncation_stop_reason,
-    is_verify_class_tool, merge_hook_context,
+    merge_hook_context,
     merge_hook_feedback,
     normalize_empty_assistant_stream,
     parallel_waves, pre_hook_denial_outcome, ConcurrentResultDispatchFn,
@@ -37,7 +37,7 @@ use super::{
     PromptCacheEvent, QuotaEscape, RefusalDecision, RenderBlock, RuntimeError, SteeringQueue,
     StreamingTurnError, SystemLevel,
     TokenUsage, ToolCallId, ToolCallStatus, ToolExecutionResult, ToolExecutor,
-    TurnContinuity, TurnSummary,
+    TurnSummary,
     DEFAULT_STREAMING_CHANNEL_CAPACITY,
     EMPTY_STREAM_CONTINUATION_REMINDER,
     EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX, EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT,
@@ -889,10 +889,6 @@ where
         self.read_file_ranges_by_path.clear();
         self.read_file_redundant_advised_paths.clear();
         self.mode_denials_told.clear();
-        self.verify_treadmill_run = 0;
-        self.turn_progress_results = 0;
-        self.heuristic_stop_nudges = 0;
-        self.progress_marker_at_last_signal = 0;
         self.fold_finished_refusal_turn();
         self.refusal_compaction = None;
         // Reset the per-leg refusal override before deciding whether the
@@ -3147,8 +3143,8 @@ where
             // through `spawn_blocking` there so even single Read/Edit/Skill calls
             // yield the turn future instead of freeze-then-bursting the render
             // loop. Sequential `.await`s preserve mutating tool order.
-            // Where THIS batch's results begin, so the treadmill can ask what the
-            // batch actually accomplished rather than what it merely attempted.
+            // Where THIS batch's results begin: what fails in a row is counted by
+            // batches.
             let batch_results_from = tool_results.len();
             let skill_effort = self.skill_effort_step();
             for (idx, p) in prepared.iter().enumerate() {
@@ -3377,7 +3373,6 @@ where
                     .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
                 rollback_boundary.mark_settled(self.session.messages.len());
                 self.record_tool_finished(iterations, &result_message, p.effective_input.as_str());
-                self.note_progress_tool_result(&result_message);
                 tool_results.push(result_message);
             }
             tools_ran = Some(tool_runs);
@@ -3388,40 +3383,6 @@ where
             if quiet_deadline {
                 let ran = tools_began.elapsed();
                 self.deadline = self.deadline.map(|deadline| deadline + ran);
-            }
-
-            // Verification-treadmill circuit breaker (mirrors the sync loop): a
-            // batch that plans/validates/spawns (verify-class) but changes no file
-            // is a self-verification round; too many in a row without progress stop
-            // the turn gracefully. Preserve the well-formed work and end with the
-            // marker, like the other budgets.
-            let had_verify = tool_uses
-                .iter()
-                .any(|tool_use| is_verify_class_tool(&tool_use.name));
-            let had_mutation =
-                batch_had_successful_mutation(&tool_results[batch_results_from..]);
-            if self.note_verify_treadmill(had_verify, had_mutation) == TurnContinuity::Stop {
-                let error = RuntimeError::new("turn hit the verification treadmill");
-                self.clear_empty_retry_reminder(empty_retries);
-                self.record_turn_failed(iterations, &error);
-                budget_exhausted = Some(BudgetExhausted::VerificationTreadmill);
-                self.push_budget_exhausted_closer(
-                    BudgetExhausted::VerificationTreadmill,
-                    iterations,
-                    &mut assistant_messages,
-                )
-                .map_err(StreamingTurnError::runtime)?;
-                let _ = render_tx
-                    .send(RenderBlock::System {
-                        id: id_gen.next(),
-                        level: SystemLevel::Warn,
-                        text: budget_exhausted_notice(
-                            BudgetExhausted::VerificationTreadmill,
-                            iterations,
-                        ),
-                    })
-                    .await;
-                break 'outer;
             }
 
             // Mid-turn steering boundary. Fold any user-typed steering into the
