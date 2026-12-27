@@ -83,7 +83,7 @@ fn main() -> ExitCode {
             process_exit.finish("error");
             let error = error.to_string();
             let _ = writeln!(std::io::stderr().lock(), "{error}");
-            say_on_the_terminal(&error, json_output);
+            say_on_the_terminal(&error, json_output, process_exit.front_end_ran);
             ExitCode::FAILURE
         }
     }
@@ -108,22 +108,23 @@ const fn should_say_on_terminal(stdout_is_tty: bool, stderr_is_tty: bool, json_o
 /// resume of a conversation from another folder got silence. When stdout is a
 /// terminal and stderr is not, the reason goes to the terminal as one line —
 /// never in `--json` mode, where stdout must stay strictly JSON lines.
-fn say_on_the_terminal(error: &str, json_output: bool) {
+fn say_on_the_terminal(error: &str, json_output: bool, had_started: bool) {
     if should_say_on_terminal(
         std::io::stdout().is_terminal(),
         std::io::stderr().is_terminal(),
         json_output,
     ) {
         let cwd = std::env::current_dir().ok();
-        let _ = writeln!(std::io::stdout().lock(), "{}", terminal_exit_line(error, cwd.as_deref()));
+        let _ = writeln!(std::io::stdout().lock(), "{}", terminal_exit_line(error, cwd.as_deref(), had_started));
     }
 }
 
-/// That line: the folder zo was started in — a conversation is looked up in
-/// that folder's store — and zo's own reason, on one line.
-fn terminal_exit_line(error: &str, cwd: Option<&std::path::Path>) -> String {
+/// That line: zo's own reason, on one line. A zo that never got to work also names the
+/// folder it was started in, because a conversation is looked up in that folder's store.
+fn terminal_exit_line(error: &str, cwd: Option<&std::path::Path>, had_started: bool) -> String {
     let said = error.split_whitespace().collect::<Vec<_>>().join(" ");
     match cwd {
+        _ if had_started => format!("zo stopped: {said}"),
         Some(cwd) => format!("zo could not start in {}: {said}", cwd.display()),
         None => format!("zo could not start: {said}"),
     }
@@ -334,6 +335,7 @@ fn run(
     // 모드 이분법: 사람의 터미널이면 codex 문법의 대화형 프런트, 그 밖(파이프·
     // 리다이렉트·`--plain`)이면 기존 append-only 경로 그대로다. 파이프 골든은
     // 이 분기 뒤에서도 바이트 하나 안 바뀐다.
+    process_exit.front_end_ran = true;
     let ended = run_frontend(
         &tokio_rt,
         session,
@@ -1061,6 +1063,7 @@ fn run_teammate(
     // parent, in the same file the parent is waiting on.
     let agent_id = brief.agent_id.clone();
     let first_turn = lifecycle.first_turn;
+    process_exit.front_end_ran = true;
     let life = match tokio_rt.block_on(tui::run_teammate(session, launch.render, prompt, banner, lifecycle)) {
         Ok(life) => life,
         Err(error) => {

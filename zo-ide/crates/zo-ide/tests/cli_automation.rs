@@ -2786,7 +2786,7 @@ async fn tty_json_one_shot_cancel_emits_only_json_lines_when_stderr_redirects_to
     assert!(!status.success(), "cancelled TTY --json must fail:\n{stdout_text}");
     assert_eq!(fs::read_to_string(&output).unwrap(), "prior");
     assert!(
-        !stdout_text.contains("zo could not start"),
+        !stdout_text.contains("zo stopped"),
         "TTY --json must not append prose error to stdout:\n{stdout_text}"
     );
     assert!(
@@ -2867,6 +2867,10 @@ async fn tty_plain_one_shot_cancel_restores_paste_mode_on_error() {
         .rfind("\u{1b}[?2004l")
         .expect("TTY --plain must restore bracketed paste on cancel error");
     assert!(off > on, "PASTE_MODE_OFF must follow PASTE_MODE_ON: {stdout_text:?}");
+    assert!(
+        stdout_text.contains("zo stopped: turn cancelled by user") && !stdout_text.contains("could not start"),
+        "the run had begun: {stdout_text:?}"
+    );
     assert_eq!(requests.lock().await.len(), 1);
 }
 
