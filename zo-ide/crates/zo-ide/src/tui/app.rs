@@ -245,15 +245,19 @@ pub async fn run_with_last_message(
     // 상태기계 future 는 30KB 남짓이다 — select! 가 그걸 스택에 얹으면
     // 재귀 호출부에서 부담이 되므로 힙에 둔다.
     let outcome = match App::new(session, thinking_flags(flags)) {
-        Ok((app, inbox)) => Box::pin(app.drive(inbox)).await,
+        Ok((app, inbox)) => Ok(Box::pin(app.drive(inbox)).await),
         Err(error) => Err(error),
     };
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     let _ = disable_raw_mode();
     let (reason, summary, last_answer) = outcome?;
-    crate::ide::run_loop::write_last_message(last_message.as_deref(), &last_answer);
+    if let Ok(last_answer) = &last_answer {
+        crate::ide::run_loop::write_last_message(last_message.as_deref(), last_answer);
+    }
+    // A run that failed says how to go on, too: the caller's row with the
+    // reason comes after it.
     print_exit_summary(summary);
-    Ok(reason)
+    last_answer.map(|_| reason).map_err(Into::into)
 }
 
 /// 종료 요약을 **cooked 모드로 돌아온 뒤**에 찍는다 — codex `main.rs` 도
@@ -7562,12 +7566,12 @@ impl App {
     /// 끝까지 돈다. 종료 요약은 화면을 놓은 뒤 [`run`] 이 찍는다 — raw 모드가
     /// 풀린 다음이라야 `println!` 이 codex 와 같은 바이트를 낸다.
     /// 마지막 값은 이번 실행에서 완성된 마지막 어시스턴트 답변이다 —
-    /// `--last-message` 가 쓰는 것.
+    /// `--last-message` 가 쓰는 것. 실행이 실패했으면 그 까닭이다.
     #[allow(clippy::too_many_lines)] // 한 화면 이벤트 select! 루프가 한 자리에.
     async fn drive(
         mut self,
         inbox: TerminalInbox,
-    ) -> Result<(ExitReason, Option<SessionSummary>, String), Box<dyn std::error::Error>> {
+    ) -> (ExitReason, Option<SessionSummary>, Result<String, String>) {
         self.boot();
         let mut events = PeekableEvents::new(inbox.into_events());
         let mut ticker = tokio::time::interval(FRAME_TICK);
@@ -7742,9 +7746,11 @@ impl App {
         // `finish` 가 self 를 가져가므로 답은 그 **전에** 꺼낸다.
         let last_answer = std::mem::take(&mut self.ui.last_answer);
         let failure = if reason == ExitReason::OutputClosed || self.ui.painter.failed() { None } else { run_failure(self.session.as_ref()) };
-        let summary = Box::pin(self.finish(reason)).await;
-        if let Some(failure) = failure { return Err(failure.into()); }
-        Ok((reason, summary, last_answer))
+        // A failure may leave nothing to go back to: a first turn that fails
+        // before its answer takes its words with it.
+        let nothing_left = failure.is_some() && !self.session.as_ref().is_some_and(PlainSession::holds_a_turn);
+        let summary = Box::pin(self.finish(reason)).await.filter(|_| !nothing_left);
+        (reason, summary, failure.map_or(Ok(last_answer), Err))
     }
 
     /// A teammate's whole life (t-2513 §2.2): the brief's turn, then idle for

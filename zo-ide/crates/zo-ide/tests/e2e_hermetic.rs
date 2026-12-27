@@ -3460,6 +3460,74 @@ async fn e2e_last_message_writes_the_settled_answer() {
     );
 }
 
+/// After a last turn that failed the way back is wanted most: leaving says how
+/// to continue the conversation, and the row that says why zo stopped comes
+/// after it. The command opens the conversation as it stood before that turn.
+/// The run has failed all the same: its exit code is 1, and there is no
+/// `--last-message` file, which would read as an empty answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_leaving_after_a_failed_turn_says_how_to_continue() {
+    let layout = Layout::new();
+    let answers = ScriptedAnthropicService::text("ANSWERED_BEFORE").await.expect("start text script");
+    let mut run = pty(&layout, answers.base_url(), &interactive_args());
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Words that stay\r").expect("send prompt");
+    run.wait_for("ANSWERED_BEFORE", TEST_TIMEOUT);
+    let _ = run.finish();
+    let id = session_id_of(&wait_for_transcript(&layout, "ANSWERED_BEFORE", TEST_TIMEOUT));
+
+    let service = ScriptedAnthropicService::error_then_text("ANSWERED_AFTER").await.expect("start error-then-text script");
+    let answer_path = layout.root.path().join("answer.txt");
+    let path_arg = answer_path.to_string_lossy().into_owned();
+    let reopened = ["--resume", id.as_str(), "--permission-mode", "danger-full-access"];
+    let mut args = reopened.to_vec();
+    args.extend(["--last-message", path_arg.as_str()]);
+    let mut run = pty(&layout, service.base_url(), &args);
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"This one fails\r").expect("send prompt");
+    run.wait_for_screen("turn ended:", 40, TEST_TIMEOUT);
+    run.send(b"/exit\r").expect("leave");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let said = String::from_utf8_lossy(&run.finish()).into_owned();
+
+    assert_eq!(code, Some(1), "{said}");
+    let how = said.find(&format!("zo --resume {id}")).unwrap_or_else(|| panic!("no way back: {said}"));
+    let why = said.find("zo stopped in ").unwrap_or_else(|| panic!("no last row: {said}"));
+    assert!(how < why, "the last row comes last: {said}");
+    assert!(!answer_path.exists(), "a failed run left an answer");
+
+    let mut again = pty(&layout, service.base_url(), &reopened);
+    again.wait_for(READY, TEST_TIMEOUT);
+    again.send(b"Once more\r").expect("go on in the conversation");
+    again.wait_for("ANSWERED_AFTER", TEST_TIMEOUT);
+    let bodies = service.request_bodies().await;
+    let _ = again.finish();
+    assert!(
+        bodies.iter().any(|body| body.contains("Words that stay") && body.contains("Once more")),
+        "the command opened another conversation: {bodies:#?}"
+    );
+}
+
+/// A turn that fails before its first answer takes the person's words back. A
+/// conversation of that turn alone would open empty: leaving names no way back
+/// to it, and the reason stands alone, as it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_leaving_after_an_only_turn_that_failed_names_no_way_back() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::error_then_text("unused").await.expect("start error-then-text script");
+    let mut run = pty(&layout, service.base_url(), &interactive_args());
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"This one fails\r").expect("send prompt");
+    run.wait_for_screen("turn ended:", 40, TEST_TIMEOUT);
+    run.send(b"/exit\r").expect("leave");
+    let code = run.exit_code(TEST_TIMEOUT);
+    let said = String::from_utf8_lossy(&run.finish()).into_owned();
+
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("zo stopped in "), "no last row: {said}");
+    assert!(!said.contains("zo --resume "), "a way back to nothing: {said}");
+}
+
 /// Ctrl+T shows what the compact committed cell omitted.
 ///
 /// Codex's compact grouped cell does not commit each tool body to scrollback.
