@@ -10,6 +10,8 @@ use core_types::retry_signal::{
     is_unsupported_vision_text, is_usage_limit_text, machine_readable_head,
 };
 
+use crate::providers::{EXPERIMENTAL_PROVIDERS_ENV, ProviderKind};
+
 #[derive(Debug)]
 pub enum ApiError {
     /// A saved connection changed while this client was being constructed.
@@ -28,10 +30,8 @@ pub enum ApiError {
         provider: &'static str,
         env_vars: &'static [&'static str],
     },
-    UnsupportedProvider {
-        provider: &'static str,
-        gate_env: &'static str,
-    },
+    /// Nothing that opens this provider is set up on this machine.
+    UnsupportedProvider(ProviderKind),
     MissingAuthRouteCredentials {
         provider: &'static str,
         route: &'static str,
@@ -199,11 +199,6 @@ impl ApiError {
         env_vars: &'static [&'static str],
     ) -> Self {
         Self::MissingCredentials { provider, env_vars }
-    }
-
-    #[must_use]
-    pub const fn unsupported_provider(provider: &'static str, gate_env: &'static str) -> Self {
-        Self::UnsupportedProvider { provider, gate_env }
     }
 
     #[must_use]
@@ -911,10 +906,25 @@ impl Display for ApiError {
                     )
                 }
             }
-            Self::UnsupportedProvider { provider, gate_env } => write!(
-                f,
-                "{provider} adapter is present but disabled in Claude-first mode; configure {provider} (set its API key or base URL) or set {gate_env}=1 to enable the experimental provider path"
-            ),
+            Self::UnsupportedProvider(provider) => {
+                let setting = provider.metadata();
+                let own_server = format!("{} for a server of your own", setting.base_url_env);
+                let way = match provider {
+                    ProviderKind::Anthropic => format!("Sign in to Claude: {}", crate::sign_in::CLAUDE.road),
+                    ProviderKind::OpenAi => {
+                        format!("Sign in to ChatGPT: {}; or export {}, or {own_server}", crate::sign_in::CHATGPT.road, setting.auth_env)
+                    }
+                    ProviderKind::Google => format!("Sign in to Gemini: {}; or export {own_server}", crate::sign_in::GEMINI.road),
+                    // The Grok CLI's login does not pass here by itself: the switch lets it speak.
+                    ProviderKind::Xai => format!(
+                        "Export {}, or {own_server}; or, to use the Grok CLI's login (`grok login`), export {EXPERIMENTAL_PROVIDERS_ENV}=1",
+                        setting.auth_env
+                    ),
+                    // It asks for no key, only for its address.
+                    ProviderKind::Ollama => format!("Export {}={}", setting.base_url_env, setting.default_base_url),
+                };
+                write!(f, "{provider} is not set up on this machine{HINT_SEPARATOR}{way}, then retry.")
+            }
             Self::MissingAuthRouteCredentials { provider, route } => write!(
                 f,
                 "missing {provider} {route} credentials; authenticate that exact route and retry (automatic credential fallback is disabled for this model)"

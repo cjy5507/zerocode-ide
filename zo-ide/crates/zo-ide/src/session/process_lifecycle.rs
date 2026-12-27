@@ -57,6 +57,7 @@ pub fn install() -> ProcessExitGuard {
     ProcessExitGuard {
         finished: false,
         verbose_stderr: false,
+        front_end_ran: false,
         events_addr_file: None,
     }
 }
@@ -68,6 +69,9 @@ pub struct ProcessExitGuard {
     finished: bool,
     /// Include the exit reason in explicit diagnostic output.
     pub verbose_stderr: bool,
+    /// The session is open and goes to its front end: what ends zo from here on did not
+    /// keep it from starting.
+    pub front_end_ran: bool,
     events_addr_file: Option<PathBuf>,
 }
 

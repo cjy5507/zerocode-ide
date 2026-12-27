@@ -2186,7 +2186,9 @@ impl PlainSession {
             .fire_session_start_hook(&payload);
     }
 
-    pub fn fire_session_end(&mut self, reason: &str) {
+    /// What a conversation leaves when it ends, saved: the rules granted in it and its last row.
+    /// [`Self::fire_session_end`] comes after it.
+    pub fn record_end(&mut self, reason: &str) {
         // The process-global completion producer may be re-registered by a
         // `/resume` in this same process. Retire only this conversation's
         // delivery claims before that next consumer can interpret a late
@@ -2209,7 +2211,12 @@ impl PlainSession {
                 eprintln!("zo: could not record session exit reason={reason}: {error}");
             }
         }
+        let _ = self.persist();
+    }
 
+    /// The hooks of the end come last: they may take minutes, and a SIGTERM or a closed tab does
+    /// not wait for them. The conversation is saved, and its readers have been told, by then.
+    pub fn fire_session_end(&self, reason: &str) {
         let payload = serde_json::json!({
             "session_id": self.handle.id,
             "reason": reason,

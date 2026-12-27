@@ -444,6 +444,8 @@ async fn a_pipe_with_no_prompt_beside_it_is_one_prompt() {
 
     let command = f.run(OPTIONS, "/model\n", Some(&service)).await; success(&command);
     assert!(String::from_utf8_lossy(&command.stdout).contains("바꾸려면 /model"), "{}", diagnostic(&command));
+    let refused = f.run(OPTIONS, "/model gpt-5.5\n", Some(&service)).await; success(&refused);
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("Sign in to ChatGPT"), "{}", diagnostic(&refused));
     failed(&f.run(OPTIONS, "/model claude-sonnet-4-6\na question\n", Some(&service)).await, "--stdin-lines");
     failed(&f.run(OPTIONS, "a question\nn\n", Some(&service)).await, "--stdin-lines");
     success(&f.run(OPTIONS, "\n", Some(&service)).await);
@@ -1942,6 +1944,7 @@ async fn stop_it_once(command: &mut Command, at_work: impl Fn() -> bool) -> Outp
 }
 
 /// One SIGTERM ends a session whose input stays open, in a turn and between two.
+/// The hooks of its end run either way.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigterm_ends_a_session_whose_input_stays_open() {
@@ -1951,6 +1954,9 @@ async fn sigterm_ends_a_session_whose_input_stays_open() {
         let f = Fixture::new();
         let started = f.root.path().join("bash-started");
         let release = f.root.path().join("bash-release");
+        let end_hook = f.root.path().join("end-hook-ran");
+        let hook = format!("touch '{}'", end_hook.display());
+        fs::write(f.home.join("settings.json"), json!({"hooks": {"SessionEnd": [hook]}}).to_string()).unwrap();
         let (address, requests, server) = spawn_cancel_sse_server(vec![
             preamble_and_held_bash_sse("작업 안내", &started, &release),
             plain_text_sse("msg_unreachable", "unreachable"),
@@ -1987,6 +1993,7 @@ async fn sigterm_ends_a_session_whose_input_stays_open() {
         drop(input);
 
         assert_eq!(status.code(), Some(1), "in a turn: {in_a_turn}: {seen:#?}");
+        assert!(end_hook.exists(), "in a turn: {in_a_turn}: the hook of the end did not run");
         let result = seen.last().unwrap();
         assert_eq!((&result["type"], &result["status"]), (&json!("result"), &json!("failed")), "{seen:#?}");
         assert_eq!(requests.lock().await.len(), usize::from(in_a_turn));
@@ -1994,10 +2001,12 @@ async fn sigterm_ends_a_session_whose_input_stays_open() {
 }
 
 /// A `SessionEnd` hook that does not end holds a run no longer than the grace
-/// a SIGTERM leaves it.
+/// a SIGTERM leaves it, and the run has said its result by then.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sigterm_ends_a_run_whose_end_hook_hangs() {
+    use tokio::io::AsyncReadExt;
+
     let f = Fixture::new();
     let hook_runs = f.root.path().join("hook-runs");
     let release = f.root.path().join("hook-release");
@@ -2020,6 +2029,10 @@ async fn sigterm_ends_a_run_whose_end_hook_hangs() {
         .unwrap();
     let _ = fs::write(&release, b"");
     assert_eq!(status.code(), Some(143));
+    let mut said = String::new();
+    child.stdout.take().unwrap().read_to_string(&mut said).await.unwrap();
+    let last: Value = serde_json::from_str(said.lines().last().unwrap()).unwrap();
+    assert_eq!((&last["type"], &last["status"]), (&json!("result"), &json!("succeeded")), "{said}");
 }
 
 /// A command that no stop reaches, a workflow's check, ends with the grace that a SIGTERM
@@ -2786,7 +2799,7 @@ async fn tty_json_one_shot_cancel_emits_only_json_lines_when_stderr_redirects_to
     assert!(!status.success(), "cancelled TTY --json must fail:\n{stdout_text}");
     assert_eq!(fs::read_to_string(&output).unwrap(), "prior");
     assert!(
-        !stdout_text.contains("zo could not start"),
+        !stdout_text.contains("zo stopped"),
         "TTY --json must not append prose error to stdout:\n{stdout_text}"
     );
     assert!(
@@ -2867,6 +2880,10 @@ async fn tty_plain_one_shot_cancel_restores_paste_mode_on_error() {
         .rfind("\u{1b}[?2004l")
         .expect("TTY --plain must restore bracketed paste on cancel error");
     assert!(off > on, "PASTE_MODE_OFF must follow PASTE_MODE_ON: {stdout_text:?}");
+    assert!(
+        stdout_text.contains("zo stopped: turn cancelled by user") && !stdout_text.contains("could not start"),
+        "the run had begun: {stdout_text:?}"
+    );
     assert_eq!(requests.lock().await.len(), 1);
 }
 

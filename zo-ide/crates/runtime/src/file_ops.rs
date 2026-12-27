@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::SystemTime;
 
 use glob::Pattern;
 use ignore::overrides::OverrideBuilder;
@@ -213,8 +213,6 @@ pub struct EditFileOutput {
 /// Result of a glob-based filename search.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GlobSearchOutput {
-    #[serde(rename = "durationMs")]
-    pub duration_ms: u128,
     #[serde(rename = "numFiles")]
     pub num_files: usize,
     pub filenames: Vec<String>,
@@ -1221,7 +1219,6 @@ pub fn glob_search(
     path: Option<&str>,
     left_out: impl Fn(&Path) -> bool,
 ) -> io::Result<GlobSearchOutput> {
-    let started = Instant::now();
     let base_dir = match path {
         Some(path) if path.chars().any(|character| "*?[{".contains(character)) => {
             normalize_path_allow_missing(path)?
@@ -1289,7 +1286,6 @@ pub fn glob_search(
         .collect::<Vec<_>>();
 
     Ok(GlobSearchOutput {
-        duration_ms: started.elapsed().as_millis(),
         num_files: filenames.len(),
         filenames,
         truncated,

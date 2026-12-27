@@ -20,7 +20,7 @@ macro_rules! claude_sign_in_road {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SignInRoad {
     /// The provider's name as a credential error carries it
-    /// (`ApiError::MissingCredentials`, `provider_name`).
+    /// (`ApiError::MissingCredentials`).
     pub provider: &'static str,
     /// The account as a person knows it.
     pub account: &'static str,
@@ -40,7 +40,7 @@ pub const CLAUDE: SignInRoad = SignInRoad {
 pub const CHATGPT: SignInRoad = SignInRoad {
     provider: "OpenAI",
     account: "ChatGPT",
-    road: "the window's Settings › Codex accounts, or `codex login` in a terminal",
+    road: "the window's Settings › Codex accounts, or `codex login` in a terminal (without the window, one that has CODEX_HOME set)",
 };
 
 /// The selected native login and independent public Gemini API credentials.

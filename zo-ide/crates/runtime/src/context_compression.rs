@@ -1975,7 +1975,6 @@ mod tests {
             .map(|i| format!("/ws/crates/runtime/src/module_{i}.rs"))
             .collect();
         let raw = serde_json::to_string_pretty(&serde_json::json!({
-            "durationMs": 12,
             "numFiles": paths.len(),
             "filenames": paths,
             "truncated": true,
@@ -1988,6 +1987,9 @@ mod tests {
             .starts_with("[glob] 40 files (truncated at 100)"));
         assert!(out.content.contains("crates/runtime/src/module_0.rs\n"));
         assert!(out.compressed_chars < out.original_chars);
+        // An older zo stored how long the search took as well. It reads the same.
+        let older = raw.replacen('{', "{\n  \"durationMs\": 12,", 1);
+        assert_eq!(compress_tool_output(&older, "glob_search", Some(Path::new("/ws"))).content, out.content);
     }
 
     // --- edit_file / write_file ---

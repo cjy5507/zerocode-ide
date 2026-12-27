@@ -275,11 +275,17 @@ fn a_refusal_names_the_folder_zo_was_started_in() {
     let line = super::terminal_exit_line(
         "session not found: session-1790000000001-0\nHint: managed sessions live elsewhere",
         Some(Path::new("/tmp/elsewhere")),
+        false,
     );
     assert_eq!(
         line,
         "zo could not start in /tmp/elsewhere: session not found: session-1790000000001-0 \
          Hint: managed sessions live elsewhere"
     );
-    assert_eq!(super::terminal_exit_line("no", None), "zo could not start: no");
+    assert_eq!(super::terminal_exit_line("no", None, false), "zo could not start: no");
+    // A turn that failed in a session that ran.
+    assert_eq!(
+        super::terminal_exit_line("turn cancelled by user", Some(Path::new("/tmp/elsewhere")), true),
+        "zo stopped: turn cancelled by user"
+    );
 }
