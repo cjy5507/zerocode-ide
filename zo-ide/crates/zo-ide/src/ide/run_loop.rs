@@ -912,12 +912,13 @@ pub async fn run_frontend(
         renderer.idle_marker();
     };
 
-    session.record_end(reason.hook_reason());
+    session.fire_session_end(reason.hook_reason());
     if let Some(reporter) = reporter.as_ref() {
         reporter
             .session_end(&session.handle.id, reason.hook_reason())
             .await;
     }
+    let _ = session.persist();
     let outcome = finalize_run(
         &mut renderer,
         last_message.as_deref(),
@@ -932,7 +933,6 @@ pub async fn run_frontend(
     );
     paste_mode.exit();
     let _ = std::io::stdout().flush();
-    session.fire_session_end(reason.hook_reason());
     outcome.map_err(Into::into)
 }
 
