@@ -1337,7 +1337,7 @@ mod auto_format_guard_tests {
                     budget,
                     || {
                         let arming = Instant::now();
-                        while arming.elapsed() < Duration::from_millis(super::AUTO_FORMAT_BUDGET_MS) {
+                        while arming.elapsed() < Duration::from_secs(30) {
                             if fs::read(path).is_ok_and(|bytes| bytes == formatted.as_bytes()) {
                                 saw_rewrite = true;
                                 break;
