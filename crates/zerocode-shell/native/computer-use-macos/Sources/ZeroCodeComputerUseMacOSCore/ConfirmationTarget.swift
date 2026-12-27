@@ -71,18 +71,25 @@ public enum ConfirmationTarget {
     /// The most elements a form's box holds; one that holds more is the page.
     static let mostInAForm = 200
 
-    /// The buttons a Return in a page's one-line `field` may press beside what
+    /// What a Return sends a page's form from, as Chrome and Safari name it on a
+    /// Mac: a field of one line, and what is ticked, chosen or stepped.
+    private static let sendsItsForm: Set<String> = [
+        "AXTextField", "AXComboBox", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXSlider", "AXIncrementor", "AXDateTimeArea",
+    ]
+
+    /// The buttons a Return on a page's `field` may press beside what
     /// `keyLabels` reads: a page sends a form by the form's own button, which no
     /// window names as its default. Nothing here tells a form from the boxes
     /// around it, so these are the buttons of the nearest box that has any. On
     /// 100 public pages that named all 19 the person is asked about, and one of
-    /// the other 98 (2026-12-24). None for a field of several lines, or one that
-    /// no page is around.
+    /// the other 98 (2026-12-24); from what is ticked, chosen or stepped there, 36
+    /// of 38 and one of 273 (2026-12-27). None for a field of several lines, or one
+    /// that no page is around.
     public static func formButtons<Element>(
         around field: Element, role: (Element) -> String?, parent: (Element) -> Element?, children: (Element) -> [Element],
         same: (Element, Element) -> Bool, label: (Element) -> String?
     ) -> [String] {
-        guard ["AXTextField", "AXComboBox"].contains(role(field) ?? "") else { return [] }
+        guard sendsItsForm.contains(role(field) ?? "") else { return [] }
         var boxes: [(element: Element, isPage: Bool)] = [], up = parent(field)
         while let box = up, boxes.count < MarkPin.regionDepth, let kind = role(box), kind != "AXWindow" {
             boxes.append((box, kind == "AXWebArea"))
