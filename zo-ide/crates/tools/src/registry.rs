@@ -1218,7 +1218,8 @@ impl GlobalToolRegistry {
     #[must_use]
     pub fn search(&self, query: &str, max_results: usize) -> ToolSearchOutput {
         self.search_with_work_browser(query, max_results, || {
-            crate::browser_execution::installed_program().is_some()
+            let path = std::env::var_os("PATH");
+            zerocode_core::agent::resolve_on_path(path.as_deref(), zerocode_core::agent_browser::BROWSER_CLI).is_some()
         })
     }
 

@@ -3400,7 +3400,7 @@ pub(super) async fn browser_loop(
             let mut reply = request.answer;
             let asked = reply.person_asked();
             tokio::select! {
-                (answer, surface) = browser_step_at(&steering, request.pane.as_deref(), evidence.as_deref(), &request.argv, &request.argv, request.workspace_revision, Some(&asked)) => { let _ = reply.send_with_surface(answer, surface); }
+                answer = browser_step_at(&steering, request.pane.as_deref(), evidence.as_deref(), &request.argv, &request.argv, request.workspace_revision, Some(&asked)) => { let _ = reply.send(answer); }
                 _ = reply.closed() => {}
             }
         });
@@ -4518,9 +4518,7 @@ pub(super) async fn browser_step(
 ) -> zerocode_hookd::TeamAnswer {
     // Nested callers carry the selected observation in the same common
     // option as the CLI. Missing input stays missing until admission.
-    browser_step_at(app, pane, dir, argv, logged, None, None)
-        .await
-        .0
+    browser_step_at(app, pane, dir, argv, logged, None, None).await
 }
 
 /// `asked` is the bridge of an agent's own command, which waits while the
@@ -4533,50 +4531,16 @@ async fn browser_step_at(
     logged: &[String],
     expected_revision: Option<u64>,
     asked: Option<&zerocode_hookd::PersonAsked>,
-) -> (
-    zerocode_hookd::TeamAnswer,
-    Option<zerocode_core::surface_execution::SurfaceExecution>,
-) {
-    let actor = step_actor(app, pane);
-    let observation = actor.on(run_evidence::observation());
-    let surface_context =
-        zerocode_core::agent_browser::parse_workspace_command(argv, expected_revision)
-            .ok()
-            .and_then(|command| {
-                let label = command.argv.get(1)?;
-                let state = app.state::<AppState>();
-                let workspaces = &state.shell_runtime().browser_workspaces;
-                let check = workspaces
-                    .navigation_check(label, actor.pane.as_deref())
-                    .ok()?;
-                let snapshot = workspaces.snapshot(label).ok()??;
-                if !check.holds() {
-                    return None;
-                }
-                let context = computer_use::surface_execution::BrowserContext::new(
-                    actor.clone(),
-                    label,
-                    snapshot.revision,
-                )?;
-                Some((context, check))
-            });
+) -> zerocode_hookd::TeamAnswer {
+    let observation = step_actor(app, pane).on(run_evidence::observation());
     let began = std::time::Instant::now();
     let mut control = None;
-    let (answer, browser_observation) = computer_use::surface_execution::observing_browser(async {
-        match asked {
-            Some(asked) => {
-                answer_asking_first(app, argv, pane, expected_revision, &mut control, asked).await
-            }
-            None => answer_browser_command(app, argv, pane, expected_revision, &mut control).await,
+    let answer = match asked {
+        Some(asked) => {
+            answer_asking_first(app, argv, pane, expected_revision, &mut control, asked).await
         }
-    })
-    .await;
-    let surface = surface_context.and_then(|(context, check)| {
-        if !check.holds() || step_actor(app, pane) != actor {
-            return None;
-        }
-        context.finish(argv, &answer, browser_observation.as_ref())
-    });
+        None => answer_browser_command(app, argv, pane, expected_revision, &mut control).await,
+    };
     // A press only read for the person's card is no step: it comes again.
     if let Some(dir) = dir.filter(|_| !computer_use::confirm::only_read()) {
         evidence_runtime::leave_browser_evidence(
@@ -4588,7 +4552,7 @@ async fn browser_step_at(
             control,
         );
     }
-    (answer, surface)
+    answer
 }
 
 /// One command line answered down the emulator road, and its evidence after
@@ -8588,7 +8552,6 @@ pub(super) fn answer_computer_command_with(
         Ok(scope) => scope,
         Err(error) => return computer_cli_error(command.json, &error.code, &error.message),
     };
-    let surface_context = computer_use::surface_execution::begin(command.method);
     let waiting = Waiting::new(&SessionHelper, permission_window);
     let screenshot_seq =
         (command.method == ComputerMethod::Screenshot).then(computer_use::observe::next_seq);
@@ -8901,7 +8864,7 @@ pub(super) fn answer_computer_command_with(
                     png,
                 );
             }
-            said_envelope_at(&command, result, surface_context.as_ref())
+            said_envelope(&command, result)
         }
         Err(error) => {
             use zerocode_core::computer_use_protocol::{error_code, validate};
@@ -10321,15 +10284,7 @@ pub(super) fn said_envelope(
     command: &zerocode_core::computer_use::ComputerCommand,
     result: serde_json::Value,
 ) -> zerocode_hookd::TeamAnswer {
-    said_envelope_at(command, result, None)
-}
-
-fn said_envelope_at(
-    command: &zerocode_core::computer_use::ComputerCommand,
-    result: serde_json::Value,
-    context: Option<&computer_use::surface_execution::Context>,
-) -> zerocode_hookd::TeamAnswer {
-    let envelope = computer_use::surface_execution::envelope(command, result, context);
+    let envelope = serde_json::json!({ "ok": true, "result": result });
     if command.json {
         computer_said(format!("{envelope}\n"))
     } else {
@@ -11964,10 +11919,7 @@ async fn dispatch_browser_command(
             } else {
                 cmd::browser::automate_read(app, &state, &read.label, read.selector.as_deref())
                     .await
-            }
-            .inspect(|report| {
-                computer_use::surface_execution::record_browser_read(&read.label, report);
-            });
+            };
             match answered {
                 Ok(report) => {
                     let (mut fields, mut aside) = (String::new(), String::new());

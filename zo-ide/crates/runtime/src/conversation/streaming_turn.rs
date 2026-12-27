@@ -3786,7 +3786,7 @@ where
         render_result: bool,
     ) -> Result<ConversationMessage, StreamingTurnError> {
         let (execution, kind) = result;
-        let ToolExecutionResult { text: mut output, images, .. } = execution;
+        let ToolExecutionResult { text: mut output, images } = execution;
         let mut is_error = kind.is_error();
         // The seats beside a result know a call by the tool that ran: the one
         // a wrapper carried, when the model called through it.

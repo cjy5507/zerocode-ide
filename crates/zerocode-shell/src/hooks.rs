@@ -3738,14 +3738,14 @@ pub(crate) mod tests {
             assert_eq!(
                 std::fs::read_to_string(dir.path().join(shim.name())).unwrap(),
                 installed_script(shim, false),
-                "the installer and metadata verifier must share the complete POSIX bytes"
+                "the installer and the tests that run a shim must share the complete POSIX bytes"
             );
             let scripts = windows_door_scripts();
             let name = format!("{}.impl.ps1", shim.name());
             assert_eq!(
                 scripts.iter().find(|(file, _)| file == &name).unwrap().1,
                 installed_script(shim, true),
-                "the installer and metadata verifier must share the PowerShell loader and BOM"
+                "the installer and the tests that read a shim must share the PowerShell loader and BOM"
             );
         }
     }

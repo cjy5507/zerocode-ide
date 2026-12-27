@@ -22,7 +22,6 @@ use std::time::Duration;
 
 use core_types::tool_names::CoreTool;
 use serde_json::Value;
-use zerocode_core::surface_execution::SurfaceExecution;
 
 use super::ConversationRuntime;
 use super::MAX_SLEEP_TOOL_DURATION_MS;
@@ -43,7 +42,6 @@ pub type ConcurrentResultDispatchFn =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolExecutionResult {
     pub text: String,
-    pub surface: Option<SurfaceExecution>,
     /// The pictures this call made, each `(media_type, base64)`. They stand in
     /// its own result, whatever ran beside it.
     pub images: Vec<(String, String)>,
@@ -51,7 +49,7 @@ pub struct ToolExecutionResult {
 
 impl From<String> for ToolExecutionResult {
     fn from(text: String) -> Self {
-        Self { text, surface: None, images: Vec::new() }
+        Self { text, images: Vec::new() }
     }
 }
 

@@ -329,7 +329,7 @@ fn execute_tool_result_with_output_policy(
     let text = finish_successful_tool_output(ctx, canonical_ref, input, raw.text, artifact_dir);
     let mut images = raw.images;
     images.append(&mut ctx.image_sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    Ok(ToolExecutionResult { text, surface: raw.surface, images })
+    Ok(ToolExecutionResult { text, images })
 }
 
 pub(crate) fn finish_successful_tool_output(

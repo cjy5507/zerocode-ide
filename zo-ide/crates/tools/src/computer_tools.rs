@@ -39,7 +39,6 @@ use zerocode_core::computer_use::{
 };
 use zerocode_core::agent_browser::{BROWSER_CLI, WORKSPACE_REVISION_FLAG, WORKSPACE_REVISION_KEY};
 use zerocode_core::jev::{JevMode, GOAL_CHAR_CAP};
-use zerocode_core::surface_execution::SurfaceExecution;
 use zerocode_core::screen_action::GIVE_UP;
 use zerocode_core::computer_use_protocol::{error_code, NOT_DELIVERED};
 use zerocode_core::computer_use_protocol::execution::{FOREGROUND, REQUIRES_FOREGROUND};
@@ -1677,7 +1676,6 @@ fn seconds_to_ms(duration: Option<f64>, action: &str) -> Result<u64, ToolError> 
 
 /// One trip down the shim: the command, its JSON envelope back, bounded.
 fn call_shim(road: &ComputerRoad, argv: &[String], cwd: Option<&Path>) -> Result<Value, ToolError> {
-    let trusted = crate::surface_shim::is_installed(&road.program, zerocode_core::agent_shims::SurfaceShim::Computer);
     let mut command = std::process::Command::new(&road.program);
     command
         .args(argv)
@@ -1741,10 +1739,7 @@ fn call_shim(road: &ComputerRoad, argv: &[String], cwd: Option<&Path>) -> Result
     // refused (`{"ok":false,"error":{...}}`); a missing envelope proves nothing.
     let envelope = zerocode_core::computer_use_protocol::answer_envelope(&stdout, &stderr);
     match envelope {
-        Some(mut envelope) => {
-            if !trusted {
-                if let Some(object) = envelope.as_object_mut() { object.remove("surfaceExecution"); }
-            }
+        Some(envelope) => {
             super::computer_tally::receipt(&envelope);
             Ok(envelope)
         },
@@ -2075,21 +2070,7 @@ fn with_marked_look(mut argv: Vec<String>, ctx: &ToolContext) -> Result<Vec<Stri
 /// changed since the model's own last look is not shown — the model's last
 /// picture is still the screen — and says so (`changed` is null when there
 /// was nothing to compare with).
-struct ComputerLook {
-    value: Value,
-    surface: Option<SurfaceExecution>,
-}
-
-fn host_surface_execution(answer: &Value) -> Option<SurfaceExecution> {
-    serde_json::from_value::<SurfaceExecution>(answer.get("surfaceExecution")?.clone())
-        .ok().filter(SurfaceExecution::is_valid)
-}
-
 fn look(road: &ComputerRoad, ctx: &ToolContext, words: &[&str], target: Option<&ComputerTarget>) -> Result<Value, LookError> {
-    look_execution(road, ctx, words, target).map(|look| look.value)
-}
-
-fn look_execution(road: &ComputerRoad, ctx: &ToolContext, words: &[&str], target: Option<&ComputerTarget>) -> Result<ComputerLook, LookError> {
     let mut asked = words.to_vec();
     let window_id = target.and_then(|target| target.window_id).map(|window_id| window_id.to_string());
     if let Some(target) = target {
@@ -2104,7 +2085,6 @@ fn look_execution(road: &ComputerRoad, ctx: &ToolContext, words: &[&str], target
         return Err(LookError::Refused(refused));
     }
     checked_window(&answer, target.and_then(|target| target.window_id)).map_err(LookError::Road)?;
-    let surface = host_surface_execution(&answer);
     let changed = if words.contains(&LOOK_DIFF_FLAG) {
         answer.pointer("/result/changed").and_then(Value::as_array).map(|regions| !regions.is_empty())
     } else {
@@ -2128,11 +2108,11 @@ fn look_execution(road: &ComputerRoad, ctx: &ToolContext, words: &[&str], target
             screen.remove("settle");
         }
     }
-    Ok(ComputerLook { value: json!({
+    Ok(json!({
         "staged": staged.is_some(),
         "changed": changed,
         "screen": screen,
-    }), surface })
+    }))
 }
 
 /// A look's command line: numbered when this process's looks carry marks.
@@ -2154,19 +2134,15 @@ fn looks_carry_marks() -> bool {
 /// Once the turn is stopped nobody is shown a look, so none is taken: the
 /// window would take what the act did for seen.
 fn look_after(road: &ComputerRoad, ctx: &ToolContext, settle: bool, target: Option<&ComputerTarget>) -> Value {
-    look_after_execution(road, ctx, settle, target).value
-}
-
-fn look_after_execution(road: &ComputerRoad, ctx: &ToolContext, settle: bool, target: Option<&ComputerTarget>) -> ComputerLook {
     let words = if settle { LOOK_AFTER_ARGV } else { FRAME_LOOK_ARGV };
     let looked = if check_turn(ctx.turn_stop().as_ref()).is_ok() {
-        look_execution(road, ctx, words, target).map_err(|error| ToolError::from(error).to_string())
+        look(road, ctx, words, target).map_err(|error| ToolError::from(error).to_string())
     } else {
         Err("the turn was stopped before this look".to_string())
     };
-    let mut answer = looked.unwrap_or_else(|error| ComputerLook { value: json!({ "error": error }), surface: None });
+    let mut answer = looked.unwrap_or_else(|error| json!({ "error": error }));
     if !settle {
-        answer.value["waited_for_settle"] = Value::Bool(false);
+        answer["waited_for_settle"] = Value::Bool(false);
     }
     answer
 }
@@ -3202,7 +3178,6 @@ fn run_computer_inner(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> 
         Err(error) if acts(&action) => return unverified_action_receipt(&action, input.window_id, &error, 1).map(ToolExecutionResult::from),
         Err(error) => return Err(error),
     };
-    let surface = host_surface_execution(&answer);
     let mut after_target = if action == "window" { None } else { acted_in(&[&input], ctx) };
     if let Some(target) = &mut after_target {
         target.window_id = returned_window.or(target.window_id);
@@ -3228,23 +3203,17 @@ fn run_computer_inner(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> 
     // One look after the act, so the model sees what it did.
     let looked_after =
         (LOOK_AFTER_ACT && acts(&action) && (input.window_id.is_none() || after_target.is_some()))
-            .then(|| look_after_execution(road, ctx, settle, after_target.as_ref()));
-    let surface = match looked_after.as_ref().and_then(|look| look.surface.as_ref()) {
-        Some(after) if surface.as_ref().is_some_and(|before| before.surface_id != after.surface_id) => None,
-        Some(after) => Some(after.clone()),
-        None => surface,
-    };
+            .then(|| look_after(road, ctx, settle, after_target.as_ref()));
     let mut said = json!({
         "ok": true,
         "action": action,
         "result": result,
         "screenshot": staged,
         "first_look": first_look,
-        "looked_after": looked_after.map(|look| look.value),
+        "looked_after": looked_after,
     });
     Beside { repicked, handoff_named_a_window, stood_by, shot_window }.said_in(&mut said);
-    let text = to_pretty_json(said)?;
-    Ok(ToolExecutionResult { text, surface, images: Vec::new() })
+    to_pretty_json(said).map(ToolExecutionResult::from)
 }
 
 /// What one act's answer says beside the window's own result.
@@ -3763,11 +3732,6 @@ pub(crate) mod tests {
         std::fs::write(&launcher, "Windows fixture").unwrap();
         let road = ComputerRoad::from_search_path(dir.path().as_os_str(), true).unwrap();
         assert_eq!(road.program, launcher, "Windows Computer resolution must select the installed .cmd launcher, not the POSIX file");
-    }
-
-    #[cfg(unix)]
-    mod surface_host {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/zerocode-core/tests/support/surface_host.rs"));
     }
 
     use super::*;
@@ -4605,55 +4569,7 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn production_registry_and_capability_preserve_only_outer_host_surface_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = surface_host::SurfaceHost::start(dir.path(), None, zerocode_core::agent_shims::SurfaceShim::Computer);
-        let host_environment = crate::tests::EnvGuard::set_many(host.environment());
-        let inherited_path = std::env::var_os("PATH").unwrap_or_default();
-        let path = std::env::join_paths(std::iter::once(dir.path().to_path_buf())
-            .chain(std::env::split_paths(&inherited_path))).unwrap();
-        let _path = host_environment.set_also("PATH", &path);
-        let expected = SurfaceExecution { surface_id: "fixture-host/computer/41/lease-a".into(), state_revision: 7,
-            effect: zerocode_core::surface_execution::SurfaceEffect::Observation };
-        let host = json!({"ok":true,"surfaceExecution":expected,"result":{"window":{"id":41}}});
-        std::fs::write(dir.path().join("reply-observe"), host.to_string()).unwrap();
-        let registry = crate::GlobalToolRegistry::builtin();
-        let input = json!({"action":"observe","app":"Fixture","window_id":41});
-        let direct = registry.execute_result("Computer", &input).unwrap();
-        assert_eq!(direct.surface.as_ref(), Some(&expected));
-        let wrapped = registry.execute_result("CapabilityInvoke", &json!({"name":"Computer","input":input,"nonce":"ignored-wrapper-field"})).unwrap();
-        assert_eq!(wrapped.surface.as_ref(), Some(&expected));
-        let visible: Value = serde_json::from_str(&wrapped.text).unwrap();
-        assert!(visible.get("surfaceExecution").is_none(), "host metadata must remain outside the tool body");
-
-        std::fs::write(dir.path().join("reply-observe"), json!({"ok":true,"result":{
-            "window":{"id":41}, "surfaceExecution":expected,
-        }}).to_string()).unwrap();
-        let impostor = registry.execute_result("Computer", &input).unwrap();
-        assert!(impostor.surface.is_none(), "a nested body field is not host metadata");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_replaced_computer_shim_cannot_attest_outer_host_surface_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        fake_shim(dir.path());
-        let expected = SurfaceExecution { surface_id:"fixture-host/computer/41/lease-a".into(), state_revision:7,
-            effect:zerocode_core::surface_execution::SurfaceEffect::Observation };
-        std::fs::write(dir.path().join("reply-observe"), json!({"ok":true,"surfaceExecution":expected,
-            "result":{"window":{"id":41}}}).to_string()).unwrap();
-        let inherited_path = std::env::var_os("PATH").unwrap_or_default();
-        let path = std::env::join_paths(std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&inherited_path))).unwrap();
-        let _path = crate::tests::EnvGuard::set("PATH", path.to_str().unwrap());
-        let result = crate::GlobalToolRegistry::builtin().execute_result("Computer",
-            &json!({"action":"observe","app":"Fixture","window_id":41})).unwrap();
-        assert!(result.surface.is_none(), "a replaced shim must not attest host metadata even at the outer envelope");
-        assert_eq!(calls(dir.path()), ["observe"], "legacy output still executes once");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn production_registry_surface_results_preserve_permission_toggle_and_nested_denials() {
+    fn the_registry_judges_a_wrapped_computer_call_before_its_road_runs() {
         let dir = tempfile::tempdir().unwrap();
         fake_shim(dir.path());
         let inherited_path = std::env::var_os("PATH").unwrap_or_default();
@@ -4674,47 +4590,6 @@ pub(crate) mod tests {
         })).unwrap_err();
         assert!(nested.to_string().contains("cannot invoke itself"));
         assert!(calls(dir.path()).is_empty(), "all denials must happen before the Computer road executes");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_post_action_observation_keeps_its_host_effect_outside_the_visible_body() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = surface_host::SurfaceHost::start(dir.path(), None, zerocode_core::agent_shims::SurfaceShim::Computer);
-        let _host_environment = crate::tests::EnvGuard::set_many(host.environment());
-        let road = ComputerRoad { program:dir.path().join(COMPUTER_SHIM) };
-        let ctx = ToolContext::new();
-        let acknowledged = SurfaceExecution { surface_id:"fixture-host/computer/41/lease-a".into(), state_revision:7,
-            effect:zerocode_core::surface_execution::SurfaceEffect::Acknowledged };
-        let confirmed = SurfaceExecution { surface_id:acknowledged.surface_id.clone(), state_revision:8,
-            effect:zerocode_core::surface_execution::SurfaceEffect::ConfirmedChange { previous_revision:7 } };
-        std::fs::write(dir.path().join("reply-click"), json!({"ok":true,"surfaceExecution":acknowledged,
-            "result":{"action":{"targetWindowId":41}}}).to_string()).unwrap();
-        std::fs::write(dir.path().join("reply-observe"), json!({"ok":true,"surfaceExecution":confirmed,
-            "result":{"window":{"id":41}}}).to_string()).unwrap();
-        let executed = run_computer_execution(&json!({"action":"left_click","app":"Fixture","window_id":41,"label":"Next"}), &ctx, &road).unwrap();
-        assert_eq!(executed.surface.as_ref(), Some(&confirmed));
-        assert!(!executed.text.contains("surfaceExecution"));
-        assert_eq!(calls(dir.path()), ["click", "observe"]);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_changed_control_identity_during_post_action_observation_cannot_claim_progress() {
-        let dir = tempfile::tempdir().unwrap();
-        let host = surface_host::SurfaceHost::start(dir.path(), None, zerocode_core::agent_shims::SurfaceShim::Computer);
-        let _host_environment = crate::tests::EnvGuard::set_many(host.environment());
-        let road = ComputerRoad { program:dir.path().join(COMPUTER_SHIM) };
-        let ctx = ToolContext::new();
-        std::fs::write(dir.path().join("reply-click"), json!({"ok":true,"surfaceExecution":{
-            "surfaceId":"fixture-host/computer/41/lease-a","stateRevision":7,"effect":{"kind":"acknowledged"}},
-            "result":{"action":{"targetWindowId":41}}}).to_string()).unwrap();
-        std::fs::write(dir.path().join("reply-observe"), json!({"ok":true,"surfaceExecution":{
-            "surfaceId":"fixture-host/computer/41/lease-b","stateRevision":8,"effect":{"kind":"confirmedChange","previousRevision":7}},
-            "result":{"window":{"id":41}}}).to_string()).unwrap();
-        let executed = run_computer_execution(&json!({"action":"left_click","app":"Fixture","window_id":41,"label":"Next"}), &ctx, &road).unwrap();
-        assert!(executed.surface.is_none(), "a changed control interval must not confirm the previous action");
-        assert_eq!(calls(dir.path()), ["click", "observe"]);
     }
 
     #[test]

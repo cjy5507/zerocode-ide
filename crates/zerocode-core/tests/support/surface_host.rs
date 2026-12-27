@@ -3,8 +3,8 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use zerocode_core::agent_shims::SurfaceShim;
@@ -93,16 +93,14 @@ fn serve(
     cursor: &mut usize,
     shim: SurfaceShim,
 ) {
-    let (route, capability_header, execution_header) = match shim {
+    let (route, capability_header) = match shim {
         SurfaceShim::Computer => (
             "POST /computer ",
             "x-zerocode-computer-token: fixture-computer",
-            "",
         ),
         SurfaceShim::Browser => (
             "POST /browser ",
             "x-zerocode-browser-token: fixture-browser",
-            "x-zerocode-execution: 1\r\n",
         ),
     };
     let request = request(stream);
@@ -151,7 +149,12 @@ fn serve(
     } else {
         std::fs::read_to_string(directory.join(format!("reply-{verb}"))).unwrap()
     };
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n{execution_header}\r\n{answer}", answer.len()).unwrap();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+        answer.len()
+    )
+    .unwrap();
 }
 
 fn request(stream: &mut TcpStream) -> (String, String) {

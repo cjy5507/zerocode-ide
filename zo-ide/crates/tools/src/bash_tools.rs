@@ -203,9 +203,6 @@ pub(crate) fn dispatch_result(
                                 .map(ToolExecutionResult::from);
                         }
                         mark_shell_checkpoint_if_write_intent(ctx, &inp.command);
-                        if let Some(browser) = crate::browser_execution::BrowserExecution::prepare(&inp) {
-                            return browser.run(inp, ctx, session_id.as_deref(), polls_start_detached(ctx));
-                        }
                         // What the tool proved runs as it was read (t-132606,
                         // `BashCommandInput::run_as_allowed`): the inspection shell's query, and
                         // below full access — where nothing else needed the proof — what the

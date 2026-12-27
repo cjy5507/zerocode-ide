@@ -234,6 +234,35 @@ fn an_attended_poll_starts_in_the_background_and_ends_as_written_once() {
     let _ = fs::remove_dir_all(cwd);
 }
 
+/// The work browser is what `PATH` holds under its name: an answer that offers
+/// `Computer` names it, and its command is one like any other — the shim the
+/// window installs, run once, with the page as its output.
+#[cfg(unix)]
+#[test]
+fn the_work_browser_on_path_is_named_beside_computer_and_run_by_the_shell() {
+    mod surface_host {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/zerocode-core/tests/support/surface_host.rs"));
+    }
+    let cwd = sandbox_disabled_cwd("bash-browser-cwd");
+    fs::write(cwd.join("reply-read"), "fixture page").expect("the page");
+    let host = surface_host::SurfaceHost::start(&cwd, None, zerocode_core::agent_shims::SurfaceShim::Browser);
+    let environment = EnvGuard::set_many(host.environment());
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(cwd.clone()).chain(std::env::split_paths(&inherited))).expect("a PATH");
+    let _environment = environment.set_also("PATH", path);
+
+    let offered = GlobalToolRegistry::builtin()
+        .with_tool_reach(crate::ToolReach::everywhere())
+        .search("select:Computer", 1);
+    assert!(offered.note.is_some_and(|note| note.contains("work browser")), "{:?}", offered.matches);
+    let said = run_tool_in_cwd("bash", &json!({ "command": "zerocode-browser read browser-1" }), &cwd)
+        .expect("the browser command runs");
+    let said: serde_json::Value = serde_json::from_str(&said).expect("json");
+    assert_eq!(said["stdout"], "fixture page", "{said}");
+    assert_eq!(fs::read_to_string(cwd.join("calls")).expect("the calls"), "read\n");
+    let _ = fs::remove_dir_all(&cwd);
+}
+
 #[test]
 fn bash_tool_surfaces_destructive_safety_warning() {
     // A command matching a known destructive pattern still runs but

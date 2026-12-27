@@ -9757,7 +9757,7 @@ fn a_result_a_hook_refuses_holds_no_picture() {
         }
         fn execute_result(&mut self, tool: &str, input: &str) -> Result<crate::ToolExecutionResult, ToolError> {
             let images = vec![("image/png".to_string(), "QUJD".to_string())];
-            self.execute(tool, input).map(|text| crate::ToolExecutionResult { text, surface: None, images })
+            self.execute(tool, input).map(|text| crate::ToolExecutionResult { text, images })
         }
     }
 

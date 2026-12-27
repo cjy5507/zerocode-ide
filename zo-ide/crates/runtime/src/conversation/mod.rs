@@ -3042,7 +3042,7 @@ where
                                 }
                             };
                         let mut is_error = kind.is_error();
-                        let ToolExecutionResult { text: mut output, images, .. } = execution;
+                        let ToolExecutionResult { text: mut output, images } = execution;
                         // The seats beside a result know a call by the tool
                         // that ran: the one a wrapper carried.
                         let told_name = ToldCall::of(&p.tool_name, p.effective_input.as_ref()).name.into_owned();
