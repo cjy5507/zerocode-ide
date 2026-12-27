@@ -36,7 +36,7 @@ use super::{
     HookEvent, HookRunResult, PermissionContext, PermissionOutcome, PermissionPromptDecision,
     PromptCacheEvent, QuotaEscape, RefusalDecision, RenderBlock, RuntimeError, SteeringQueue,
     StreamingTurnError, SystemLevel,
-    TokenUsage, ToolBatchRepetitionHardStops, ToolCallId, ToolCallStatus, ToolExecutionResult, ToolExecutor,
+    TokenUsage, ToolCallId, ToolCallStatus, ToolExecutionResult, ToolExecutor,
     TurnContinuity, TurnSummary,
     DEFAULT_STREAMING_CHANNEL_CAPACITY,
     EMPTY_STREAM_CONTINUATION_REMINDER,
@@ -886,18 +886,14 @@ where
         self.serial_read_batches = 0;
 
         self.serial_reads_nudged = false;
-        self.tool_repetition_pending_hard_stop_fps.clear();
-        self.tool_repetition_hard_stop_fps.clear();
         self.read_file_ranges_by_path.clear();
         self.read_file_redundant_advised_paths.clear();
-        self.cross_turn_tool_repetition_pending_hard_stop_fps.clear();
         self.mode_denial_counts.clear();
         self.tool_loop_break_requested = false;
         self.verify_treadmill_run = 0;
         self.turn_progress_results = 0;
         self.heuristic_stop_nudges = 0;
         self.progress_marker_at_last_signal = 0;
-        self.full_compactions_this_turn = 0;
         self.fold_finished_refusal_turn();
         self.refusal_compaction = None;
         // Reset the per-leg refusal override before deciding whether the
@@ -924,12 +920,6 @@ where
         self.begin_turn_refusal_fallback();
         // Behind them all: the turn's first step is read on the model it runs on.
         self.begin_step_effort_turn(false);
-        // A user turn is genuine new intent: reset the cross-turn re-read tally
-        // so legitimately re-reading the same file across separate user-driven
-        // turns never accumulates into a false cross-turn stop.
-        self.cross_turn_tool_fingerprints.clear();
-        self.cross_turn_tool_repetition_pending_hard_stop_fps.clear();
-        self.cross_turn_tool_repetition_hard_stop_fps.clear();
         // NOTE: `consecutive_microcompacts` is intentionally NOT reset here — it
         // is a cross-turn thrash signal that must survive turn boundaries — see
         // `begin_turn_once`.
@@ -3140,16 +3130,12 @@ where
             // ("병렬로 돌리지 않음", 2026-09-03). The person's hooks behind the
             // calls of a wave run in Pass 3, one after another in model order.
             let mut precomputed: HashMap<usize, PrecomputedStreamingToolResult> = HashMap::new();
-            let waves = if self.streaming_parallel_batch_has_repetition_risk(&prepared) {
-                Vec::new()
-            } else {
-                parallel_waves(
-                    prepared
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, p)| (idx, p.tool_name.as_str(), &p.permission_outcome)),
-                )
-            };
+            let waves = parallel_waves(
+                prepared
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, p)| (idx, p.tool_name.as_str(), &p.permission_outcome)),
+            );
             let mut waves = waves.into_iter().peekable();
 
             // ── Pass 3: Process results in order ──
@@ -3164,7 +3150,6 @@ where
             // Where THIS batch's results begin, so the treadmill can ask what the
             // batch actually accomplished rather than what it merely attempted.
             let batch_results_from = tool_results.len();
-            let mut batch_hard_stops = ToolBatchRepetitionHardStops::default();
             let skill_effort = self.skill_effort_step();
             for (idx, p) in prepared.iter().enumerate() {
                 if waves.peek().is_some_and(|wave| wave[0] == idx) {
@@ -3199,45 +3184,11 @@ where
                             rollback_message_count: message_count_before,
                         },
                         !precomputed_result.rendered,
-                        &mut batch_hard_stops,
                     )
                     .await?
                 } else {
                     match &p.permission_outcome {
                         PermissionOutcome::Allow => {
-                            let synthetic_output = self.tool_repetition_preflight(
-                                &p.tool_name,
-                                &p.effective_input,
-                                &mut batch_hard_stops,
-                            );
-                            if let Some((output, terminates)) = synthetic_output {
-                                if terminates {
-                                    self.tool_loop_break_requested = true;
-                                }
-                                self.render_synthetic_streaming_tool_result(
-                                    iterations,
-                                    p,
-                                    &output,
-                                    &render_tx,
-                                    &id_gen,
-                                    message_count_before,
-                                )
-                                .await?;
-                                ConversationMessage::tool_result(
-                                    &p.tool_use_id,
-                                    &p.tool_name,
-                                    merge_hook_context(
-                                        p.pre_hook_result.additional_context_messages(),
-                                        merge_hook_feedback(
-                                            p.pre_hook_result.messages(),
-                                            output,
-                                            true,
-                                        ),
-                                    ),
-                                    true,
-                                )
-                                .with_decline(core_types::session::DeclineKind::NotRun)
-                            } else {
                             // The command guard hears a shell command right
                             // before it runs (t-6348); it never holds it.
                             self.guard_command(&p.tool_use_id, &p.tool_name, &p.effective_input);
@@ -3344,10 +3295,8 @@ where
                                     rollback_message_count: message_count_before,
                                 },
                                 true,
-                                &mut batch_hard_stops,
                             )
                             .await?
-                            }
                         }
                         PermissionOutcome::Deny { reason } => {
                         // Settle the tool card first: the streaming parser
@@ -3440,8 +3389,6 @@ where
                 let ran = tools_began.elapsed();
                 self.deadline = self.deadline.map(|deadline| deadline + ran);
             }
-
-            self.arm_tool_repetition_hard_stops();
 
             // Verification-treadmill circuit breaker (mirrors the sync loop): a
             // batch that plans/validates/spawns (verify-class) but changes no file
@@ -3697,16 +3644,6 @@ where
         })
     }
 
-    fn streaming_parallel_batch_has_repetition_risk(&self, prepared: &[PreparedStreamingTool]) -> bool {
-        self.parallel_batch_has_repetition_risk(prepared.iter().map(|p| {
-            (
-                p.tool_name.as_str(),
-                p.effective_input.as_str(),
-                &p.permission_outcome,
-            )
-        }))
-    }
-
     async fn render_precomputed_streaming_tool_result(
         &mut self,
         iterations: usize,
@@ -3812,36 +3749,6 @@ where
         Ok(())
     }
 
-    async fn render_synthetic_streaming_tool_result(
-        &mut self,
-        iterations: usize,
-        p: &PreparedStreamingTool,
-        output: &str,
-        render_tx: &mpsc::Sender<RenderBlock>,
-        id_gen: &BlockIdGen,
-        rollback_message_count: usize,
-    ) -> Result<(), StreamingTurnError> {
-        let result_block_id = id_gen.next();
-        // The call was skipped by the repetition stop: it never ran.
-        if render_tx
-            .send(RenderBlock::ToolResult {
-                id: result_block_id,
-                tool_call_id: p.tool_call_id.clone(),
-                is_error: true,
-                body: ToolResultBody::NotRun { reason: output.to_owned() },
-            })
-            .await
-            .is_err()
-        {
-            return Err(self.cancel_streaming_turn(
-                iterations,
-                "render channel closed delivering synthetic tool result",
-                rollback_message_count,
-            ));
-        }
-        Ok(())
-    }
-
     /// The person's warning that a hook after a tool failed: once, and again
     /// only when its words changed or that tool's hooks worked in between. A
     /// broken formatter fails after every edit.
@@ -3877,10 +3784,9 @@ where
         result: (ToolExecutionResult, ToolTextKind),
         render: StreamingToolRenderContext<'_>,
         render_result: bool,
-        batch_hard_stops: &mut ToolBatchRepetitionHardStops,
     ) -> Result<ConversationMessage, StreamingTurnError> {
         let (execution, kind) = result;
-        let ToolExecutionResult { text: mut output, surface, images } = execution;
+        let ToolExecutionResult { text: mut output, images, .. } = execution;
         let mut is_error = kind.is_error();
         // The seats beside a result know a call by the tool that ran: the one
         // a wrapper carried, when the model called through it.
@@ -3978,23 +3884,9 @@ where
         // way, after the card on the screen was rendered from the tool's own
         // answer (`crate::skill_repeat`).
         output = self.fold_repeats(&told_name, output, is_error);
-        // Append (after rendering, so the user-facing body stays clean) only to
-        // the model-facing result, nudging the agent out of a tight
-        // identical-call loop.
-        self.note_surface_execution(
-            &p.tool_name,
-            &p.effective_input,
-            surface,
-            is_error,
-            batch_hard_stops,
-        );
-        self.append_tool_repetition_notice(
-            &mut output,
-            &p.tool_name,
-            &p.effective_input,
-            is_error,
-            batch_hard_stops,
-        );
+        // After rendering, so the user-facing body stays clean of what the
+        // model alone is told.
+        self.note_finished_call(&mut output, &p.tool_name, &p.effective_input, is_error);
         // The tool guards' fence and lines, model-facing only (t-6348).
         output = self
             .guarded_result(&p.tool_use_id, &told_name, text_asked, output, is_error)

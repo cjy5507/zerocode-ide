@@ -81,8 +81,8 @@ pub enum DeclineKind {
     /// The dispatch policy returned a verdict without executing a tool.
     ToolPolicy,
     /// The runtime refused the call before it ran: a permission rule or
-    /// mode, a hook, a refused or expired approval, a repetition stop, or
-    /// input that was not a JSON object.
+    /// mode, a hook, a refused or expired approval, the turn's stop, or input
+    /// that was not a JSON object.
     NotRun,
 }
 

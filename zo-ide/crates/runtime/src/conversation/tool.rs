@@ -55,12 +55,6 @@ impl From<String> for ToolExecutionResult {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedToolCall {
-    pub name: String,
-    pub input: String,
-}
-
 impl<C, T> ConversationRuntime<C, T> {
     pub(super) fn result_dispatch(&self) -> Option<ConcurrentResultDispatchFn> {
         if let Some(dispatch) = &self.concurrent_result_dispatch {
@@ -206,14 +200,6 @@ pub trait ToolExecutor {
         input: &str,
     ) -> Result<ToolExecutionResult, ToolError> {
         self.execute(tool_name, input).map(ToolExecutionResult::from)
-    }
-
-    fn resolve_call(
-        &self,
-        _tool_name: &str,
-        _input: &str,
-    ) -> Result<Option<ResolvedToolCall>, ToolError> {
-        Ok(None)
     }
 
     /// The permission mode `tool_name` declares it needs, where the

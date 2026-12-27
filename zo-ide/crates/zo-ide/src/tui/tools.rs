@@ -611,8 +611,8 @@ pub(super) fn change_count_spans(added: usize, removed: usize) -> [Span; 3] {
 pub enum ToolOutcomeKind {
     /// The call ran and succeeded.
     Succeeded,
-    /// The call was not executed (policy declined, permission denied,
-    /// repetition guard skipped, malformed arguments, or prompt expired).
+    /// The call was not executed (policy declined, permission denied, turn
+    /// stopped, malformed arguments, or prompt expired).
     NotRun,
     /// The turn ended before this call returned a result.
     Interrupted,
@@ -1041,8 +1041,8 @@ pub struct Outcome {
     /// failed — the cell heads it as a verdict (`ToolResultBody::Declined`).
     pub declined: bool,
     /// The runtime refused the call before it ran (`ToolResultBody::NotRun`):
-    /// a permission rule or mode, a hook, a refused or expired approval, a
-    /// repetition stop, or input that was not a JSON object.
+    /// a permission rule or mode, a hook, a refused or expired approval, the
+    /// turn's stop, or input that was not a JSON object.
     pub not_run: bool,
     /// 미리보기로 보일 출력 원문.
     pub output: String,

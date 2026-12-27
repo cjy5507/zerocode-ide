@@ -1315,26 +1315,6 @@ impl GlobalToolRegistry {
         self.enforcer = Some(enforcer);
     }
 
-    pub fn resolve_call(name: &str, input: &Value) -> Result<Option<runtime::ResolvedToolCall>, ToolError> {
-        let canonical = crate::aliases::canonical_tool_name(name);
-        if canonical == crate::capability::CAPABILITY_INVOKE {
-            let call = crate::capability::unwrap_capability_invoke(input).map_err(ToolError::InvalidInput)?;
-            let inner: Value = serde_json::from_str(&call.input)?;
-            return Ok(Self::resolve_call(&call.name, &inner)?.or_else(|| Some(runtime::ResolvedToolCall {
-                name: crate::aliases::canonical_tool_name(&call.name), input: call.input,
-            })));
-        }
-        if canonical == "bash" {
-            if let Some(call) = crate::browser_execution::canonical_call(input) {
-                return Ok(Some(call));
-            }
-        }
-        if canonical == "Computer" {
-            return crate::computer_tools::canonical_call(input).map(Some);
-        }
-        Ok((canonical != name).then(|| runtime::ResolvedToolCall { name:canonical, input:input.to_string() }))
-    }
-
     pub fn execute(&self, name: &str, input: &Value) -> Result<String, ToolError> {
         self.execute_result(name, input).map(|result| result.text)
     }

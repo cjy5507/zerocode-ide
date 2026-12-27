@@ -184,7 +184,7 @@ pub use conversation::{
     AssistantEvent, AsyncApiClient, Attendance, AutoCompactionEvent, BudgetExhausted,
     ConcurrentDispatchFn, ConcurrentResultDispatchFn, ConversationRuntime, ManualCompaction,
     PromptCacheEvent, ProviderStateBlob, RuntimeError, StaticToolExecutor,
-    ResolvedToolCall, StreamingTurnError, ToolError, ToolExecutionResult, ToolExecutor, ToolTextKind, TurnSummary,
+    StreamingTurnError, ToolError, ToolExecutionResult, ToolExecutor, ToolTextKind, TurnSummary,
     DEFAULT_STREAMING_CHANNEL_CAPACITY, DEFAULT_TURN_DEADLINE_SECS,
     COMPLETION_RECEIPT_LEAD, COMPLETION_RECEIPT_SEPARATOR, DEFAULT_TURN_INPUT_TOKEN_BUDGET,
     DEFAULT_TURN_OUTPUT_TOKEN_BUDGET, STEERING_ECHO_PREFIX,

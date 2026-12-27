@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 
-use runtime::{BashCommandInput, ResolvedToolCall, ToolExecutionResult};
-use serde_json::Value;
+use runtime::{BashCommandInput, ToolExecutionResult};
 use zerocode_core::agent_browser::{self, BROWSER_CLI};
 use zerocode_core::surface_execution::EXECUTION_ENVELOPE_ENV;
 
@@ -27,17 +26,6 @@ fn browser_argv(command: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(argv)
-}
-
-pub(crate) fn canonical_call(input: &Value) -> Option<ResolvedToolCall> {
-    if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
-        return None;
-    }
-    let argv = browser_argv(input.get("command")?.as_str()?)?;
-    Some(ResolvedToolCall {
-        name: BROWSER_CLI.to_string(),
-        input: serde_json::to_string(&argv).ok()?,
-    })
 }
 
 /// The work browser's shim on `PATH`, when it is the one the window installs:
@@ -172,34 +160,6 @@ pub(crate) mod tests {
         let visible: runtime::BashCommandOutput = serde_json::from_str(&result.text).unwrap();
         assert_eq!(visible.stdout, "fixture page");
         assert_eq!(std::fs::read_to_string(directory.path().join("calls")).unwrap().lines().count(), 1);
-    }
-
-    #[test]
-    fn literal_browser_calls_reuse_cli_arity_and_ignore_wrapper_descriptions() {
-        let direct = canonical_call(
-            &json!({"command":"zerocode-browser read browser-1","description":"first"}),
-        )
-        .unwrap();
-        let quoted = canonical_call(&json!({"command":"zerocode-browser 'read' \"browser-1\"","description":"second","nonce":9})).unwrap();
-        assert_eq!(direct, quoted);
-        for command in [
-            "printf data; zerocode-browser read browser-1",
-            "zerocode-browser read browser-1 > capture.txt",
-            "zerocode-browser read browser-1 | cat",
-            "MODE=1 zerocode-browser read browser-1",
-            "zerocode-browser read $(printf browser-1)",
-            "zerocode-browser read browser-1\nprintf data",
-            "zerocode-browser read",
-        ] {
-            assert!(
-                canonical_call(&json!({"command":command})).is_none(),
-                "unsupported shell syntax must remain on the original execution path: {command}"
-            );
-        }
-        assert!(canonical_call(
-            &json!({"command":"zerocode-browser read browser-1","run_in_background":true})
-        )
-        .is_none());
     }
 
     #[test]
@@ -354,31 +314,5 @@ pub(crate) mod tests {
                 .count(),
             1
         );
-    }
-
-    #[test]
-    fn registry_resolution_uses_the_existing_capability_decoder_and_literal_browser_boundary() {
-        let direct = crate::GlobalToolRegistry::resolve_call(
-            "Bash",
-            &json!({"command":"zerocode-browser read browser-1"}),
-        )
-        .unwrap()
-        .unwrap();
-        let wrapped = crate::GlobalToolRegistry::resolve_call("CapabilityInvoke", &json!({
-            "name":"Bash", "input":{"command":"zerocode-browser read browser-1"}, "nonce":"ignored"
-        })).unwrap().unwrap();
-        assert_eq!(direct, wrapped);
-        assert_eq!(direct.name, BROWSER_CLI);
-        assert!(crate::GlobalToolRegistry::resolve_call(
-            "CapabilityInvoke",
-            &json!({"name":"CapabilityInvoke"})
-        )
-        .is_err());
-        assert!(crate::GlobalToolRegistry::resolve_call(
-            "Bash",
-            &json!({"command":"printf metadata; zerocode-browser read browser-1"})
-        )
-        .unwrap()
-        .is_none_or(|call| call.name != BROWSER_CLI));
     }
 }

@@ -7,8 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use runtime::{ToolError, ToolExecutor};
-use runtime::{ResolvedToolCall, ToolExecutionResult};
+use runtime::{ToolError, ToolExecutionResult, ToolExecutor};
 use tools::GlobalToolRegistry;
 
 use crate::cli_args::{AllowedToolSet, DisallowedToolSet};
@@ -231,18 +230,6 @@ impl ToolExecutor for CliToolExecutor {
 
     fn execute(&mut self, tool_name: &str, input: &str) -> Result<String, ToolError> {
         self.execute_result(tool_name, input).map(|result| result.text)
-    }
-
-    fn resolve_call(&self, tool_name: &str, input: &str) -> Result<Option<ResolvedToolCall>, ToolError> {
-        let canonical = tools::canonical_tool_name(tool_name);
-        if canonical == tools::capability::CAPABILITY_INVOKE || matches!(canonical.as_str(), "bash" | "Computer") {
-            let value = parse_tool_input_json(tool_name, input)?;
-            return GlobalToolRegistry::resolve_call(tool_name, &value).map_err(ToolError::from);
-        }
-        Ok((canonical != tool_name).then(|| ResolvedToolCall {
-            name: canonical,
-            input: input.to_string(),
-        }))
     }
 
     /// The grade the registry holds for `tool_name` now — a tool an MCP

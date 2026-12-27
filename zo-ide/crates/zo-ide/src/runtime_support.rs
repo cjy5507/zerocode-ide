@@ -3522,12 +3522,6 @@ mod tests {
         let concurrent = dispatch_concurrent_tool_result(&registry, None, None, &turn_allowed, None, None, "CapabilityInvoke", input).unwrap();
         assert_eq!(concurrent.surface.as_ref(), Some(&expected));
         let mut serial = crate::CliToolExecutor::new(None, None, registry.clone(), None);
-        let resolved = serial.resolve_call("CapabilityInvoke", input).unwrap().unwrap();
-        assert_eq!(resolved.name, "Computer");
-        assert!(!resolved.input.contains("nonce"));
-        let first = serial.resolve_call("Computer", r#"{"action":"observe","app":"Fixture","window_id":41,"text":"ignored-first"}"#).unwrap();
-        let second = serial.resolve_call("Computer", r#"{"action":"observe","app":"Fixture","window_id":41,"text":"ignored-second"}"#).unwrap();
-        assert_eq!(first, second, "the production argv boundary must ignore fields the observation does not execute");
         let fallback = serial.execute_result("CapabilityInvoke", input).unwrap();
         assert_eq!(fallback.surface.as_ref(), Some(&expected));
 
@@ -3536,7 +3530,6 @@ mod tests {
         assert!(denied.to_string().contains("--allowedTools"));
         let mut denied_serial = crate::CliToolExecutor::new(Some(wrapper_only), None, registry, None);
         assert!(denied_serial.execute_result("CapabilityInvoke", input).unwrap_err().to_string().contains("--allowedTools"));
-        assert!(denied_serial.resolve_call("CapabilityInvoke", r#"{"name":"CapabilityInvoke"}"#).is_err());
     }
 
     #[cfg(unix)]

@@ -771,15 +771,6 @@ pub(crate) fn dispatch_result(
     }
 }
 
-pub(crate) fn canonical_call(input: &Value) -> Result<runtime::ResolvedToolCall, ToolError> {
-    let parsed = read_input(input)?;
-    let argv = argv_for(&parsed)?;
-    Ok(runtime::ResolvedToolCall {
-        name: "Computer".to_string(),
-        input: json!({"action":parsed.action.trim(), "argv":argv}).to_string(),
-    })
-}
-
 /// Where the shim is. Looked up on `PATH` the way a shell would — inside a
 /// pane of the window it is there; anywhere else the desktop is not ours to drive.
 #[derive(Debug, Clone)]
@@ -7043,10 +7034,10 @@ printf '%s
         }
     }
 
-    /// Every command of the roads at a pane is the work browser's own door,
-    /// which zo runs as its browser road, once its blanks are filled in — and
-    /// the road says which answer's field each revision is read from; the
-    /// person is asked by the tool's own `handoff`.
+    /// Every command of the roads at a pane is one the work browser's own door
+    /// takes, once its blanks are filled in — and the road says which answer's
+    /// field each revision is read from; the person is asked by the tool's own
+    /// `handoff`.
     #[cfg(unix)]
     fn pane_roads_are_the_browser_doors(said: &Value) {
         for road in said["ladder"]["roads"].as_array().expect("roads") {
@@ -7059,9 +7050,11 @@ printf '%s
                 }
                 if let Some(command) = call.as_str() {
                     let sent = command.replace("<n>", "3").replace("<revision>", "7").replace("<css>", ".name-box").replace("<text>", "B12");
+                    let words = runtime::bash_validation::literal_argv(&sent).unwrap_or_default();
                     assert!(
-                        crate::browser_execution::canonical_call(&json!({ "command": sent })).is_some(),
-                        "a pane's road is zo's browser road: {sent}"
+                        words.split_first().is_some_and(|(door, argv)| door == BROWSER_CLI
+                            && zerocode_core::agent_browser::arity_ok(argv).is_ok()),
+                        "a pane's road is a command the work browser takes: {sent}"
                     );
                 } else {
                     assert_eq!(call["action"], "handoff", "a pane's road is its door's, or the person's: {call}");
@@ -8573,9 +8566,12 @@ printf '%s
         }
     }
 
-    /// What one call resolves to — its command line, or the words it is refused in.
-    fn resolved(fields: &Value) -> Result<String, String> {
-        canonical_call(fields).map(|call| call.input).map_err(|error| error.to_string())
+    /// What one call resolves to — its action and command line, or the words it
+    /// is refused in.
+    fn resolved(fields: &Value) -> Result<(String, Vec<String>), String> {
+        read_input(fields)
+            .and_then(|input| Ok((input.action.trim().to_string(), argv_for(&input)?)))
+            .map_err(|error| error.to_string())
     }
 
     /// The six calls a weak model sent in one session (t-106321), window and
@@ -8586,7 +8582,7 @@ printf '%s
         let click = json!({"action":"click","app":"Notes","coordinate":[100,20],"window_id":41});
         let left_click = json!({"action":"left_click","app":"Notes","coordinate":[100,20],"window_id":41});
         assert_eq!(resolved(&click), resolved(&left_click));
-        assert!(resolved(&left_click).unwrap().contains("\"action\":\"left_click\""));
+        assert_eq!(resolved(&left_click).unwrap().0, "left_click");
 
         let scroll = resolved(&json!({"action":"scroll","app":"Notes","direction":"down","scroll_amount":5,"window_id":41})).unwrap_err();
         assert_eq!(scroll, format!("invalid input: scroll_amount belongs to desktop scrolling: {SCROLL_SHAPES}"));
