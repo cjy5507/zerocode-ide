@@ -58,7 +58,7 @@ fn every_conversation_the_tui_swaps_in_is_announced_to_the_ide() {
     let reading = free_fn(source, "fn spawn_resume_reader(");
     assert!(reading.contains("prepare_resume_with_progress(&reference"));
     assert!(!reading.contains("announce_session"), "the reader must not replace the current owner");
-    assert!(body(source, "fn finish_opening(").contains("self.commit_prepared_resume(opening.options, prepared)"));
+    assert!(body(source, "fn finish_opening(").contains("self.commit_prepared_resume(opening.options, prepared, by_person)"));
     let announcing = body(source, "fn announce_session(&self)");
     for fact in [
         "reporter.session_start(",

@@ -954,6 +954,8 @@ struct Ui {
     usage: TokenUsage,
     usage_known: bool,
     exit: Option<ExitReason>,
+    /// The person said so. A signal or a lost terminal may come on top.
+    person_left: bool,
 }
 
 struct App {
@@ -3745,6 +3747,12 @@ impl Ui {
         }
     }
 
+    /// The person leaves by their own word: `/exit`, Ctrl-D or Ctrl-C twice.
+    fn leave(&mut self) {
+        self.exit = Some(ExitReason::UserExit);
+        self.person_left = true;
+    }
+
     fn idle_interrupt(&mut self) {
         let now = Instant::now();
         if self.startup_blocks_quit(now) {
@@ -3754,7 +3762,7 @@ impl Ui {
             self.composer.clear();
             self.last_interrupt = None;
         } else if self.last_interrupt.is_some_and(|last| now.duration_since(last) <= DOUBLE_INTERRUPT_WINDOW) {
-            self.exit = Some(ExitReason::UserExit);
+            self.leave();
         } else {
             self.last_interrupt = Some(now);
         }
@@ -3766,7 +3774,7 @@ impl Ui {
         match key.code {
             KeyCode::Char('d') if control => {
                 if !self.startup_blocks_quit(Instant::now()) && self.composer.is_empty() {
-                    self.exit = Some(ExitReason::UserExit);
+                    self.leave();
                 }
                 KeyOutcome::Nothing
             }
@@ -6155,7 +6163,7 @@ impl Ui {
         let word = trimmed.strip_prefix('/').and_then(|rest| rest.split(char::is_whitespace).next());
         if word.and_then(Slash::from_word) == Some(Slash::Exit) {
             *exit_after = true;
-            self.exit = Some(ExitReason::UserExit);
+            self.leave();
             return;
         }
         // A pasted absolute path (`/Users/dev/…`) is prose for the model, not a
@@ -7500,6 +7508,7 @@ impl App {
                 usage: TokenUsage::default(),
                 usage_known: false,
                 exit: None,
+                person_left: false,
             },
             session: Some(session),
             agent_completion_pump,
@@ -7745,10 +7754,20 @@ impl App {
         // 정리 future 는 화면 상태를 통째로 안고 가므로 힙에 둔다.
         // `finish` 가 self 를 가져가므로 답은 그 **전에** 꺼낸다.
         let last_answer = std::mem::take(&mut self.ui.last_answer);
-        let failure = if reason == ExitReason::OutputClosed || self.ui.painter.failed() { None } else { run_failure(self.session.as_ref()) };
+        let output_lost = reason == ExitReason::OutputClosed || self.ui.painter.failed();
+        let failure = if output_lost { None } else { run_failure(self.session.as_ref()) };
         // A failure may leave nothing to go back to: a first turn that fails
         // before its answer takes its words with it.
         let nothing_left = failure.is_some() && !self.session.as_ref().is_some_and(PlainSession::holds_a_turn);
+        // The person leaves the conversation, not the turn they stopped: its end
+        // hooks run. Whoever closes zo from outside gives it a set time, so there
+        // the stop of the turn still holds them back.
+        let closed = output_lost || events.inner.disconnected() || TerminationSignals::came(&mut self.signals);
+        if self.ui.person_left && !closed {
+            if let Some(session) = self.session.as_mut() {
+                session.lift_turn_stop();
+            }
+        }
         let summary = Box::pin(self.finish(reason)).await.filter(|_| !nothing_left);
         (reason, summary, failure.map_or(Ok(last_answer), Err))
     }
@@ -8443,7 +8462,7 @@ impl App {
     #[allow(clippy::too_many_lines)] // keep-list 슬래시마다 한 arm.
     fn run_slash(&mut self, command: Slash, arg: &str) {
         match command {
-            Slash::Exit => self.ui.exit = Some(ExitReason::UserExit),
+            Slash::Exit => self.ui.leave(),
             Slash::Fork => match self.session().fork((!arg.is_empty()).then_some(arg)) {
                 Ok(path) => self.resume_session(&path.to_string_lossy()),
                 Err(error) => self.ui.note(SystemLevel::Error, &error),
@@ -8845,6 +8864,7 @@ impl App {
                 self.subagent_frame_relay = None;
                 let previous_summary = self.session.take().map(|mut previous| {
                     let reason = if clear_terminal { "clear" } else { "new" };
+                    previous.lift_turn_stop();
                     previous.fire_session_end(reason);
                     if let Some(reporter) = self.ui.reporter.as_ref() {
                         if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -9006,7 +9026,9 @@ impl App {
         let Some(opening) = self.opening.take() else { return; };
         self.ui.session_opening = None;
         self.ui.status = None;
-        let result = ready.and_then(|prepared| self.commit_prepared_resume(opening.options, prepared));
+        // The window waits a set time for the copy it asked for.
+        let by_person = opening.completion.is_none();
+        let result = ready.and_then(|prepared| self.commit_prepared_resume(opening.options, prepared, by_person));
         if let Err(error) = &result { self.ui.note(SystemLevel::Error, &format!("Could not open saved conversation: {error}")); }
         if let Some(channel) = events::channel() {
             channel.set_conversation_busy(false);
@@ -9018,7 +9040,7 @@ impl App {
         self.ui.draw();
     }
 
-    fn commit_prepared_resume(&mut self, options: OpenOptions, prepared: crate::session::plain_session::PreparedResume) -> Result<(), String> {
+    fn commit_prepared_resume(&mut self, options: OpenOptions, prepared: crate::session::plain_session::PreparedResume, by_person: bool) -> Result<(), String> {
         let invocation = self.session().invocation.clone();
         let opened = tokio::task::block_in_place(|| PlainSession::open_prepared(options, Some(prepared)));
         match opened {
@@ -9034,6 +9056,9 @@ impl App {
                 let mut previous_summary = None;
                 if let Some(mut previous) = self.session.take() {
                     let reason = hook_reason(ExitReason::UserExit);
+                    if by_person {
+                        previous.lift_turn_stop();
+                    }
                     previous.fire_session_end(reason);
                     if let Some(reporter) = self.ui.reporter.as_ref() {
                         if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -10882,6 +10907,8 @@ struct TerminationSignals {
     terminate: tokio::signal::unix::Signal,
     #[cfg(unix)]
     hangup: tokio::signal::unix::Signal,
+    /// One has come. A listener says it only once.
+    heard: bool,
 }
 
 impl TerminationSignals {
@@ -10891,7 +10918,7 @@ impl TerminationSignals {
             use tokio::signal::unix::{signal, SignalKind};
             let terminate = signal(SignalKind::terminate()).ok()?;
             let hangup = signal(SignalKind::hangup()).ok()?;
-            Some(Self { terminate, hangup })
+            Some(Self { terminate, hangup, heard: false })
         }
         #[cfg(not(unix))]
         {
@@ -10909,6 +10936,7 @@ impl TerminationSignals {
                     _ = signals.terminate.recv() => {}
                     _ = signals.hangup.recv() => {}
                 }
+                signals.heard = true;
                 // The turn and session hooks may still take time to finish, and
                 // the window ends the tab by force before that.
                 runtime::end_terminal_background_groups();
@@ -10920,6 +10948,11 @@ impl TerminationSignals {
 
     fn take_ready(signals: &mut Option<Self>) -> bool {
         futures_util::future::FutureExt::now_or_never(Self::delivered(signals)).is_some()
+    }
+
+    /// Whether one has come, now or before.
+    fn came(signals: &mut Option<Self>) -> bool {
+        Self::take_ready(signals) || signals.as_ref().is_some_and(|signals| signals.heard)
     }
 }
 
@@ -11159,6 +11192,7 @@ fn test_ui() -> Ui {
         usage: TokenUsage::default(),
         usage_known: false,
         exit: None,
+        person_left: false,
     }
 }
 

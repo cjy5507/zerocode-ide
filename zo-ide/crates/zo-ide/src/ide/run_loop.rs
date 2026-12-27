@@ -743,6 +743,7 @@ pub async fn run_frontend(
     // 유휴로 들어간다 — 배너 직후가 첫 마커 자리다.
     renderer.idle_marker();
     let mut last_interrupt: Option<Instant> = None;
+    let mut person_left = false;
     let reason = loop {
         if renderer.write_failed() {
             break ExitReason::OutputClosed;
@@ -770,6 +771,7 @@ pub async fn run_frontend(
                 }
                 let now = Instant::now();
                 if last_interrupt.is_some_and(|previous| now.duration_since(previous) <= DOUBLE_INTERRUPT_WINDOW) {
+                    person_left = true;
                     break ExitReason::UserExit;
                 }
                 last_interrupt = Some(now);
@@ -827,6 +829,7 @@ pub async fn run_frontend(
                             }
                             SlashOutcome::Exit => {
                                 drop(continue_reading);
+                                person_left = true;
                                 break ExitReason::UserExit;
                             }
                             SlashOutcome::Turn(prompt, effort) => {
@@ -913,6 +916,11 @@ pub async fn run_frontend(
         renderer.idle_marker();
     };
 
+    // As on the screen (`App::drive`): a person at a terminal leaves the
+    // conversation, not the turn they stopped.
+    if person_left && cancel_policy == CancelPolicy::InteractivePlain && !ctrl_c.terminated() {
+        session.lift_turn_stop();
+    }
     session.fire_session_end(reason.hook_reason());
     if let Some(reporter) = reporter.as_ref() {
         reporter

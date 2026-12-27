@@ -2,7 +2,7 @@ use super::*;
 use serde_json::{Value, json};
 use zerocode_core::conversation_control::{REQUEST_METHOD, RESULT_METHOD};
 
-async fn control(client: &mut Client, session: &str, action: Value) -> Value {
+pub(super) async fn control(client: &mut Client, session: &str, action: Value) -> Value {
     let started = Instant::now();
     let queued = client.call(REQUEST_METHOD, json!({"session":session,"action":action})).await.expect("queue control");
     let ticket = queued["ticket"].as_u64().expect("ticket");
