@@ -272,7 +272,7 @@ pub fn notification_header(task_id: &str, reach: TaskReach) -> String {
 pub(crate) fn started_line(task_id: &str, pid: u32, reach: TaskReach, files: &str) -> String {
     match reach {
         TaskReach::TaskTools => format!(
-            "Started background task {task_id} (pid {pid}). Poll output with TaskOutput(task_id), stop with TaskStop."
+            "Started background task {task_id} (pid {pid}). TaskOutput(task_id) reads its output, TaskStop ends it."
         ),
         TaskReach::Completion => format!(
             "Started background task {task_id} (pid {pid}). Its output comes back to you when it exits."
@@ -487,7 +487,7 @@ mod tests {
     fn the_start_and_the_notice_name_only_the_road_the_session_reaches() {
         assert_eq!(
             started_line("task-1", 4242, TaskReach::TaskTools, "FILES"),
-            "Started background task task-1 (pid 4242). Poll output with TaskOutput(task_id), stop with TaskStop."
+            "Started background task task-1 (pid 4242). TaskOutput(task_id) reads its output, TaskStop ends it."
         );
         let started = started_line("task-1", 4242, TaskReach::Completion, "FILES");
         assert!(started.starts_with("Started background task task-1 (pid 4242). "), "{started}");
