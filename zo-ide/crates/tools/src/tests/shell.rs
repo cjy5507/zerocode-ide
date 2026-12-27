@@ -314,6 +314,42 @@ fn repl_executes_python_code_in_a_persistent_kernel() {
     assert_eq!(output["value"], "124");
 }
 
+/// A helper runs under its parent's session id, and its cells in a kernel of
+/// its own: it sees none of its parent's variables and works in its own folder.
+#[test]
+fn a_helpers_cells_run_in_a_kernel_and_a_folder_of_their_own() {
+    let _env = env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let folders = ["repl-parent-cwd", "repl-helper-cwd"].map(temp_path);
+    let [parent, helper] = folders.each_ref().map(|folder| {
+        fs::create_dir_all(folder).expect("a folder");
+        ToolContext::new().with_cwd(folder.clone())
+    });
+    let helper = helper.with_plan_owner("repl-kernel-helper");
+    parent.set_session_id("repl-kernel-parent");
+    helper.set_session_id("repl-kernel-parent");
+    let cell = |context: &ToolContext, code: &str| {
+        let said = execute_tool(context, "REPL", &json!({"language": "python", "code": code})).expect("the cell runs");
+        serde_json::from_str::<serde_json::Value>(&said).expect("json")["value"].clone()
+    };
+
+    cell(&parent, "seen = 1");
+    let [parents, helpers] = [&parent, &helper].map(|context| {
+        let folder = cell(context, "import os; os.getcwd()");
+        (cell(context, "'seen' in globals()"), folder)
+    });
+    for scope in ["repl-kernel-parent", "repl-kernel-helper"] {
+        crate::repl_kernel::remove_kernel(scope);
+    }
+    for folder in folders {
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    assert_eq!((&parents.0, &helpers.0), (&json!("True"), &json!("False")));
+    assert_ne!(parents.1, helpers.1, "the helper's cell ran in its parent's folder");
+}
+
 #[test]
 fn given_empty_code_when_repl_then_rejects_with_error() {
     let result = run_tool("REPL", &json!({"language": "python", "code": "   "}));

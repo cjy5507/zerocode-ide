@@ -1210,9 +1210,10 @@ impl ToolContext {
             .clone()
     }
 
-    /// The session whose plan `TodoWrite` reads and writes: the helper's own
-    /// conversation when this context runs one ([`Self::with_plan_owner`]),
-    /// else the session it serves. `None` when it serves no session.
+    /// The session whose plan `TodoWrite` reads and writes, and whose kernel
+    /// `REPL` runs in: the helper's own conversation when this context runs one
+    /// ([`Self::with_plan_owner`]), else the session it serves. `None` when it
+    /// serves no session.
     #[must_use]
     pub fn plan_session_id(&self) -> Option<String> {
         self.plan_owner.clone().or_else(|| self.session_id())

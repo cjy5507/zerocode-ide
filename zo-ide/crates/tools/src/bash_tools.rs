@@ -225,17 +225,18 @@ pub(crate) fn dispatch_result(
         "REPL" => Some(
             maybe_enforce_permission_check(enforcer, name, input).and_then(|()| {
                 // REPL has no background mode, so it creates no task to session-stamp.
-                // The session id scopes the persistent Python kernel: concurrent
-                // sessions and sub-agents each get their own namespace. The
+                // The conversation that calls scopes the persistent Python kernel:
+                // concurrent sessions and sub-agents each get their own namespace
+                // and folder (a sub-agent's session id is its parent's). The
                 // bridge services kernel `zo.spawn`/`zo.result` calls by
                 // re-entering the tool dispatcher — same permission check,
                 // routing, caps, and manifest bookkeeping as a direct call.
-                let session_id = ctx.session_id();
+                let conversation = ctx.plan_session_id();
                 let bridge = super::misc_tools::dispatch::DispatchKernelBridge { ctx, enforcer };
                 from_value::<ReplInput>(input)
                     .and_then(|inp| {
                         ctx.mark_workspace_checkpoint_incomplete();
-                        run_repl(inp, cwd, session_id.as_deref(), Some(&bridge))
+                        run_repl(inp, cwd, conversation.as_deref(), Some(&bridge))
                     })
                     .map(ToolExecutionResult::from)
             }),
@@ -409,7 +410,7 @@ pub(crate) fn run_bash_output(
 pub(crate) fn run_repl(
     input: ReplInput,
     cwd: Option<&Path>,
-    session_id: Option<&str>,
+    conversation: Option<&str>,
     bridge: Option<&dyn super::repl_kernel::KernelBridge>,
 ) -> Result<String, ToolError> {
     if input.code.trim().is_empty() {
@@ -421,7 +422,7 @@ pub(crate) fn run_repl(
         )));
     }
     if is_python_language(&input.language) {
-        return run_persistent_python(&input, cwd, session_id, bridge);
+        return run_persistent_python(&input, cwd, conversation, bridge);
     }
     to_pretty_json(execute_repl(input, cwd)?)
 }
@@ -430,20 +431,20 @@ fn is_python_language(language: &str) -> bool {
     matches!(language.trim().to_ascii_lowercase().as_str(), "python" | "py")
 }
 
-/// Persistent-kernel path for Python. The kernel is scoped to the session id
-/// (or a process-wide scope when no session exists, e.g. bare headless
-/// dispatch) so state survives across calls without ever crossing sessions.
+/// Persistent-kernel path for Python. The kernel is scoped to the conversation
+/// (or a process-wide scope when there is none, e.g. bare headless dispatch) so
+/// state survives across calls without ever crossing conversations.
 fn run_persistent_python(
     input: &ReplInput,
     cwd: Option<&Path>,
-    session_id: Option<&str>,
+    conversation: Option<&str>,
     bridge: Option<&dyn super::repl_kernel::KernelBridge>,
 ) -> Result<String, ToolError> {
     let program = detect_first_command(&["python3", "python"])
         .ok_or_else(|| ToolError::Execution("python runtime not found".into()))?;
-    let scope = session_id.map_or_else(|| "process".to_string(), str::to_string);
+    let scope = conversation.unwrap_or("process");
     let output = super::repl_kernel::execute_persistent_python(
-        &scope,
+        scope,
         &input.code,
         program,
         cwd,
