@@ -321,6 +321,49 @@ final class SyntheticMouseClickDeliveryTests: XCTestCase {
         XCTAssertEqual(posted, [.move])
     }
 
+    /// A control may have become another one by the time the button goes up: what
+    /// stands there is asked in the last moment before each press, and a control
+    /// is held shortly. A picture is held for its game's next frame.
+    func testWhatAPressLandsOnIsAskedLastAndAControlIsHeldShortly() throws {
+        let target = SyntheticMouseClickDelivery.Recipient(ownerPID: 41, windowID: 101)
+        let pause = "\(SyntheticMouseClickDelivery.interEventPauseMicroseconds)", short = "\(SyntheticMouseClickDelivery.controlHoldMicroseconds)"
+        XCTAssertLessThan(SyntheticMouseClickDelivery.controlHoldMicroseconds, SyntheticMouseClickDelivery.interEventPauseMicroseconds)
+        for control in [true, false] {
+            var went: [String] = []
+            try SyntheticMouseClickDelivery.deliver(
+                clickCount: 2,
+                target: target,
+                currentObservation: { .focused(target) },
+                makeEvent: { $0 },
+                control: {
+                    went.append("asked")
+                    return control
+                },
+                post: { went.append("\($0)") },
+                pause: { went.append("\($0)") }
+            )
+            let press = { (index: Int) in ["asked", "buttonDown(pressIndex: \(index))", control ? short : pause, "buttonUp(pressIndex: \(index))", pause] }
+            XCTAssertEqual(went, ["move", pause] + press(1) + press(2), "\(control)")
+        }
+    }
+
+    /// One that has become the person's while the pointer went there is not pressed.
+    func testWhatIsThePersonsByThenIsNotPressed() {
+        struct Theirs: Error {}
+        let target = SyntheticMouseClickDelivery.Recipient(ownerPID: 41, windowID: 101)
+        var posted: [SyntheticMouseClickDelivery.Step] = []
+        XCTAssertThrowsError(try SyntheticMouseClickDelivery.deliver(
+            clickCount: 1,
+            target: target,
+            currentObservation: { .focused(target) },
+            makeEvent: { $0 },
+            control: { throw Theirs() },
+            post: { posted.append($0) },
+            pause: { _ in }
+        )) { XCTAssertTrue($0 is Theirs) }
+        XCTAssertEqual(posted, [.move])
+    }
+
     /// The helper posts through its one hand, where a stop ends the fence at
     /// once: the delivery stops there and posts nothing after the press — the
     /// stop itself let go of it.

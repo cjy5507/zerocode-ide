@@ -254,7 +254,7 @@ final class ReadingRefusalSourceTests: XCTestCase {
         for road in ["return pointed(point, in: snapshot)", "return pointed(try desktopPoint(params, \"x\", \"y\"))", "return pointed(try desktopPoint(params, \"toX\", \"toY\"), from: try desktopPoint(params, \"fromX\", \"fromY\"))"] {
             XCTAssertTrue(asked.contains(road), road)
         }
-        XCTAssertTrue(asked.contains("guard hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, from: start, window: window) else { return said }"), String(asked))
+        XCTAssertTrue(asked.contains("guard pictures, hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, from: start, window: window) else { return said }"), String(asked))
         let source = try helperSource(), picture = try XCTUnwrap(source.range(of: "private func pictureWords("))
         for step in ["guard screenCaptureTrusted(),", "linesPressed(at: point, from: start, in: lines,"] {
             XCTAssertTrue(source[picture.upperBound...].prefix(1_000).contains(step), step)
@@ -293,6 +293,22 @@ final class ReadingRefusalSourceTests: XCTestCase {
         let last = try XCTUnwrap(source.range(of: "private func requireBackgroundPress("))
         XCTAssertTrue(source[last.upperBound...].prefix(2_600).contains("try PressCertainty.requireWords(pressWords(item, shown: face.label), read: read, guards: RequestContext.current.guards)"))
         XCTAssertTrue(source.contains("context.guards = params[\"pressApproval\"] == nil ? confirmGuardWords(params[\"confirmGuard\"]) ?? [:] : nil"))
+    }
+
+    /// In front too: the window comes up and the pointer goes to its place
+    /// between the reading that asks about it and the press.
+    func testThePressInFrontReadsWhatItLandsOnInItsLastMomentToo() throws {
+        let source = try helperSource()
+        let click = try body(of: "private func click(params: [String: JSONValue], snapshot: Snapshot) throws -> [String: Any] {", in: source)
+        XCTAssertTrue(click.contains("if confirmKind(of: now, words: words) != nil { throw pressRefusal(.targetChanged) }"), String(click))
+        XCTAssertTrue(click.contains("performClickAction(record: record, mouseButton: button, beforePress: requireNoLastStep)"), String(click))
+        let pointer = click.components(separatedBy: "try Input.click(").dropFirst()
+        XCTAssertEqual(pointer.count, 2)
+        for one in pointer { XCTAssertTrue(one.prefix(260).contains("beforePress: requireNoLastStep"), one) }
+        let control = try XCTUnwrap(source.range(of: "let control = elementAtPoint(point, in: targetWindow.app.pid).map(controlSpeaks) == true\n"))
+        XCTAssertTrue(source[control.upperBound...].drop { $0 == " " }.hasPrefix("try beforePress()\n"), "asked last")
+        // A picture is read once: that takes far longer than the press.
+        XCTAssertTrue(click.contains("shortcut: { _ in nil }, pictures: false)"), String(click))
     }
 
     /// The question shows all a control says, so a yes behind the person is

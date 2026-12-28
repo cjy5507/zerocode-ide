@@ -2794,6 +2794,14 @@ final class Provider {
         if drive {
             try RequestContext.current.askThePersonIfFirst()
         }
+        // What it lands on is read once more as the press goes: its window comes
+        // up and the pointer goes there first. One that has become the person's
+        // last step by then is not pressed.
+        func requireNoLastStep() throws {
+            guard params["confirmed"]?.bool != true, let words = RequestContext.current.guards else { return }
+            let now = try confirmTarget(method: "click", params: params, snapshot: { snapshot }, shortcut: { _ in nil }, pictures: false)
+            if confirmKind(of: now, words: words) != nil { throw pressRefusal(.targetChanged) }
+        }
         // Why: agents expect a click into a target app to make the next
         // keyboard action safe, even when the click uses an AX action path.
         try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
@@ -2835,7 +2843,7 @@ final class Provider {
                 }
             } else if plain,
                button.hasAccessibilityAction,
-               let actionName = try performClickAction(record: record, mouseButton: button) {
+               let actionName = try performClickAction(record: record, mouseButton: button, beforePress: requireNoLastStep) {
                 return actionMetadata(path: "accessibility", actionName: actionName)
             }
             if let point = center(record.localFrame, in: snapshot.windowBounds) {
@@ -2847,7 +2855,8 @@ final class Provider {
                     button: button,
                     count: count,
                     modifiers: modifiers,
-                    targetWindow: snapshot
+                    targetWindow: snapshot,
+                    beforePress: requireNoLastStep
                 )
                 return actionMetadata(
                     path: "synthetic",
@@ -2866,7 +2875,8 @@ final class Provider {
             button: button,
             count: count,
             modifiers: modifiers,
-            targetWindow: snapshot
+            targetWindow: snapshot,
+            beforePress: requireNoLastStep
         )
         return actionMetadata(
             path: "synthetic",
@@ -3183,12 +3193,12 @@ final class Provider {
     /// What a click asks a control to do itself, first to last.
     fileprivate static let pressActions = ["AXPress", "AXConfirm", "AXOpen"]
 
-    private func performClickAction(record: ElementRecord, mouseButton: MouseButtonSelection) throws -> String? {
+    private func performClickAction(record: ElementRecord, mouseButton: MouseButtonSelection, beforePress: () throws -> Void) throws -> String? {
         if mouseButton == .right {
-            return try performActionChecked(record.element, "AXShowMenu") ? "AXShowMenu" : nil
+            return try performActionChecked(record.element, "AXShowMenu", beforeSend: beforePress) ? "AXShowMenu" : nil
         }
         for action in Self.pressActions {
-            if try performActionChecked(record.element, action) {
+            if try performActionChecked(record.element, action, beforeSend: beforePress) {
                 return action
             }
         }
@@ -7512,7 +7522,8 @@ private enum Input {
         button: MouseButtonSelection,
         count: Int,
         modifiers: [KeyModifier],
-        targetWindow: Snapshot
+        targetWindow: Snapshot,
+        beforePress: () throws -> Void
     ) throws {
         let flags = modifiers.reduce(into: CGEventFlags()) { result, modifier in
             result.insert(modifier.flag)
@@ -7539,6 +7550,11 @@ private enum Input {
                         kind = .buttonUp(button, clickState: clickState)
                     }
                     return HandEvent(kind, x: point.x, y: point.y, flags: flags.rawValue, route: .desktop, source: .session)
+                },
+                control: {
+                    let control = elementAtPoint(point, in: targetWindow.app.pid).map(controlSpeaks) == true
+                    try beforePress()
+                    return control
                 },
                 post: { try OperatorHandHost.post($0) },
                 pause: { try OperatorHandHost.sleep(nanoseconds: UInt64($0) * 1_000) }
@@ -11640,7 +11656,8 @@ extension Provider {
         return (ConfirmationTarget.secondaryActionLabels(action: action, label: faceLabel(item), defaultButton: sends), button)
     }
 
-    private func confirmTarget(method: String, params: [String: JSONValue], snapshot loadSnapshot: () throws -> Snapshot, shortcut: (Snapshot) throws -> ShortcutPress?) throws -> String? {
+    private func confirmTarget(method: String, params: [String: JSONValue], snapshot loadSnapshot: () throws -> Snapshot, shortcut: (Snapshot) throws -> ShortcutPress?,
+                               pictures: Bool = true) throws -> String? {
         // One plain left click is a control's own press, on nothing inside it,
         // and in a text field it only puts the cursor there.
         let plain = params["mouseButton"]?.string ?? "left" == "left" && params["clickCount"]?.number ?? 1 <= 1 && (params["modifiers"]?.string ?? "").isEmpty
@@ -11658,7 +11675,7 @@ extension Provider {
             let hit = elementAtPoint(point, in: snapshot?.app.pid)
             if hit.map(typesInto) == true { return nil }
             let said = hit.flatMap(faceLabelHit), window = snapshot?.windowId ?? RequestContext.current.ocrWindow?.id
-            guard hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, from: start, window: window) else { return said }
+            guard pictures, hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, from: start, window: window) else { return said }
             return [said, shown].compactMap { $0 }.joined(separator: "\n")
         }
         func label(_ record: ElementRecord?, in snapshot: Snapshot, at point: CGPoint? = nil) throws -> String? {
