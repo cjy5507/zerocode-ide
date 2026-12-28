@@ -13,7 +13,10 @@ an unavailable existing identity rather than silently replacing it.
 `sign-app-bundle.sh` signs everything in the app with hardened runtime. This
 identity has no Team ID, so the window and the Chromium helpers are signed with
 library validation off, or they could not load the Chromium framework. The
-window's own entitlements are `crates/zerocode-shell/app.entitlements.plist`.
+window carries a library constraint instead: beside the system's own libraries
+it loads that one framework, named by its hash. A library the window has to load
+from anywhere else must be added there. The window's own entitlements are
+`crates/zerocode-shell/app.entitlements.plist`.
 
 The window and the Computer Use helper also carry `ZeroCodeGrantGeneration` in
 their Info.plist, and their designated requirement asks for that generation or a
