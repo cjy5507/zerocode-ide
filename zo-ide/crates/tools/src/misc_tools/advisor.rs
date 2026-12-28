@@ -1004,20 +1004,12 @@ mod tests {
     /// same effort.
     #[test]
     fn advice_is_asked_at_one_effort_however_long_the_conversation() {
-        use crate::tests::Var;
         let env = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _quota = crate::tests::isolated_quota();
         let home = crate::tests::ConfigHome::empty(&env);
         // The login is an API key, so the request carries no bearer.
         let (base_url, _asked) = provider_that_takes("");
-        let _isolated = [
-            Var::set(&env, "HOME", home.path()),
-            Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
-            Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
-            Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
-            Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
-            Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
-        ];
+        let _login = crate::tests::signed_in_with_a_key(&env, &home, &base_url);
         let effort_for = |ask: String| {
             let transcript = home.path().join("advice.session.jsonl");
             let mut session = Session::new();
