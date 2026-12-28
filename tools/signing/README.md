@@ -35,11 +35,12 @@ Developer ID signing and notarization for distribution are outside this local si
 
 The helper answers one caller: `dev.zerocode.app`, signed with the certificate
 the helper itself is signed with and run with hardened runtime
-(`CallerGate.swift`). There is no switch to widen this, so a program built here
-is signed before it talks to the helper:
+(`CallerGate.swift`), over a connection it opened itself. There is no switch to
+widen this, so a program built here is signed before it talks to the helper:
 
 - `just shell` signs the window it starts (`sign-as-window.sh --run`).
-- A test binary: `bash tools/signing/sign-as-window.sh target/debug/deps/zerocode_shell-…`.
+- A test binary: sign a copy (`cp target/debug/deps/zerocode_shell-… bench && bash tools/signing/sign-as-window.sh bench`)
+  and run that. Tests of the crate read the binary itself as the linker signed it.
 - The bundle `just package-macos` leaves is unsigned: `sign-app-bundle.sh` signs it.
 
 A helper signed ad-hoc has no certificate to hold a caller to, and answers nobody.

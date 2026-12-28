@@ -203,8 +203,8 @@ def main():
                                        pathlib.Path(__file__).with_name(name + '.swift'),
                                        'dev.zerocode.bench.background-input',
                                        [pathlib.Path(__file__).with_name('BackgroundPointerObserver.swift')])
-    sign_as_window(arguments.test_bin)
-    run(folder, arguments.test_bin.resolve(), arguments.helper.resolve(), arguments.observation_only,
+    test_bin = pathlib.Path(sign_as_window(arguments.test_bin.resolve()))
+    run(folder, test_bin, arguments.helper.resolve(), arguments.observation_only,
         arguments.input_only, arguments.concurrent_input, arguments.show_windows)
     return 0
 

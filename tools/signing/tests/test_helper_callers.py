@@ -7,6 +7,7 @@ import os
 import pathlib
 import plistlib
 import shutil
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -18,9 +19,11 @@ WINDOW = 'dev.zerocode.app'
 HELPER = 'dev.zerocode.app.computer-use'
 ADHOC = '-'
 
-# Asks the gate about every caller, as the helper's `handleConnection` does.
+# Asks the gate about every caller, as the helper's `handleConnection` does. The
+# gate is made when a line comes on stdin.
 LISTENER = '''
 import Darwin
+_ = readLine()
 let callers = CallerGate()
 let listening = socket(AF_UNIX, SOCK_STREAM, 0)
 var address = sockaddr_un()
@@ -41,8 +44,12 @@ while true {
 }
 '''
 
-# Connects when a line comes on stdin, and stays until the listener hangs up.
+# Says that it runs, connects when a line comes on stdin, and stays until the
+# listener hangs up. The connection is close-on-exec like each of the window's,
+# except when a second program is named: this one becomes that program, with the
+# connection open in it.
 CALLER = '''
+#include <fcntl.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -50,10 +57,14 @@ CALLER = '''
 int main(int argc, char **argv) {
   char line;
   struct sockaddr_un to = {.sun_family = AF_UNIX};
+  if (argc < 2) return pause();
   strlcpy(to.sun_path, argv[1], sizeof to.sun_path);
+  write(1, "up\n", 3);
   read(0, &line, 1);
   int s = socket(AF_UNIX, SOCK_STREAM, 0);
+  fcntl(argc < 3 ? s : 1, F_SETFD, FD_CLOEXEC);
   if (connect(s, (struct sockaddr *)&to, sizeof to)) return 1;
+  if (argc > 2) return execl(argv[2], argv[2], (char *)0);
   return (int)read(s, &line, 1);
 }
 '''
@@ -108,23 +119,28 @@ class HelperCallers(unittest.TestCase):
         shutil.copy(self.root / ('listener' if name == 'helper' else 'caller'), path)
         return self.sign(path, identity, identifier, **more) if identity else path
 
-    def helper(self, identity):
+    def helper(self, identity, before_its_gate=lambda path: None, **more):
         """A listener signed as the helper; answers whether a started caller was let in."""
-        path = self.copy('helper', identity, HELPER)
+        path = self.copy('helper', identity, HELPER, **more)
         self.socket = path.parent / 's'
-        listener = subprocess.Popen([path, self.socket], stdout=subprocess.PIPE, text=True)
-        self.addCleanup(listener.stdout.close)
-        self.addCleanup(listener.wait)
+        self.listener = listener = subprocess.Popen([path, self.socket], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(listener.communicate)
         self.addCleanup(listener.kill)
+        before_its_gate(path)
+        print(file=listener.stdin, flush=True)
         self.assertEqual(listener.stdout.readline().strip(), 'listening')
 
         def says(caller):
             caller.communicate(b'\n', timeout=20)
+            self.assertEqual(caller.returncode, 0, 'it was connected until the listener hung up')
             return listener.stdout.readline().strip()
         return says
 
-    def start(self, path):
-        return subprocess.Popen([path, self.socket], stdin=subprocess.PIPE)
+    def start(self, *program):
+        """A caller that runs and has not connected yet."""
+        caller = subprocess.Popen([program[0], self.socket, *program[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.assertEqual(caller.stdout.readline(), b'up\n')
+        return caller
 
     def test_only_the_window_with_the_helpers_own_certificate_is_let_in(self):
         says = self.helper(self.ours)
@@ -138,6 +154,34 @@ class HelperCallers(unittest.TestCase):
                 ('the window again', self.copy('window', self.ours, WINDOW), 'in')]:
             with self.subTest(who):
                 self.assertEqual(says(self.start(caller)), want)
+
+    def test_a_connection_the_window_did_not_open_is_not_let_in(self):
+        self.helper(self.ours)
+        window = self.copy('window', self.ours, WINDOW)
+        # The helper looks once the caller has become the window: its stdout closes then.
+        self.listener.send_signal(signal.SIGSTOP)
+        caller = self.start(self.copy('zerocode-shell'), window)
+        self.addCleanup(caller.communicate)
+        self.addCleanup(caller.kill)
+        caller.stdin.write(b'\n')
+        caller.stdin.flush()
+        self.assertEqual(caller.stdout.read(), b'')
+        self.assertIsNone(caller.poll(), 'it is the window now')
+        self.listener.send_signal(signal.SIGCONT)
+        self.assertEqual(self.listener.stdout.readline().strip(), 'out')
+
+    def test_the_helpers_certificate_is_that_of_the_code_that_runs(self):
+        # The same code twice, down to the requirement sealed with it: only the certificate differs.
+        sealed = ('--options', 'runtime', '--requirements', f'=designated => identifier "{HELPER}" and certificate leaf = H"{self.ours}"')
+        def code(path):
+            return [line for line in subprocess.run(['codesign', '-dvvv', path], capture_output=True, text=True).stderr.splitlines()
+                    if line.startswith('CDHash=')]
+        def exchanged(path):
+            other = self.copy('helper', self.another, HELPER, options=sealed)
+            self.assertEqual(code(other), code(path))
+            os.replace(other, path)
+        says = self.helper(self.ours, exchanged, options=sealed)
+        self.assertEqual(says(self.start(self.copy('zerocode-shell', self.another, WINDOW))), 'out')
 
     def test_a_helper_with_no_certificate_answers_nobody(self):
         says = self.helper(ADHOC)
