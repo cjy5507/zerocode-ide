@@ -17,6 +17,18 @@ Use `ZEROCODE_SIGNING_KEYCHAIN` to select an isolated keychain for testing.
 
 Developer ID signing and notarization for distribution are outside this local signing flow.
 
+## Whom the helper answers
+
+The helper answers one caller: `dev.zerocode.app`, signed with the certificate
+the helper itself is signed with (`CallerGate.swift`). There is no switch to
+widen this, so a program built here is signed before it talks to the helper:
+
+- `just shell` signs the window it starts (`sign-as-window.sh --run`).
+- A test binary: `bash tools/signing/sign-as-window.sh target/debug/deps/zerocode_shell-…`.
+- The bundle `just package-macos` leaves is unsigned: `sign-app-bundle.sh` signs it.
+
+A helper signed ad-hoc has no certificate to hold a caller to, and answers nobody.
+
 ## Login Keychain after an update
 
 The local certificate keeps the designated requirement stable, not the login

@@ -1197,6 +1197,11 @@ HOME_ENV = "ZO_CONFIG_HOME"
 SHIM = "zerocode-computer"
 
 
+def sign_as_window(binary):
+    """The Computer Use helper answers a program signed as the window, and no other."""
+    subprocess.run(["bash", str(HERE.parent / "signing" / "sign-as-window.sh"), str(binary)], check=True)
+
+
 def write_atomic(path, value):
     partial = path.with_suffix(path.suffix + ".partial")
     partial.write_text(json.dumps(value, indent=2) + "\n")
@@ -1625,6 +1630,7 @@ def main(argv=None):
                                                                  "l1": args.l1}
                 import cover_scenes
                 scene = None if args.cover_seed is None else cover_scenes.draw(args.cover_seed, values)
+                sign_as_window(args.driver)
                 result = desk.run(args.seed, args.driver, helper_app, rules=args.rules, autopilot=autopilot,
                                   cover=scene, cover_mode=args.cover_mode, pointer_ms=args.pointer_ms,
                                   kind=args.kind)

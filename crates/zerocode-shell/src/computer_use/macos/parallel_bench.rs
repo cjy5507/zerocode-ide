@@ -11,6 +11,9 @@
 //! cargo test -p zerocode-shell --bin zerocode-shell parallel_bench -- --ignored --nocapture
 //! ```
 //!
+//! Sign the test binary as the window first (`tools/signing/README.md`): a helper
+//! answers nothing else.
+//!
 //! The two helpers are measured turn about in one run, so the numbers compare the
 //! helpers and not the machine at two moments.
 

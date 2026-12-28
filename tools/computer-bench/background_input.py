@@ -12,7 +12,7 @@ import subprocess
 import time
 
 import fixture_support
-from fixture_reflex import write_atomic
+from fixture_reflex import sign_as_window, write_atomic
 
 CONCURRENT_READY_SECONDS = 20
 
@@ -203,6 +203,7 @@ def main():
                                        pathlib.Path(__file__).with_name(name + '.swift'),
                                        'dev.zerocode.bench.background-input',
                                        [pathlib.Path(__file__).with_name('BackgroundPointerObserver.swift')])
+    sign_as_window(arguments.test_bin)
     run(folder, arguments.test_bin.resolve(), arguments.helper.resolve(), arguments.observation_only,
         arguments.input_only, arguments.concurrent_input, arguments.show_windows)
     return 0

@@ -70,12 +70,34 @@ class Signing(unittest.TestCase):
                 result = subprocess.run(['bash', str(SIGNING / 'sign-computer-use.sh'), str(app)], env=self.env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = self.log.read_text()
+                self.assertIn('--options runtime ', calls)
                 if available:
                     self.assertIn(f'certificate leaf = H"{FINGERPRINT}"', calls)
                     self.assertNotIn('--deep', calls)
                 else:
                     self.assertIn('--sign -', calls)
                     self.assertIn('identity=adhoc', result.stderr)
+
+    def test_a_window_built_here_is_signed_as_the_window_and_run_starts_it_even_unsigned(self):
+        program = self.root / 'a window'
+        program.write_text('#!/bin/bash\nprintf "%s\\n" "started $*" >> "$SIGNING_TEST_LOG"\n')
+        program.chmod(0o755)
+        self.stub('codesign', 'exit 0\n')
+        signed = f'--force --sign {FINGERPRINT} --timestamp=none --identifier dev.zerocode.app {program}'
+        for available, flags, want, said in [
+                (True, [], 0, [signed]),
+                (True, ['--run'], 0, [signed, 'started one two three']),
+                (False, [], 1, []),
+                (False, ['--run'], 0, ['started one two three'])]:
+            with self.subTest(available=available, flags=flags):
+                self.log.unlink(missing_ok=True)
+                self.stub('security', f'echo \'1) {FINGERPRINT} "ZeroCode Local Signing"\'\n' if available else 'exit 1\n')
+                result = subprocess.run(['bash', str(SIGNING / 'sign-as-window.sh'), *flags, str(program), 'one', 'two three'],
+                                        env=dict(self.env, CI='true'), capture_output=True, text=True)
+                self.assertEqual(result.returncode, want, result.stderr)
+                calls = [line for line in self.log.read_text().splitlines() if not line.startswith('find-identity')]
+                self.assertEqual(calls, said)
+                self.assertEqual('Computer Use will not answer' in result.stderr, not available and bool(flags))
 
     def test_stage_zo_signs_under_a_developer_id_before_tauri_seals_the_app(self):
         # tauri copies bundle.resources as data and signs only the code it

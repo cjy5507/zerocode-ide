@@ -1,0 +1,177 @@
+"""The Computer Use helper answers one caller: the window, signed with the
+helper's own certificate. Held on the helper's own gate (CallerGate.swift) with
+real signatures over a real socket: two throwaway identities, which this Mac
+trusts no more than another Mac trusts ours, in a keychain and a keychain list
+of the test's own."""
+import os
+import pathlib
+import plistlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+GATE = ROOT / ('crates/zerocode-shell/native/computer-use-macos/Sources/'
+               'ZeroCodeComputerUseMacOSCore/CallerGate.swift')
+WINDOW = 'dev.zerocode.app'
+HELPER = 'dev.zerocode.app.computer-use'
+ADHOC = '-'
+
+# Asks the gate about every caller, as the helper's `handleConnection` does.
+LISTENER = '''
+import Darwin
+let callers = CallerGate()
+let listening = socket(AF_UNIX, SOCK_STREAM, 0)
+var address = sockaddr_un()
+address.sun_family = sa_family_t(AF_UNIX)
+_ = withUnsafeMutableBytes(of: &address.sun_path) {
+    strlcpy($0.baseAddress!.assumingMemoryBound(to: CChar.self), CommandLine.arguments[1], $0.count)
+}
+let bound = withUnsafePointer(to: &address) {
+    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listening, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+}
+guard bound == 0, listen(listening, 8) == 0 else { exit(1) }
+setvbuf(stdout, nil, _IOLBF, 0)
+print("listening")
+while true {
+    let caller = accept(listening, nil, nil)
+    print(callers.admits(caller) ? "in" : "out")
+    close(caller)
+}
+'''
+
+# Connects when a line comes on stdin, and stays until the listener hangs up.
+CALLER = '''
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  char line;
+  struct sockaddr_un to = {.sun_family = AF_UNIX};
+  strlcpy(to.sun_path, argv[1], sizeof to.sun_path);
+  read(0, &line, 1);
+  int s = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (connect(s, (struct sockaddr *)&to, sizeof to)) return 1;
+  return (int)read(s, &line, 1);
+}
+'''
+
+
+def run(*argv, **more):
+    return subprocess.run([str(a) for a in argv], check=True, capture_output=True, text=True, timeout=120, **more)
+
+
+class HelperCallers(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = pathlib.Path(tempfile.mkdtemp())
+        cls.addClassCleanup(shutil.rmtree, cls.root, ignore_errors=True)
+        # `security` and `codesign` read their keychain list from this home.
+        (cls.root / 'home/Library/Preferences').mkdir(parents=True)
+        cls.env = dict(os.environ, HOME=str(cls.root / 'home'), CFFIXED_USER_HOME=str(cls.root / 'home'))
+        lists = run('security', 'list-keychains').stdout
+        cls.keychain = cls.root / 'callers.keychain-db'
+        run('security', 'create-keychain', '-p', 'test', cls.keychain, env=cls.env)
+        run('security', 'unlock-keychain', '-p', 'test', cls.keychain, env=cls.env)
+        run('security', 'list-keychains', '-d', 'user', '-s', cls.keychain, env=cls.env)
+        cls.ours, cls.another = cls.identity('ours'), cls.identity('another')
+        run('security', 'set-key-partition-list', '-S', 'apple-tool:,apple:', '-s', '-k', 'test', cls.keychain, env=cls.env)
+        assert run('security', 'list-keychains').stdout == lists, "the person's keychain list was changed"
+        (cls.root / 'main.swift').write_text(LISTENER)
+        (cls.root / 'caller.c').write_text(CALLER)
+        run('xcrun', 'swiftc', '-swift-version', '6', '-o', cls.root / 'listener', GATE, cls.root / 'main.swift')
+        run('xcrun', 'clang', '-o', cls.root / 'caller', cls.root / 'caller.c')
+
+    @classmethod
+    def identity(cls, name):
+        """A self-signed code signing certificate: its SHA-1, which `codesign --sign` takes."""
+        conf, key, cert, both = (cls.root / f'{name}.{end}' for end in ('cnf', 'key', 'crt', 'p12'))
+        conf.write_text(f'[req]\ndistinguished_name=subject\nx509_extensions=signing\nprompt=no\n[subject]\nCN={name}\n'
+                        '[signing]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\n'
+                        'extendedKeyUsage=critical,codeSigning\n')
+        openssl = '/usr/bin/openssl'  # its PKCS#12 is the one `security import` reads
+        run(openssl, 'req', '-new', '-newkey', 'rsa:2048', '-nodes', '-x509', '-sha256', '-days', '2',
+            '-config', conf, '-keyout', key, '-out', cert)
+        run(openssl, 'pkcs12', '-export', '-inkey', key, '-in', cert, '-name', name, '-passout', 'pass:x', '-out', both)
+        run('security', 'import', both, '-k', cls.keychain, '-P', 'x', '-T', '/usr/bin/codesign', env=cls.env)
+        said = run(openssl, 'x509', '-in', cert, '-noout', '-fingerprint', '-sha1').stdout
+        return said.strip().split('=')[1].replace(':', '')
+
+    def sign(self, path, identity, identifier):
+        run('codesign', '--force', '--sign', identity, '--timestamp=none', '--identifier', identifier, path, env=self.env)
+        return path
+
+    def copy(self, name, identity=None, identifier=None):
+        path = pathlib.Path(tempfile.mkdtemp(dir=self.root)) / name
+        shutil.copy(self.root / ('listener' if name == 'helper' else 'caller'), path)
+        return self.sign(path, identity, identifier) if identity else path
+
+    def helper(self, identity):
+        """A listener signed as the helper; answers whether a started caller was let in."""
+        path = self.copy('helper', identity, HELPER)
+        self.socket = path.parent / 's'
+        listener = subprocess.Popen([path, self.socket], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(listener.stdout.close)
+        self.addCleanup(listener.wait)
+        self.addCleanup(listener.kill)
+        self.assertEqual(listener.stdout.readline().strip(), 'listening')
+
+        def says(caller):
+            caller.communicate(b'\n', timeout=20)
+            return listener.stdout.readline().strip()
+        return says
+
+    def start(self, path):
+        return subprocess.Popen([path, self.socket], stdin=subprocess.PIPE)
+
+    def test_only_the_window_with_the_helpers_own_certificate_is_let_in(self):
+        says = self.helper(self.ours)
+        for who, caller, want in [
+                ('the window', self.copy('window', self.ours, WINDOW), 'in'),
+                ('the name with another certificate', self.copy('zerocode-shell', self.another, WINDOW), 'out'),
+                ('the name with no certificate', self.copy('zerocode-shell', ADHOC, WINDOW), 'out'),
+                ('the certificate under another name', self.copy('zerocode-shell', self.ours, 'zo'), 'out'),
+                ('a program as the linker left it', self.copy('zerocode-shell'), 'out'),
+                ('the window again', self.copy('window', self.ours, WINDOW), 'in')]:
+            with self.subTest(who):
+                self.assertEqual(says(self.start(caller)), want)
+
+    def test_a_helper_with_no_certificate_answers_nobody(self):
+        says = self.helper(ADHOC)
+        self.assertEqual(says(self.start(self.copy('window', self.ours, WINDOW))), 'out')
+        self.assertEqual(says(self.start(self.copy('window', ADHOC, WINDOW))), 'out')
+
+    def test_a_window_updated_while_it_runs_is_still_let_in(self):
+        # An update renames the running app to `.old` and the next one deletes
+        # that; the engine's copy keeps a second name of the executable
+        # (code_sign_clone.rs), by which macOS still finds what runs.
+        says = self.helper(self.ours)
+        folder = pathlib.Path(tempfile.mkdtemp(dir=self.root))
+        installed, old, kept = folder / 'Z.app', folder / 'Z.app.old', folder / 'kept.app.bundle'
+
+        def install(version):
+            staged = folder / 'new.app'
+            (staged / 'Contents/MacOS').mkdir(parents=True)
+            (staged / 'Contents/Info.plist').write_bytes(plistlib.dumps(
+                {'CFBundleIdentifier': WINDOW, 'CFBundleExecutable': 'window', 'CFBundleVersion': version}))
+            shutil.copy(self.root / 'caller', staged / 'Contents/MacOS/window')
+            self.sign(staged, self.ours, WINDOW)
+            shutil.rmtree(old, ignore_errors=True)
+            if installed.exists():
+                installed.rename(old)
+            staged.rename(installed)
+        install('1')
+        shutil.copytree(installed, kept)
+        (kept / 'Contents/MacOS/window').unlink()
+        os.link(installed / 'Contents/MacOS/window', kept / 'Contents/MacOS/window')
+        windows = [self.start(installed / 'Contents/MacOS/window') for _ in range(2)]
+        install('2')
+        self.assertEqual(says(windows[0]), 'in', 'updated once')
+        install('3')
+        self.assertEqual(says(windows[1]), 'in', 'updated twice')
+
+
+if __name__ == '__main__':
+    unittest.main()

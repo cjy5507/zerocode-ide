@@ -1,5 +1,6 @@
 import ZeroCodeComputerUseMacOSCore
 import XCTest
+@testable import ZeroCodeComputerUseMacOS
 
 final class AgentSessionOwnershipTests: XCTestCase {
     func testUnclaimedDisconnectDoesNotTerminateAgent() {
@@ -96,6 +97,17 @@ final class AgentSessionOwnershipTests: XCTestCase {
             requestToken: "expected",
             authorizedPeer: true
         ))
+    }
+
+    /// Nothing the person grants in macOS lets a strange window in, so it does not hear
+    /// `permission_denied`: the window answers that one with its permission card.
+    func testAWindowThatIsNotLetInHearsToRestart() throws {
+        let request = Request(id: 1, method: "handshake", params: nil, token: "expected")
+        let answer = handleRequest(provider: Provider(), lanes: LaneLocks(), request: request,
+                                   expectedToken: "expected", authorizedPeer: false) as? [String: Any]
+        let refused = try XCTUnwrap(answer?["error"] as? [String: String])
+        XCTAssertEqual(refused["code"], "provider_incompatible")
+        XCTAssertTrue(try XCTUnwrap(refused["message"]).hasSuffix("restart ZeroCode"))
     }
 }
 
