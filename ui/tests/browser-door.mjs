@@ -3640,7 +3640,7 @@ const SHOP = `<!doctype html><title>shop</title>
   <section><h3>Red kettle</h3><p>Boils two litres</p><button id="red">Add to cart</button></section>
   <section><p>Sign in</p><button id="in">Sign <b>in</b></button><button id="wipe">Delete forever</button><button id="pay">Pay now</button></section>
   <section><a id="flood" href="https://news.example/1"><img alt="Flood warning" width="20" height="20"></a><a href="https://news.example/1">Flood warning</a>
-    <label id="agree"><input id="box" type="checkbox">I agree</label><button id="reply"></button></section>
+    <label id="agree"><input id="box" type="checkbox">I agree</label><button id="reply"></button><button id="tied">Phone&nbsp;15&nbsp;Pro</button></section>
   <div style="height:3000px"></div><button id="far">Contact us</button>
   <script>
     document.getElementById("reply").textContent = "답글".normalize("NFD");
@@ -3653,8 +3653,8 @@ await test("a_press_by_words_presses_the_one_control_they_name_wherever_the_page
   try {
     const press = (words, more = {}) => evalJson(shop, twin.namedScript({ words, ...more }));
     const heard = () => shop.evaluate(() => window.heard.splice(0).join());
-    // Below the fold, spaced and cased otherwise, split by an element, composed otherwise: the control, not the same words beside it.
-    for (const [words, id, others] of [["Contact us", "far", 0], ["  SIGN   in ", "in", 1], ["답글", "reply", 0], ["Flood warning", "flood", 0]]) {
+    // Below the fold, spaced and cased otherwise, split by an element, composed otherwise, tied by no-break spaces: the control, not the same words beside it.
+    for (const [words, id, others] of [["Contact us", "far", 0], ["  SIGN   in ", "in", 1], ["답글", "reply", 0], ["Phone 15 Pro", "tied", 0], ["Flood warning", "flood", 0]]) {
       const answer = await press(words);
       assert(answer.ok && answer.value.control === true && answer.value.others === others, `「${words}」 was not pressed as a control`, answer);
       const went = await heard();
