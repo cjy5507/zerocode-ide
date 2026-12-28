@@ -2797,9 +2797,9 @@ final class Provider {
         // What it lands on is read once more as the press goes: its window comes
         // up and the pointer goes there first. One that has become the person's
         // last step by then is not pressed.
-        func requireNoLastStep() throws {
+        func requireNoLastStep(at place: CGPoint? = nil) throws {
             guard params["confirmed"]?.bool != true, let words = RequestContext.current.guards else { return }
-            let now = try confirmTarget(method: "click", params: params, snapshot: { snapshot }, shortcut: { _ in nil }, pictures: false)
+            let now = try confirmTarget(method: "click", params: params, snapshot: { snapshot }, shortcut: { _ in nil }, pictures: false, place: place)
             if confirmKind(of: now, words: words) != nil { throw pressRefusal(.targetChanged) }
             // A stop may have come while it was read, or the person's own hands.
             // Those are asked about only while nothing was sent: after our own
@@ -2848,7 +2848,7 @@ final class Provider {
                 }
             } else if plain,
                button.hasAccessibilityAction,
-               let actionName = try performClickAction(record: record, mouseButton: button, beforePress: requireNoLastStep) {
+               let actionName = try performClickAction(record: record, mouseButton: button, beforePress: { try requireNoLastStep() }) {
                 return actionMetadata(path: "accessibility", actionName: actionName)
             }
             if let point = center(record.localFrame, in: snapshot.windowBounds) {
@@ -2861,7 +2861,7 @@ final class Provider {
                     count: count,
                     modifiers: modifiers,
                     targetWindow: snapshot,
-                    beforePress: requireNoLastStep
+                    beforePress: { try requireNoLastStep(at: point) }
                 )
                 return actionMetadata(
                     path: "synthetic",
@@ -2881,7 +2881,7 @@ final class Provider {
             count: count,
             modifiers: modifiers,
             targetWindow: snapshot,
-            beforePress: requireNoLastStep
+            beforePress: { try requireNoLastStep() }
         )
         return actionMetadata(
             path: "synthetic",
@@ -11600,7 +11600,7 @@ extension Provider {
     }
 
     private func confirmTarget(method: String, params: [String: JSONValue], snapshot loadSnapshot: () throws -> Snapshot, shortcut: (Snapshot) throws -> ShortcutPress?,
-                               pictures: Bool = true) throws -> String? {
+                               pictures: Bool = true, place: CGPoint? = nil) throws -> String? {
         // One plain left click is a control's own press, on nothing inside it,
         // and in a text field it only puts the cursor there.
         let plain = params["mouseButton"]?.string ?? "left" == "left" && params["clickCount"]?.number ?? 1 <= 1 && (params["modifiers"]?.string ?? "").isEmpty
@@ -11636,7 +11636,10 @@ extension Provider {
                 try checkedPress(record.element, label: text, in: snapshot)
                 return typesInto(record.element) ? nil : words(record.element, shown: text)
             }
-            return record.flatMap { typesInto($0.element) ? nil : words($0.element, shown: faceLabel($0.element)) }
+            let named = record.flatMap { typesInto($0.element) ? nil : words($0.element, shown: faceLabel($0.element)) }
+            // The pointer presses what stands at its place, whatever was named.
+            guard let place, let there = pointed(place, in: snapshot) else { return named }
+            return [named, there].compactMap { $0 }.joined(separator: "\n")
         }
         switch method {
         case "performSecondaryAction":

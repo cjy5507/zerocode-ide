@@ -243,7 +243,7 @@ final class ReadingRefusalSourceTests: XCTestCase {
         let asked = try confirming()
         XCTAssertTrue(asked.contains("let plain = params[\"mouseButton\"]?.string ?? \"left\" == \"left\" && params[\"clickCount\"]?.number ?? 1 <= 1 && (params[\"modifiers\"]?.string ?? \"\").isEmpty"), String(asked))
         XCTAssertTrue(asked.contains("try checkedPress(record.element, label: text, in: snapshot)\n                return typesInto(record.element) ? nil : words(record.element, shown: text)"), String(asked))
-        XCTAssertTrue(asked.contains("return record.flatMap { typesInto($0.element) ? nil : words($0.element, shown: faceLabel($0.element)) }"), String(asked))
+        XCTAssertTrue(asked.contains("let named = record.flatMap { typesInto($0.element) ? nil : words($0.element, shown: faceLabel($0.element)) }"), String(asked))
     }
 
     /// A press at a point where accessibility names no control - a mirrored
@@ -305,14 +305,16 @@ final class ReadingRefusalSourceTests: XCTestCase {
         let last = try XCTUnwrap(click.range(of: "if confirmKind(of: now, words: words) != nil { throw pressRefusal(.targetChanged) }"), String(click))
         let after = click[last.upperBound...].components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("//") }
         XCTAssertEqual(Array(after.prefix(2)), ["try OperatorHandHost.sleep(nanoseconds: 0)", "try RequestContext.current.askThePersonIfFirst()"])
-        XCTAssertTrue(click.contains("performClickAction(record: record, mouseButton: button, beforePress: requireNoLastStep)"), String(click))
+        XCTAssertTrue(click.contains("performClickAction(record: record, mouseButton: button, beforePress: { try requireNoLastStep() })"), String(click))
+        // The pointer presses what stands at its place, whatever was named.
         let pointer = click.components(separatedBy: "try Input.click(").dropFirst()
         XCTAssertEqual(pointer.count, 2)
-        for one in pointer { XCTAssertTrue(one.prefix(260).contains("beforePress: requireNoLastStep"), one) }
+        for (one, asked) in zip(pointer, ["requireNoLastStep(at: point)", "requireNoLastStep()"]) { XCTAssertTrue(one.prefix(280).contains("beforePress: { try \(asked) }"), one) }
+        XCTAssertTrue(source.contains("guard let place, let there = pointed(place, in: snapshot) else { return named }"))
         let control = try XCTUnwrap(source.range(of: "let control = elementAtPoint(point, in: targetWindow.app.pid).map(controlSpeaks) == true\n"))
         XCTAssertTrue(source[control.upperBound...].drop { $0 == " " }.hasPrefix("try beforePress()\n"), "asked last")
         // A picture is read once: that takes far longer than the press.
-        XCTAssertTrue(click.contains("shortcut: { _ in nil }, pictures: false)"), String(click))
+        XCTAssertTrue(click.contains("shortcut: { _ in nil }, pictures: false, place: place)"), String(click))
     }
 
     /// The question shows all a control says, so a yes behind the person is
