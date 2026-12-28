@@ -2801,6 +2801,11 @@ final class Provider {
             guard params["confirmed"]?.bool != true, let words = RequestContext.current.guards else { return }
             let now = try confirmTarget(method: "click", params: params, snapshot: { snapshot }, shortcut: { _ in nil }, pictures: false)
             if confirmKind(of: now, words: words) != nil { throw pressRefusal(.targetChanged) }
+            // A stop may have come while it was read, or the person's own hands.
+            // Those are asked about only while nothing was sent: after our own
+            // pointer move the answer may take that for theirs.
+            try OperatorHandHost.sleep(nanoseconds: 0)
+            try RequestContext.current.askThePersonIfFirst()
         }
         // Why: agents expect a click into a target app to make the next
         // keyboard action safe, even when the click uses an AX action path.

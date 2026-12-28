@@ -322,9 +322,10 @@ final class SyntheticMouseClickDeliveryTests: XCTestCase {
     }
 
     /// A control may have become another one by the time the button goes up: what
-    /// stands there is asked in the last moment before each press, and a control
-    /// is held shortly. A picture is held for its game's next frame.
-    func testWhatAPressLandsOnIsAskedLastAndAControlIsHeldShortly() throws {
+    /// stands there is asked once the pointer is there, and a control is held
+    /// shortly. A picture is held for its game's next frame. Asking takes time, in
+    /// which another window may come over it: that is looked at last before each press.
+    func testWhatAPressLandsOnIsAskedBeforeItsWindowAndAControlIsHeldShortly() throws {
         let target = SyntheticMouseClickDelivery.Recipient(ownerPID: 41, windowID: 101)
         let pause = "\(SyntheticMouseClickDelivery.interEventPauseMicroseconds)", short = "\(SyntheticMouseClickDelivery.controlHoldMicroseconds)"
         XCTAssertLessThan(SyntheticMouseClickDelivery.controlHoldMicroseconds, SyntheticMouseClickDelivery.interEventPauseMicroseconds)
@@ -333,7 +334,10 @@ final class SyntheticMouseClickDeliveryTests: XCTestCase {
             try SyntheticMouseClickDelivery.deliver(
                 clickCount: 2,
                 target: target,
-                currentObservation: { .focused(target) },
+                currentObservation: {
+                    went.append("window")
+                    return .focused(target)
+                },
                 makeEvent: { $0 },
                 control: {
                     went.append("asked")
@@ -342,8 +346,8 @@ final class SyntheticMouseClickDeliveryTests: XCTestCase {
                 post: { went.append("\($0)") },
                 pause: { went.append("\($0)") }
             )
-            let press = { (index: Int) in ["asked", "buttonDown(pressIndex: \(index))", control ? short : pause, "buttonUp(pressIndex: \(index))", pause] }
-            XCTAssertEqual(went, ["move", pause] + press(1) + press(2), "\(control)")
+            let press = { (index: Int) in ["window", "buttonDown(pressIndex: \(index))", control ? short : pause, "buttonUp(pressIndex: \(index))", "window", pause] }
+            XCTAssertEqual(went, ["move", pause, "asked"] + press(1) + press(2), "\(control)")
         }
     }
 

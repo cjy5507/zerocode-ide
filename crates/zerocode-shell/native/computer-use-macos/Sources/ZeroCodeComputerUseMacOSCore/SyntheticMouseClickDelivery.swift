@@ -86,8 +86,9 @@ public enum SyntheticMouseClickDelivery {
     /// `post` and `pause` may throw: the helper posts through its one hand,
     /// where a stop refuses the next press and ends a pause at once — the
     /// press already posted is then let go of by the stop itself. `control`, asked
-    /// last before each press, says whether it lands on a word or a control, and
-    /// throws when nothing may be pressed there any more.
+    /// once the pointer is there, says whether the presses land on a word or a
+    /// control, and throws when nothing may be pressed there any more. It comes
+    /// before the window's own check, which stays the last before each press.
     public static func deliver<Event>(
         clickCount: Int,
         target: Recipient,
@@ -99,6 +100,7 @@ public enum SyntheticMouseClickDelivery {
     ) throws {
         try post(try makeEvent(.move))
         try pause(interEventPauseMicroseconds)
+        let hold = try control() ? controlHoldMicroseconds : interEventPauseMicroseconds
         let pressCount = min(max(clickCount, 1), maxClickCount)
         for pressIndex in 1...pressCount {
             let beforeDown = currentObservation()
@@ -111,7 +113,6 @@ public enum SyntheticMouseClickDelivery {
             }
             let down = try makeEvent(.buttonDown(pressIndex: pressIndex))
             let up = try makeEvent(.buttonUp(pressIndex: pressIndex))
-            let hold = try control() ? controlHoldMicroseconds : interEventPauseMicroseconds
             try post(down)
             try pause(hold)
             try post(up)

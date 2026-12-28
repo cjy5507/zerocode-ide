@@ -300,7 +300,11 @@ final class ReadingRefusalSourceTests: XCTestCase {
     func testThePressInFrontReadsWhatItLandsOnInItsLastMomentToo() throws {
         let source = try helperSource()
         let click = try body(of: "private func click(params: [String: JSONValue], snapshot: Snapshot) throws -> [String: Any] {", in: source)
-        XCTAssertTrue(click.contains("if confirmKind(of: now, words: words) != nil { throw pressRefusal(.targetChanged) }"), String(click))
+        // The reading takes time: a stop or the person's own hands may come in it.
+        // Once the pointer was moved there only a stop is heard, as before.
+        let last = try XCTUnwrap(click.range(of: "if confirmKind(of: now, words: words) != nil { throw pressRefusal(.targetChanged) }"), String(click))
+        let after = click[last.upperBound...].components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("//") }
+        XCTAssertEqual(Array(after.prefix(2)), ["try OperatorHandHost.sleep(nanoseconds: 0)", "try RequestContext.current.askThePersonIfFirst()"])
         XCTAssertTrue(click.contains("performClickAction(record: record, mouseButton: button, beforePress: requireNoLastStep)"), String(click))
         let pointer = click.components(separatedBy: "try Input.click(").dropFirst()
         XCTAssertEqual(pointer.count, 2)
