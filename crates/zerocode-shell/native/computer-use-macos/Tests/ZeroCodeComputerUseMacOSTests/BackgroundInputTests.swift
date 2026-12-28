@@ -128,6 +128,30 @@ final class BackgroundInputTests: XCTestCase {
         XCTAssertFalse(report.contains("NSWorkspace"))
     }
 
+    /// The helper asks both tables that count input when it looks for the
+    /// person: the one of this Mac's devices, and the login session's, where the
+    /// hand of someone who works through Screen Sharing is. What is held down is
+    /// asked of the devices alone.
+    func testThePersonIsLookedForInBothTablesThatCountInput() throws {
+        let source = try helperSource()
+        XCTAssertTrue(source.contains("static let inputTables: [CGEventSourceStateID] = [.hidSystemState, .combinedSessionState]"))
+        let person = try XCTUnwrap(Self.slice(source, from: "static func pressPerson() -> PressCertainty.Person? {", to: "static func reading() -> DesktopBorrow.Reading {"))
+        XCTAssertTrue(person.contains("inputTables.flatMap { table in"))
+        XCTAssertTrue(person.contains("CGEventSource.counterForEventType(table, eventType: $0)"))
+        let reading = try XCTUnwrap(Self.slice(source, from: "static func reading() -> DesktopBorrow.Reading {", to: "static func waitForThePerson() throws {"))
+        for line in [
+            "sinceKey: since([.keyDown, .flagsChanged], in: .hidSystemState),",
+            "sincePointer: since(pointerEvents, in: .hidSystemState),",
+            "sinceSessionKey: since([.keyDown, .flagsChanged], in: .combinedSessionState),",
+            "sinceSessionPointer: since(pointerEvents, in: .combinedSessionState),",
+            "buttonHeld: buttons.contains { CGEventSource.buttonState(.hidSystemState, button: $0) },",
+            "modifierHeld: !CGEventSource.flagsState(.hidSystemState).intersection(chordFlags).isEmpty,",
+        ] { XCTAssertTrue(reading.contains(line), line) }
+        let chose = try XCTUnwrap(Self.slice(source, from: "private static func personChose(since launchedAt: TimeInterval) -> Bool {", to: "private static func giveBack(to front: NSRunningApplication) {"))
+        XCTAssertTrue(chose.contains("DesktopBorrowHost.inputTables.contains { table in"))
+        XCTAssertTrue(chose.contains("sinceClick: DesktopBorrowHost.since(pressEvents, in: table)"))
+    }
+
     /// The foreground road asks the same reader which app takes the keys
     /// (t-197091). Right after the helper raised the target — `recoverWindow`
     /// waits on `frontPidNow` — typed text is checked for its focus, a guarded

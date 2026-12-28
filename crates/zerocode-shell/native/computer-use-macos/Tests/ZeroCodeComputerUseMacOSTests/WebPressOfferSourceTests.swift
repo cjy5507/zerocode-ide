@@ -47,7 +47,7 @@ final class WebPressOfferSourceTests: XCTestCase {
         XCTAssertTrue(byReading.contains("waitForWebPress(record, pid: cached.app.pid)"), String(byReading))
         // The desktop press itself does not wait, up to its press: it may hold a borrowed desktop.
         let desk = try XCTUnwrap(source.range(of: "// A control named by what it reads is chosen on this dispatch's fresh"))
-        let pressed = try XCTUnwrap(source.range(of: "performClickAction(record: record, mouseButton: button)", range: desk.upperBound..<source.endIndex))
+        let pressed = try XCTUnwrap(source.range(of: "performClickAction(record: record, mouseButton: button", range: desk.upperBound..<source.endIndex))
         XCTAssertFalse(source[desk.upperBound..<pressed.lowerBound].contains("offeringItsPress"))
     }
 

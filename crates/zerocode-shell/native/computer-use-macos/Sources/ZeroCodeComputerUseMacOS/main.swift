@@ -2794,6 +2794,19 @@ final class Provider {
         if drive {
             try RequestContext.current.askThePersonIfFirst()
         }
+        // What it lands on is read once more as the press goes: its window comes
+        // up and the pointer goes there first. One that has become the person's
+        // last step by then is not pressed.
+        func requireNoLastStep(at place: CGPoint? = nil) throws {
+            guard params["confirmed"]?.bool != true, let words = RequestContext.current.guards else { return }
+            let now = try confirmTarget(method: "click", params: params, snapshot: { snapshot }, shortcut: { _ in nil }, pictures: false, place: place)
+            if confirmKind(of: now, words: words) != nil { throw pressRefusal(.targetChanged) }
+            // A stop may have come while it was read, or the person's own hands.
+            // Those are asked about only while nothing was sent: after our own
+            // pointer move the answer may take that for theirs.
+            try OperatorHandHost.sleep(nanoseconds: 0)
+            try RequestContext.current.askThePersonIfFirst()
+        }
         // Why: agents expect a click into a target app to make the next
         // keyboard action safe, even when the click uses an AX action path.
         try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
@@ -2835,7 +2848,7 @@ final class Provider {
                 }
             } else if plain,
                button.hasAccessibilityAction,
-               let actionName = try performClickAction(record: record, mouseButton: button) {
+               let actionName = try performClickAction(record: record, mouseButton: button, beforePress: { try requireNoLastStep() }) {
                 return actionMetadata(path: "accessibility", actionName: actionName)
             }
             if let point = center(record.localFrame, in: snapshot.windowBounds) {
@@ -2847,7 +2860,8 @@ final class Provider {
                     button: button,
                     count: count,
                     modifiers: modifiers,
-                    targetWindow: snapshot
+                    targetWindow: snapshot,
+                    beforePress: { try requireNoLastStep(at: point) }
                 )
                 return actionMetadata(
                     path: "synthetic",
@@ -2866,7 +2880,8 @@ final class Provider {
             button: button,
             count: count,
             modifiers: modifiers,
-            targetWindow: snapshot
+            targetWindow: snapshot,
+            beforePress: { try requireNoLastStep() }
         )
         return actionMetadata(
             path: "synthetic",
@@ -3183,12 +3198,12 @@ final class Provider {
     /// What a click asks a control to do itself, first to last.
     fileprivate static let pressActions = ["AXPress", "AXConfirm", "AXOpen"]
 
-    private func performClickAction(record: ElementRecord, mouseButton: MouseButtonSelection) throws -> String? {
+    private func performClickAction(record: ElementRecord, mouseButton: MouseButtonSelection, beforePress: () throws -> Void) throws -> String? {
         if mouseButton == .right {
-            return try performActionChecked(record.element, "AXShowMenu") ? "AXShowMenu" : nil
+            return try performActionChecked(record.element, "AXShowMenu", beforeSend: beforePress) ? "AXShowMenu" : nil
         }
         for action in Self.pressActions {
-            if try performActionChecked(record.element, action) {
+            if try performActionChecked(record.element, action, beforeSend: beforePress) {
                 return action
             }
         }
@@ -7512,7 +7527,8 @@ private enum Input {
         button: MouseButtonSelection,
         count: Int,
         modifiers: [KeyModifier],
-        targetWindow: Snapshot
+        targetWindow: Snapshot,
+        beforePress: () throws -> Void
     ) throws {
         let flags = modifiers.reduce(into: CGEventFlags()) { result, modifier in
             result.insert(modifier.flag)
@@ -7539,6 +7555,11 @@ private enum Input {
                         kind = .buttonUp(button, clickState: clickState)
                     }
                     return HandEvent(kind, x: point.x, y: point.y, flags: flags.rawValue, route: .desktop, source: .session)
+                },
+                control: {
+                    let control = elementAtPoint(point, in: targetWindow.app.pid).map(controlSpeaks) == true
+                    try beforePress()
+                    return control
                 },
                 post: { try OperatorHandHost.post($0) },
                 pause: { try OperatorHandHost.sleep(nanoseconds: UInt64($0) * 1_000) }
@@ -10153,12 +10174,11 @@ extension Input {
         let path = dragPoints.enumerated().map { index, pt in
             PointerWaypoint(x: pt.x, y: pt.y, dueNs: startNs &+ UInt64(index) &* desktopStepNs)
         }
+        // Once the button is down the drag goes to its end. Asking for the person
+        // here found this helper's own button, and letting go half way would drop
+        // what is dragged there.
         do {
-            try OperatorHandHost.walk(path, beforePost: {
-                if RequestContext.current.asksThePerson {
-                    try DesktopBorrowHost.refuseIfThePersonIsBusy()
-                }
-            }) { HandEvent(.buttonDrag(.left, clickState: 1), x: $0.x, y: $0.y) }
+            try OperatorHandHost.walk(path) { HandEvent(.buttonDrag(.left, clickState: 1), x: $0.x, y: $0.y) }
             try OperatorHandHost.sleep(nanoseconds: desktopStepNs)
         } catch {
             try? desktopPost(.buttonUp(.left, clickState: 1), at: desktopCursorPosition())
@@ -10422,7 +10442,7 @@ private enum DesktopApps {
         }
     }
 
-    /// The buttons going down: a press, by the HID system's table.
+    /// The buttons going down: a press.
     private static let pressEvents: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
 
     private static func watchFront(_ watching: inout FrontWatch, of front: NSRunningApplication, launchedAt: TimeInterval, standing: FrontEpoch.Standing, for seconds: TimeInterval) -> Bool {
@@ -10446,21 +10466,23 @@ private enum DesktopApps {
     }
 
     /// Whether the person chose what is in front since `launchedAt`, a system
-    /// uptime. The HID system's table counts what came through the input devices.
+    /// uptime, by either table that counts input (`DesktopBorrowHost.inputTables`).
     /// The helper's process input (`HandRoute.process`, CGEventHandPoster)
     /// and window input (WindowEventEncoding, a private source) go by
-    /// `postToPid` into one process's queue and never pass the HID system,
-    /// so its ages do not count them. Its desktop input is posted at the
-    /// HID tap and may count; DesktopBorrowHost stamps each such post and
-    /// `FrontWatch.personChose` takes a matching age for it. Read from the code, not
-    /// measured on a person's machine.
+    /// `postToPid` into one process's queue, and neither table counts them.
+    /// Its desktop input is posted at the HID tap and may count;
+    /// DesktopBorrowHost stamps what a request posts there, and
+    /// `FrontWatch.personChose` takes a matching age for it.
     private static func personChose(since launchedAt: TimeInterval) -> Bool {
-        FrontWatch.personChose(
-            sinceLaunch: ProcessInfo.processInfo.systemUptime - launchedAt,
-            reading: DesktopBorrowHost.reading(),
-            commandHeld: FrontWatch.choosesAnApp(CGEventSource.flagsState(.hidSystemState)),
-            sinceClick: pressEvents.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
-        )
+        let sinceLaunch = ProcessInfo.processInfo.systemUptime - launchedAt
+        let reading = DesktopBorrowHost.reading()
+        let commandHeld = FrontWatch.choosesAnApp(CGEventSource.flagsState(.hidSystemState))
+        return DesktopBorrowHost.inputTables.contains { table in
+            FrontWatch.personChose(
+                sinceLaunch: sinceLaunch, reading: reading, commandHeld: commandHeld,
+                sinceClick: DesktopBorrowHost.since(pressEvents, in: table)
+            )
+        }
     }
 
     private static func giveBack(to front: NSRunningApplication) {
@@ -11165,10 +11187,11 @@ enum DesktopBorrowHost {
     private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     /// Record an event this helper just posted through the input devices: whether
-    /// the system's table counts it is the table's business, and `personAge` takes
-    /// either answer. Background input goes through neither, and says nothing.
+    /// the system's tables count it is their business, and `personAge` takes
+    /// either answer. Input sent to one window or one process is in neither table:
+    /// a stamp for it would only hide a person who types at that moment.
     static func noteOwn(_ event: HandEvent) {
-        if case .window = event.route { return }
+        guard case .desktop = event.route else { return }
         let at = now()
         lock.lock()
         if event.points {
@@ -11177,7 +11200,7 @@ enum DesktopBorrowHost {
             ownKeyAt = at
         }
         lock.unlock()
-        if case .desktop = event.route, placesThePointer(event.kind) {
+        if placesThePointer(event.kind) {
             RequestContext.current.pointerPosted = SmoothPointerPath.Point(x: event.x, y: event.y)
         }
     }
@@ -11207,10 +11230,21 @@ enum DesktopBorrowHost {
         }
     }
 
+    /// Where the system counts input: this Mac's own devices, and everything
+    /// that came into the login session. The hand of a person who works through
+    /// Screen Sharing is only in the second. What goes to one process by
+    /// `postToPid` is in neither (measured 12-29).
+    static let inputTables: [CGEventSourceStateID] = [.hidSystemState, .combinedSessionState]
+
+    /// Seconds since the newest of these events, by one table.
+    static func since(_ types: [CGEventType], in table: CGEventSourceStateID) -> Double {
+        types.map { CGEventSource.secondsSinceLastEventType(table, eventType: $0) }.min() ?? .infinity
+    }
+
     static func pressPerson() -> PressCertainty.Person? {
         guard let foreground = frontPidNow(), foreground > 0 else { return nil }
-        let counts = (pointerEvents + [.keyDown, .keyUp, .flagsChanged]).map {
-            CGEventSource.counterForEventType(.hidSystemState, eventType: $0)
+        let counts = inputTables.flatMap { table in
+            (pointerEvents + [.keyDown, .keyUp, .flagsChanged]).map { CGEventSource.counterForEventType(table, eventType: $0) }
         }
         return PressCertainty.Person(foreground: foreground, events: counts)
     }
@@ -11222,15 +11256,17 @@ enum DesktopBorrowHost {
         let ownWarp = ownWarpAt
         lock.unlock()
         let at = now()
-        func since(_ types: [CGEventType]) -> Double {
-            types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
-        }
+        // Held buttons and modifiers are asked of the devices alone: how long a
+        // remote hand's stay held in the session was not measured, and one that
+        // never came up again would refuse every act.
         return DesktopBorrow.Reading(
-            sinceKey: since([.keyDown, .flagsChanged]),
-            sincePointer: since(pointerEvents),
+            sinceKey: since([.keyDown, .flagsChanged], in: .hidSystemState),
+            sincePointer: since(pointerEvents, in: .hidSystemState),
+            sinceSessionKey: since([.keyDown, .flagsChanged], in: .combinedSessionState),
+            sinceSessionPointer: since(pointerEvents, in: .combinedSessionState),
             buttonHeld: buttons.contains { CGEventSource.buttonState(.hidSystemState, button: $0) },
             modifierHeld: !CGEventSource.flagsState(.hidSystemState).intersection(chordFlags).isEmpty,
-            sinceModifier: since([.flagsChanged]),
+            sinceModifier: since([.flagsChanged], in: .hidSystemState),
             sinceOwnKey: ownKey.map { at - $0 },
             sinceOwnPointer: ownPointer.map { at - $0 },
             sinceOwnWarp: ownWarp.map { at - $0 }
@@ -11578,7 +11614,8 @@ extension Provider {
         return (ConfirmationTarget.secondaryActionLabels(action: action, label: faceLabel(item), defaultButton: sends), button)
     }
 
-    private func confirmTarget(method: String, params: [String: JSONValue], snapshot loadSnapshot: () throws -> Snapshot, shortcut: (Snapshot) throws -> ShortcutPress?) throws -> String? {
+    private func confirmTarget(method: String, params: [String: JSONValue], snapshot loadSnapshot: () throws -> Snapshot, shortcut: (Snapshot) throws -> ShortcutPress?,
+                               pictures: Bool = true, place: CGPoint? = nil) throws -> String? {
         // One plain left click is a control's own press, on nothing inside it,
         // and in a text field it only puts the cursor there.
         let plain = params["mouseButton"]?.string ?? "left" == "left" && params["clickCount"]?.number ?? 1 <= 1 && (params["modifiers"]?.string ?? "").isEmpty
@@ -11596,7 +11633,7 @@ extension Provider {
             let hit = elementAtPoint(point, in: snapshot?.app.pid)
             if hit.map(typesInto) == true { return nil }
             let said = hit.flatMap(faceLabelHit), window = snapshot?.windowId ?? RequestContext.current.ocrWindow?.id
-            guard hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, from: start, window: window) else { return said }
+            guard pictures, hit.map(controlSpeaks) != true, let shown = pictureWords(at: point, from: start, window: window) else { return said }
             return [said, shown].compactMap { $0 }.joined(separator: "\n")
         }
         func label(_ record: ElementRecord?, in snapshot: Snapshot, at point: CGPoint? = nil) throws -> String? {
@@ -11614,7 +11651,10 @@ extension Provider {
                 try checkedPress(record.element, label: text, in: snapshot)
                 return typesInto(record.element) ? nil : words(record.element, shown: text)
             }
-            return record.flatMap { typesInto($0.element) ? nil : words($0.element, shown: faceLabel($0.element)) }
+            let named = record.flatMap { typesInto($0.element) ? nil : words($0.element, shown: faceLabel($0.element)) }
+            // The pointer presses what stands at its place, whatever was named.
+            guard let place, let there = pointed(place, in: snapshot) else { return named }
+            return [named, there].compactMap { $0 }.joined(separator: "\n")
         }
         switch method {
         case "performSecondaryAction":

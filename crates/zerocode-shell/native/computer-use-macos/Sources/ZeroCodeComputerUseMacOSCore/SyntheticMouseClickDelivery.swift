@@ -43,6 +43,12 @@ public enum SyntheticMouseClickDelivery {
     /// server's routing and the mouseUp is silently dropped.
     public static let interEventPauseMicroseconds: UInt32 = 50_000
 
+    /// How long a word or a control is held. It may become another one while the
+    /// button is down on it, a "Next" the "Pay", and it fires as the button goes
+    /// up. A picture keeps the longer pause: its game may look for the button
+    /// once a frame.
+    public static let controlHoldMicroseconds: UInt32 = 10_000
+
     /// One move, then a paired down/up per press. `pressIndex` becomes the
     /// event's click state so repeated presses register as double/triple
     /// clicks instead of independent single clicks.
@@ -79,17 +85,22 @@ public enum SyntheticMouseClickDelivery {
 
     /// `post` and `pause` may throw: the helper posts through its one hand,
     /// where a stop refuses the next press and ends a pause at once — the
-    /// press already posted is then let go of by the stop itself.
+    /// press already posted is then let go of by the stop itself. `control`, asked
+    /// once the pointer is there, says whether the presses land on a word or a
+    /// control, and throws when nothing may be pressed there any more. It comes
+    /// before the window's own check, which stays the last before each press.
     public static func deliver<Event>(
         clickCount: Int,
         target: Recipient,
         currentObservation: () -> RecipientObservation,
         makeEvent: (Step) throws -> Event,
+        control: () throws -> Bool = { false },
         post: (Event) throws -> Void,
         pause: (UInt32) throws -> Void
     ) throws {
         try post(try makeEvent(.move))
         try pause(interEventPauseMicroseconds)
+        let hold = try control() ? controlHoldMicroseconds : interEventPauseMicroseconds
         let pressCount = min(max(clickCount, 1), maxClickCount)
         for pressIndex in 1...pressCount {
             let beforeDown = currentObservation()
@@ -103,7 +114,7 @@ public enum SyntheticMouseClickDelivery {
             let down = try makeEvent(.buttonDown(pressIndex: pressIndex))
             let up = try makeEvent(.buttonUp(pressIndex: pressIndex))
             try post(down)
-            try pause(interEventPauseMicroseconds)
+            try pause(hold)
             try post(up)
             let afterUp = currentObservation()
             // A final mouse-up may dismiss the target, but an unavailable probe is unsafe.

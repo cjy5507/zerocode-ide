@@ -55,8 +55,8 @@ public struct FrontWatch {
 
     /// Whether the person chose what is in front since the launch, `sinceLaunch`
     /// seconds ago: a button they hold, ⌘ they hold (`choosesAnApp`), or a press of
-    /// theirs since the launch — `sinceClick`, the newest button going down by the
-    /// HID system's table. Typing and moving the pointer choose no app: a person
+    /// theirs since the launch — `sinceClick`, the newest button going down by one
+    /// of the system's tables. Typing and moving the pointer choose no app: a person
     /// typing on in their own app as the launched one came forward did not choose
     /// it, and their keys went into it (11-17, a messenger over the person's
     /// screen for 20 s, the watch stopped by the very typing it was there for).

@@ -7,9 +7,11 @@ import XCTest
 final class DesktopBorrowTests: XCTestCase {
     private let long = 60.0
 
-    private func reading(key: Double? = nil, pointer: Double? = nil, button: Bool = false, modifier: Double? = nil,
+    private func reading(key: Double? = nil, pointer: Double? = nil, sessionKey: Double? = nil, sessionPointer: Double? = nil,
+                         button: Bool = false, modifier: Double? = nil,
                          ownKey: Double? = nil, ownPointer: Double? = nil, ownWarp: Double? = nil) -> DesktopBorrow.Reading {
-        DesktopBorrow.Reading(sinceKey: key ?? long, sincePointer: pointer ?? long, buttonHeld: button,
+        DesktopBorrow.Reading(sinceKey: key ?? long, sincePointer: pointer ?? long,
+                              sinceSessionKey: sessionKey ?? long, sinceSessionPointer: sessionPointer ?? long, buttonHeld: button,
                               modifierHeld: modifier != nil, sinceModifier: modifier ?? long,
                               sinceOwnKey: ownKey, sinceOwnPointer: ownPointer, sinceOwnWarp: ownWarp)
     }
@@ -26,6 +28,17 @@ final class DesktopBorrowTests: XCTestCase {
 
     func testAHeldButtonIsBusyHoweverLongItRested() {
         XCTAssertEqual(DesktopBorrow.busy(reading(pointer: 30, button: true)), .pointing)
+    }
+
+    /// The system shows the button this helper holds like any other, so a slow
+    /// drag asks for the person before it presses and not again before it lets go.
+    func testASlowDragThatHasBegunGoesToItsEnd() throws {
+        let source = try helperSource()
+        let drag = try body(of: "static func desktopDriveDrag(from start: CGPoint, to end: CGPoint, steps: Int, fast: Bool = false) throws {", in: source)
+        let pressed = try XCTUnwrap(drag.range(of: "try desktopPost(.buttonDown(.left, clickState: 1), at: start)"))
+        XCTAssertTrue(drag[..<pressed.lowerBound].contains("try DesktopBorrowHost.refuseIfThePersonIsBusy()"))
+        XCTAssertFalse(drag[pressed.upperBound...].contains("refuseIfThePersonIsBusy"))
+        XCTAssertTrue(drag[pressed.upperBound...].contains("try desktopPost(.buttonUp(.left, clickState: 1), at: end)"))
     }
 
     func testAModifierHeldDownIsTyping() {
@@ -46,7 +59,25 @@ final class DesktopBorrowTests: XCTestCase {
         XCTAssertEqual(DesktopBorrow.Busy.typing.rawValue, "person_typing")
     }
 
+    /// Screen Sharing puts the person's hand into the login session and moves
+    /// no device of this Mac: the devices' table stands still under it.
+    func testAPersonWhoWorksThroughScreenSharingIsBusyToo() {
+        XCTAssertEqual(DesktopBorrow.busy(reading(sessionPointer: 0.1)), .pointing)
+        XCTAssertEqual(DesktopBorrow.busy(reading(sessionKey: 0.3)), .typing)
+        XCTAssertNil(DesktopBorrow.busy(reading(sessionKey: 0.9, sessionPointer: 0.6)))
+    }
+
     // MARK: Our own events are not the person
+
+    /// One table's last event is ours, the other's is the person's.
+    func testOurOwnEventInOneTableDoesNotHideThePersonInTheOther() {
+        XCTAssertNil(DesktopBorrow.busy(reading(pointer: 0.11, sessionPointer: 0.10, ownPointer: 0.10)))
+        XCTAssertNil(DesktopBorrow.busy(reading(key: 0.11, sessionKey: 0.10, ownKey: 0.10)))
+        XCTAssertEqual(DesktopBorrow.busy(reading(pointer: 0.3, sessionPointer: 0.10, ownPointer: 0.10)), .pointing)
+        XCTAssertEqual(DesktopBorrow.busy(reading(pointer: 0.10, sessionPointer: 0.3, ownPointer: 0.10)), .pointing)
+        XCTAssertEqual(DesktopBorrow.busy(reading(key: 0.5, sessionKey: 0.10, ownKey: 0.10)), .typing)
+        XCTAssertEqual(DesktopBorrow.busy(reading(key: 0.10, sessionKey: 0.5, ownKey: 0.10)), .typing)
+    }
 
     func testOurOwnLastEventDoesNotMakeThePersonBusy() {
         // The system's table counted what we posted: the ages are one event.
@@ -574,10 +605,10 @@ final class DesktopBorrowTests: XCTestCase {
 
     /// Background input does not go through the input devices, so it says nothing
     /// about them, and stamping it would hide the person behind another agent.
-    func testAWindowScopedEventLeavesNoStampOfOurOwn() throws {
+    func testBackgroundInputLeavesNoStampOfOurOwn() throws {
         let source = try helperSource()
         let note = try XCTUnwrap(source.range(of: "static func noteOwn(_ event: HandEvent) {"))
-        XCTAssertTrue(source[note.upperBound...].prefix(160).contains("if case .window = event.route { return }"))
+        XCTAssertTrue(source[note.upperBound...].prefix(160).contains("guard case .desktop = event.route else { return }"))
     }
 
     /// Acts that take the shared desktop outright, with no borrow, ask too, and

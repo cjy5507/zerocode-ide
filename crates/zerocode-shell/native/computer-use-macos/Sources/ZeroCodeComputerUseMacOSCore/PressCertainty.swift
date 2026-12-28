@@ -153,7 +153,7 @@ public enum PressCertainty {
 
         public func requireUnchanged(_ current: Self?, targetPID: Int32) throws {
             guard let current, current.foreground == foreground else { throw Refusal.personChanged }
-            // HID counters are system-wide. A change matters only while
+            // The counters are system-wide. A change matters only while
             // the target app is in front.
             if foreground == targetPID, current.events != events { throw Refusal.personChanged }
         }
