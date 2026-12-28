@@ -612,7 +612,7 @@ pub(super) mod tests {
                 .find(|reminder| reminder.starts_with(TASK_CONTINUITY_REMINDER_PREFIX))
                 .cloned();
             let asked = self.provider.sent.lock().expect("the provider's record").len();
-            self.runtime.run_turn(input, None).expect("the turn runs");
+            self.runtime.run_turn(input).expect("the turn runs");
             self.continuity
                 .end_turn(origin, TurnEnd::of(stopped_by_person, false));
             let sent = self.provider.sent.lock().expect("the provider's record");
@@ -993,7 +993,7 @@ pub(super) mod tests {
         assert_eq!(copies(&result.compacted_session.messages, notice), 0, "the summary took the turn's copy");
         session.runtime.apply_manual_compaction(result);
         let asked = session.provider.sent.lock().expect("the provider's record").len();
-        session.runtime.run_turn("go on", None).expect("the turn runs on");
+        session.runtime.run_turn("go on").expect("the turn runs on");
         let sent = session.provider.sent.lock().expect("the provider's record");
         copies(&sent[asked], notice)
     }

@@ -3625,7 +3625,7 @@ mod tests {
                     drain.await.unwrap();
                 });
             } else {
-                conversation.run_turn("Confirm each change on the selected window",None).unwrap();
+                conversation.run_turn("Confirm each change on the selected window").unwrap();
             }
             let calls = std::fs::read_to_string(directory.path().join("calls")).unwrap();
             let observations = calls.lines().filter(|verb| *verb == "observe").count();

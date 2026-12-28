@@ -1877,7 +1877,7 @@ fn sync_run_turn_swaps_to_quota_fallback() {
     runtime.set_quota_fallback_client(Some((fallback.clone(), "gpt-peer-x".to_string())));
 
     let summary = runtime
-        .run_turn("hi", None)
+        .run_turn("hi")
         .expect("the sync turn should continue on the async fallback, not fail");
 
     assert_eq!(fallback.call_count(), 1, "the async fallback carried the sync turn");
@@ -2206,7 +2206,7 @@ fn sync_run_turn_demotes_a_spent_5xx_ladder() {
     runtime.set_context_model("claude-opus-5");
 
     let summary = runtime
-        .run_turn("hi", None)
+        .run_turn("hi")
         .expect("the sync turn continues one tier down, not fails");
 
     assert!(summary.iterations >= 2, "the sync loop re-requested one tier down");
@@ -3003,7 +3003,7 @@ fn sync_empty_answer_exhaustion_sets_unanswered_attempts_and_recovery_leaves_non
         vec!["system".to_string()],
     );
     let exhausted = exhausted_runtime
-        .run_turn("hi", None)
+        .run_turn("hi")
         .expect("sync exhausted empty turn completes");
     assert_eq!(exhausted.iterations, 6);
     assert_eq!(exhausted.unanswered_attempts, Some(6));
@@ -3016,7 +3016,7 @@ fn sync_empty_answer_exhaustion_sets_unanswered_attempts_and_recovery_leaves_non
         vec!["system".to_string()],
     );
     let recovered = recovered_runtime
-        .run_turn("hi", None)
+        .run_turn("hi")
         .expect("sync recovered empty turn completes");
     assert_eq!(recovered.iterations, 3);
     assert_eq!(recovered.unanswered_attempts, None);

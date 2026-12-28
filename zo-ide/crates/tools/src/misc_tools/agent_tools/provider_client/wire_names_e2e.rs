@@ -338,7 +338,7 @@ fn finish_the_task(wire: Wire, names: Names) {
     );
 
     let summary = conversation
-        .run_turn("Fix the bug in the fixture, then check it is there.", None)
+        .run_turn("Fix the bug in the fixture, then check it is there.")
         .unwrap_or_else(|error| panic!("{wire:?} {names:?}: the turn failed: {error}"));
 
     let what = format!("{wire:?} {names:?}");
@@ -448,7 +448,7 @@ fn a_helper_works_on_at_the_effort_its_skill_names() {
             vec!["You work.".to_string()],
         );
         conversation.set_context_model(model);
-        conversation.run_turn("Use the skill.", None).expect("the turn ends");
+        conversation.run_turn("Use the skill.").expect("the turn ends");
         efforts(&bodies)
     };
     let high = Some("high".to_string());

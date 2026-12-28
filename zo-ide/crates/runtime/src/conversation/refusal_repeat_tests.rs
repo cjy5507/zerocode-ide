@@ -475,13 +475,13 @@ fn the_headless_loop_sends_nothing_for_the_same_words_either() {
     runtime.set_context_model("claude-opus-5-5");
     runtime.set_workspace_cwd(env.cwd.clone());
 
-    runtime.run_turn(WORDS, None).expect("turn one surfaces the decline");
+    runtime.run_turn(WORDS).expect("turn one surfaces the decline");
     let after_one = provider.sent();
-    runtime.run_turn(WORDS, None).expect("turn two asks once and stands");
+    runtime.run_turn(WORDS).expect("turn two asks once and stands");
     let stood = Trace::of(&provider, &runtime.session.messages, &env);
     let mut repeats = Vec::new();
     for _ in 0..2 {
-        repeats.push(runtime.run_turn(WORDS, None).expect("the repeat ends cleanly"));
+        repeats.push(runtime.run_turn(WORDS).expect("the repeat ends cleanly"));
     }
 
     assert_eq!(
@@ -947,7 +947,7 @@ mod hook_contract {
         /// One turn of `words` on this road.
         fn run(self, runtime: &mut Runtime, words: &str) -> Result<TurnSummary, String> {
             match self {
-                Self::Headless => runtime.run_turn(words, None).map_err(|error| format!("{error:?}")),
+                Self::Headless => runtime.run_turn(words).map_err(|error| format!("{error:?}")),
                 Self::Streaming => {
                     turn(runtime, words, Vec::new()).0.map_err(|error| format!("{error:?}"))
                 }
@@ -1584,7 +1584,7 @@ mod hook_contract {
 
             let said: Vec<String> = match road {
                 Road::Headless => {
-                    let summary = runtime.run_turn(WORDS, None).expect("the repeat ends cleanly");
+                    let summary = runtime.run_turn(WORDS).expect("the repeat ends cleanly");
                     answer_of(&summary).map(str::to_string).into_iter().collect()
                 }
                 Road::Streaming => {
@@ -1795,7 +1795,7 @@ mod destination {
         fn run(self, runtime: &mut Runtime, words: &str) {
             match self {
                 Self::Headless => {
-                    runtime.run_turn(words, None).expect("the turn ends cleanly");
+                    runtime.run_turn(words).expect("the turn ends cleanly");
                 }
                 Self::Streaming => {
                     turn(runtime, words, Vec::new()).0.expect("the turn ends cleanly");

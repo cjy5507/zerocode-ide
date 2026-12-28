@@ -1095,7 +1095,7 @@ fn subagent_runtime_executes_tool_loop_with_isolated_session() {
     );
 
     let summary = runtime
-        .run_turn("Inspect the delegated file", None)
+        .run_turn("Inspect the delegated file")
         .expect("subagent loop should succeed");
 
     assert_eq!(

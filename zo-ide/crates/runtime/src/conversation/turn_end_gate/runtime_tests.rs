@@ -159,7 +159,7 @@ fn autonomous_session(replies: &[&'static str], batches: &'static [ToolBatch]) -
         vec!["system".to_string()],
     );
     runtime.set_autonomous_surface(true);
-    runtime.run_turn("평가해 줘", None).expect("turn runs");
+    runtime.run_turn("평가해 줘").expect("turn runs");
     runtime.session().clone()
 }
 

@@ -285,7 +285,7 @@ fn capability_scene_child() {
         let mut runtime = ConversationRuntime::new(session, api, StaticToolExecutor::new(), PermissionPolicy::new(PermissionMode::DangerFullAccess), vec!["system".to_string()]);
         runtime.set_context_model(MODEL);
         runtime.set_workspace_cwd(std::env::current_dir().unwrap());
-        runtime.run_turn("inspect", None).unwrap();
+        runtime.run_turn("inspect").unwrap();
         assert_eq!(&runtime.session().messages[..original.len()], original.as_slice(), "stored images stay byte-identical");
         // Read by the parent after its own checks (`caps_of`).
         println!("picture caps: {}", serde_json::to_string(&*caps.lock().unwrap()).unwrap());

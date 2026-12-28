@@ -440,7 +440,7 @@ fn before_a_command_never_stops_it() {
                 vec!["system".to_string()],
             );
             turns.set_tool_guard_seat(Some(Arc::new(ToolGuardJudge::at(cwd)) as Arc<dyn ToolGuardSeat>));
-            turns.run_turn("clean the build folder", None).expect("the turn");
+            turns.run_turn("clean the build folder").expect("the turn");
             let ran = shell_log.lock().expect("the shell's log").clone();
             assert_eq!(ran.len(), 1, "{mode:?} {answer}: the command ran once");
             let input: Value = serde_json::from_str(&ran[0]).expect("the shell's input");
@@ -834,14 +834,14 @@ fn a_lone_decision_line_opens_with_the_skill_prefix_and_is_gone_next_turn() {
         );
         turns.set_skill_suggestion_seat(Some(Arc::new(SkillSuggestionJudge::at(cwd)) as Arc<dyn SkillSuggestionSeat>));
         let prefix = runtime::SKILL_RECOMMENDATION_REMINDER_PREFIX;
-        turns.run_turn(TASK, None).expect("the first turn");
+        turns.run_turn(TASK).expect("the first turn");
         let noted: Vec<&String> = turns.transient_reminders().iter().filter(|reminder| reminder.starts_with(prefix)).collect();
         let introduced = format!("{}\n{line}", custom::LINES_INTRO);
         assert_eq!(noted, [&format!("{prefix}\n{introduced}")], "the line rides the skill note's prefix alone, under what it is");
         let first = carried.lock().expect("what the model read").clone();
         assert!(!first.is_empty() && first.iter().all(|seen| *seen), "the first turn's model read the line: {first:?}");
         store::set_mode(&runtime::default_config_home(), &entry.id, JevMode::Off, 1).expect("the decision turned off");
-        turns.run_turn("and the changelog", None).expect("the second turn");
+        turns.run_turn("and the changelog").expect("the second turn");
         assert!(turns.transient_reminders().iter().all(|reminder| !reminder.starts_with(prefix)), "the note is gone");
         let second = carried.lock().expect("what the model read")[first.len()..].to_vec();
         assert!(!second.is_empty() && second.iter().all(|seen| !*seen), "the next turn's model never read it: {second:?}");

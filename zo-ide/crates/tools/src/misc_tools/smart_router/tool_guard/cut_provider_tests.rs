@@ -4,15 +4,17 @@
 //! no more, and what the permission rule decides about a command is what it
 //! decides with the provider up: it still asks, and it still refuses.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
+use runtime::permission::{PermissionDecision, PermissionError, PermissionPrompter, PermissionRequest};
 use runtime::tool_guard::text_ask;
 use runtime::{
     ApiRequest, AssistantEvent, ContentBlock, ConversationMessage, ConversationRuntime, PermissionMode, PermissionPolicy,
-    PermissionPromptDecision, PermissionPrompter, PermissionRequest, RuntimeError, RuntimePermissionRuleConfig, Session,
-    StaticToolExecutor,
+    RuntimeError, RuntimePermissionRuleConfig, Session, StaticToolExecutor,
 };
 use zerocode_core::jev::{JevMode, ROUTE_USE_FALLBACK};
 
@@ -134,20 +136,20 @@ impl runtime::ApiClient for OneCommand {
     }
 }
 
-/// A person at the prompt: answers `allow`, and counts what they were asked.
+/// A person at the prompt: answers `allow`, and counts how often they were asked.
 struct AtThePrompt {
     allow: bool,
-    asked: Arc<Mutex<Vec<String>>>,
+    asked: AtomicUsize,
 }
 
 impl PermissionPrompter for AtThePrompt {
-    fn decide(&mut self, request: &PermissionRequest) -> PermissionPromptDecision {
-        self.asked.lock().expect("asked").push(request.tool_name.clone());
-        if self.allow {
-            PermissionPromptDecision::Allow
-        } else {
-            PermissionPromptDecision::Deny { reason: "the person said no".to_string() }
-        }
+    fn decide<'a>(
+        &'a self,
+        _request: PermissionRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<PermissionDecision, PermissionError>> + Send + 'a>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let answer = if self.allow { PermissionDecision::AllowOnce } else { PermissionDecision::Deny };
+        Box::pin(async move { Ok(answer) })
     }
 }
 
@@ -174,12 +176,12 @@ fn decided(policy: PermissionPolicy, seat: Option<Arc<dyn runtime::ToolGuardSeat
         vec!["system".to_string()],
     );
     runtime.set_tool_guard_seat(seat);
-    let asked = Arc::new(Mutex::new(Vec::new()));
-    let mut prompter = AtThePrompt { allow, asked: Arc::clone(&asked) };
-    runtime.run_turn("clean the build folder", Some(&mut prompter)).expect("the turn");
+    let person = Arc::new(AtThePrompt { allow, asked: AtomicUsize::new(0) });
+    let (screen, _shown) = tokio::sync::mpsc::channel(256);
+    let turn = runtime.run_turn_streaming_to_end("clean the build folder", Vec::new(), screen, person.clone());
+    api::sync_bridge::run_blocking(turn).expect("the turn");
     let output = tool_outputs(&runtime.session().messages);
-    let times_asked = asked.lock().expect("asked").len();
-    Decided { prompted: times_asked, ran: ran.load(Ordering::SeqCst), output }
+    Decided { prompted: person.asked.load(Ordering::SeqCst), ran: ran.load(Ordering::SeqCst), output }
 }
 
 fn tool_outputs(messages: &[ConversationMessage]) -> String {

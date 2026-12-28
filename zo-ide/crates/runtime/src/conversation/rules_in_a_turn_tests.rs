@@ -57,7 +57,7 @@ pub(super) fn turn<C: ApiClient, T: ToolExecutor>(
     streamed: bool,
 ) -> Vec<RenderBlock> {
     if !streamed {
-        runtime.run_turn("do the work", None).expect("the headless turn ends");
+        runtime.run_turn("do the work").expect("the headless turn ends");
         return Vec::new();
     }
     let screen = tokio::runtime::Builder::new_current_thread()

@@ -272,7 +272,7 @@ fn a_refused_body_leaves_older_pictures_out_and_the_turn_goes_on() {
     let gateway = Gateway::new(GATEWAY_LIMIT);
     let before = history(10);
     let mut runtime = runtime_over(before.clone(), &gateway);
-    let turn = runtime.run_turn("keep going", None);
+    let turn = runtime.run_turn("keep going");
     assert!(
         turn.is_ok(),
         "a body that is too large is answered, not surfaced: {:?}",
@@ -300,7 +300,7 @@ fn a_ceiling_declared_far_above_the_gateways_is_answered_the_same_way() {
     // The model's own window comes with it; keep the turn as far from it as
     // the other tests' turns are.
     runtime.set_context_window(1_000_000);
-    let turn = runtime.run_turn("keep going", None);
+    let turn = runtime.run_turn("keep going");
     assert!(
         turn.is_ok(),
         "a body that is too large is answered, not surfaced: {:?}",
@@ -367,9 +367,9 @@ fn the_refused_pictures_come_back_when_the_next_turn_starts() {
     crate::trace_root::isolate();
     let gateway = Gateway::new(GATEWAY_LIMIT);
     let mut runtime = runtime_over(history(10), &gateway);
-    let first = runtime.run_turn("first", None);
+    let first = runtime.run_turn("first");
     assert!(first.is_ok(), "the first turn recovers: {:?}", first.as_ref().err());
-    let second = runtime.run_turn("second", None);
+    let second = runtime.run_turn("second");
     assert!(second.is_ok(), "and so does the second: {:?}", second.as_ref().err());
     let seen = gateway.seen();
     // Turn two starts on the catalog's budget again, not on the cap turn one
@@ -386,7 +386,7 @@ fn when_even_one_picture_is_refused_the_turn_says_which_and_how_big() {
     // A limit below one picture: pictures cannot be the way out.
     let gateway = Gateway::new(100_000);
     let mut runtime = runtime_over(history(10), &gateway);
-    let turn = runtime.run_turn("keep going", None);
+    let turn = runtime.run_turn("keep going");
     assert!(turn.is_err(), "nothing can make this request fit");
     let error = turn.expect_err("checked above");
     let seen = gateway.seen();

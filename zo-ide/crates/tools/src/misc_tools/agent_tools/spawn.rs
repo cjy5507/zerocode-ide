@@ -1435,7 +1435,7 @@ fn run_agent_job_on<C: runtime::ApiClient>(
     );
     let mut continuation = AgentContinuationState::for_caps(caps);
     let summary_result = loop {
-        let result = runtime.run_turn(next_prompt, None);
+        let result = runtime.run_turn(next_prompt);
         match result {
             Ok(summary) => {
                 continuation.observe(&summary, job.schema.as_ref());

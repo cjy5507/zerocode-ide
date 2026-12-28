@@ -4049,7 +4049,7 @@ mod tests {
                 began = conversation.session().messages.len();
             }
             let asked = provider.sent.lock().expect("the provider's record").len();
-            conversation.run_turn("go", None).expect("the turn runs");
+            conversation.run_turn("go").expect("the turn runs");
             if third {
                 sent = provider.sent.lock().expect("the provider's record")[asked..].to_vec();
             }

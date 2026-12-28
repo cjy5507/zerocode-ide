@@ -400,10 +400,10 @@ fn two_runtime_owners_in_one_cwd_and_one_tool_use_id_keep_their_own_hindsight() 
         assert_ne!(a_id, b_id);
 
         let a_from = a.session().messages.len();
-        a.run_turn("summarize the notes", None).expect("A's turn");
+        a.run_turn("summarize the notes").expect("A's turn");
         let a_first = a.attempt().to_string();
         let b_from = b.session().messages.len();
-        b.run_turn("summarize the notes", None).expect("B's turn");
+        b.run_turn("summarize the notes").expect("B's turn");
         let command_rows = rows_of(&commands, 2);
         assert_eq!(command_rows.len(), 2, "{command_rows:?}");
         let text_rows = rows_of(&texts, 1);
@@ -439,7 +439,7 @@ fn two_runtime_owners_in_one_cwd_and_one_tool_use_id_keep_their_own_hindsight() 
 
         // A's next turn is its own: its block labeled once, its command one turn.
         let a_from = a.session().messages.len();
-        a.run_turn("summarize the notes again", None).expect("A's second turn");
+        a.run_turn("summarize the notes again").expect("A's second turn");
         let text_rows = rows_of(&texts, 4);
         let a_again = request_of(&text_rows, a.attempt())["judged"].clone();
         assert!(![&a_judged, &b_judged].contains(&&a_again));

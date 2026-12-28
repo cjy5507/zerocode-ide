@@ -137,7 +137,7 @@ use crate::permission::{
 };
 use crate::permissions::{
     PermissionContext, PermissionOutcome, PermissionPolicy,
-    PermissionPromptDecision, PermissionPrompter, TemporaryAllowGrant,
+    PermissionPromptDecision, TemporaryAllowGrant,
 };
 use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 use crate::usage::{TokenUsage, UsageTracker};
@@ -1945,11 +1945,10 @@ where
     /// no `followupMessage` this runs exactly one turn (the historical
     /// behavior). The returned summary is the final turn's; token usage is
     /// cumulative across continuations.
-    pub fn run_turn(
-        &mut self,
-        user_input: impl Into<String>,
-        mut prompter: Option<&mut dyn PermissionPrompter>,
-    ) -> Result<TurnSummary, RuntimeError> {
+    ///
+    /// Nobody is at this turn's prompt: a call the policy would ask a person
+    /// about is refused, in the rule's own words.
+    pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         let mut input = user_input.into();
         // Keep the original request verbatim for the spec-literal self-verify
         // gate below — the Stop-loop rewrites `input` with each followup.
@@ -1964,7 +1963,7 @@ where
         // the only files the spec-literal gate may rewrite.
         self.turn_writes = turn_end::TurnWrites::default();
         let result = loop {
-            let (mut summary, followup) = match self.run_turn_once(input, &mut prompter, loop_count) {
+            let (mut summary, followup) = match self.run_turn_once(input, loop_count) {
                 Ok(value) => value,
                 Err(error) => break Err(error),
             };
@@ -2197,7 +2196,6 @@ where
     fn run_turn_once(
         &mut self,
         user_input: String,
-        prompter: &mut Option<&mut dyn PermissionPrompter>,
         loop_count: usize,
     ) -> Result<(TurnSummary, Option<String>), RuntimeError> {
         // The words a decline just stood on, again (t-57512): there is nothing
@@ -2812,13 +2810,6 @@ where
                     pre_hook_denial_outcome(&pre_hook_result, &told_name)
                 {
                     outcome
-                } else if let Some(prompt) = prompter.as_mut() {
-                    self.permission_policy.authorize_with_context(
-                        tool_name,
-                        effective_input.as_ref(),
-                        &permission_context,
-                        Some(*prompt),
-                    )
                 } else {
                     self.permission_policy.authorize_with_context(
                         tool_name,
