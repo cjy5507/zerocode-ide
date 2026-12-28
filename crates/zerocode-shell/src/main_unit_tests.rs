@@ -7293,6 +7293,10 @@ fn a_page_report_is_parsed_without_being_believed() {
     // Escape bytes never reach a terminal; newlines and tabs survive.
     let unsafe_text = r#"{"ok":true,"value":{"title":"","url":"https://a/","text":"a\u001b[31mb\nc\td","dom":null}}"#;
     assert_eq!(parse(unsafe_text).expect("sanitized").text, "a[31mb\nc\td");
+    // A no-break space is told as the space it looks like: `grep "15 Pro"`
+    // over a read's words missed the page's own line (12-28).
+    let tied = r#"{"ok":true,"value":{"title":"","url":"https://a/","text":"iPhone\u00a015\u00a0Pro\n$799","dom":null}}"#;
+    assert_eq!(parse(tied).expect("tied").text, "iPhone 15 Pro\n$799");
     // Caps are re-applied on this side of the eval.
     let long = format!(
         r#"{{"ok":true,"value":{{"title":"{}","url":"https://a/","text":"","dom":null}}}}"#,

@@ -4438,7 +4438,8 @@ fn parse_read_value(
     Ok(BrowserReadReport {
         title: field("title", BROWSER_TITLE_CAP),
         url: scrub_url_credentials(&field("url", BROWSER_URL_CAP)),
-        text: field("text", read_cap),
+        // A no-break space is a space to whoever searches these words.
+        text: field("text", read_cap).replace('\u{a0}', " "),
         dom,
         truncated: value
             .get("truncated")
