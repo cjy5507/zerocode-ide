@@ -10,12 +10,40 @@ new executable hash retains the same TCC identity. Both build.rs and the local
 release lane use this script. Keep the certificate and its private key; repair
 an unavailable existing identity rather than silently replacing it.
 
+`sign-app-bundle.sh` signs everything in the app with hardened runtime. This
+identity has no Team ID, so the window and the Chromium helpers are signed with
+library validation off, or they could not load the Chromium framework. The
+window carries a library constraint instead: beside the system's own libraries
+it loads that one framework, named by its hash. A library the window has to load
+from anywhere else must be added there. The window's own entitlements are
+`crates/zerocode-shell/app.entitlements.plist`.
+
+The window and the Computer Use helper also carry `ZeroCodeGrantGeneration` in
+their Info.plist, and their designated requirement asks for that generation or a
+later one. A grant given to a build of this generation is not honoured for an
+earlier build. A grant given before generation 2 keeps the requirement it was
+recorded with until it is reset (`permissions --id … --reset`) and given again.
+
 If no local identity is available, signing falls back to ad-hoc with a warning;
 the permission report reads the actual signature and returns `identity: "adhoc"`
 or `"local"`. Initial migration from ad-hoc may need `permissions --reset`.
 Use `ZEROCODE_SIGNING_KEYCHAIN` to select an isolated keychain for testing.
 
 Developer ID signing and notarization for distribution are outside this local signing flow.
+
+## Whom the helper answers
+
+The helper answers one caller: `dev.zerocode.app`, signed with the certificate
+the helper itself is signed with and run with hardened runtime
+(`CallerGate.swift`), over a connection it opened itself. There is no switch to
+widen this, so a program built here is signed before it talks to the helper:
+
+- `just shell` signs the window it starts (`sign-as-window.sh --run`).
+- A test binary: sign a copy (`cp target/debug/deps/zerocode_shell-… bench && bash tools/signing/sign-as-window.sh bench`)
+  and run that. Tests of the crate read the binary itself as the linker signed it.
+- The bundle `just package-macos` leaves is unsigned: `sign-app-bundle.sh` signs it.
+
+A helper signed ad-hoc has no certificate to hold a caller to, and answers nobody.
 
 ## Login Keychain after an update
 

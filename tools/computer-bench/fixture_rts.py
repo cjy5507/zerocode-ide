@@ -609,7 +609,7 @@ def main(argv=None):
                 if not args.driver or not args.helper_app:
                     parser.error('run needs --driver and --helper-app')
                 autopilot = {'generator': args.generator, 'words': goal(values), 'l1': args.l1} if args.autopilot else None
-                result = desk.run(args.seed, args.driver, args.helper_app, autopilot=autopilot,
+                result = desk.run(args.seed, reflex.sign_as_window(args.driver), args.helper_app, autopilot=autopilot,
                                   pointer_ms=args.pointer_ms)
         print(json.dumps(result, indent=2, allow_nan=False))
         return int(args.command in ('judge', 'run') and not result['passed'])

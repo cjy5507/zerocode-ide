@@ -525,17 +525,13 @@ fn launch_at(app: &Path) -> Result<Launched, ComputerUseError> {
 
     // `open -n`: a new instance, launched by LaunchServices so that TCC
     // sees the helper bundle and not this window (module comment). The
-    // environment does not cross that launch, so the debug-only peer
-    // fallback travels as `--env`; the per-launch 0600 token still
-    // authenticates the exact socket session either way.
+    // environment does not cross that launch, so the guard's table — the
+    // pace and the session count — travels as `--env`: the helper keeps no
+    // numbers of its own.
     let mut command = crate::proc::quiet_command("/usr/bin/open");
-    command.arg("-n").arg(app);
-    if cfg!(debug_assertions) {
-        command.args(["--env", "ZEROCODE_COMPUTER_USE_ALLOW_UNBUNDLED=1"]);
-    }
-    // The guard's table — the pace and the session count — travels the
-    // same way: the helper keeps no numbers of its own.
     command
+        .arg("-n")
+        .arg(app)
         .arg("--env")
         .arg(guard_table_env())
         .arg("--args")
@@ -794,8 +790,8 @@ impl Drop for Session {
     }
 }
 
-/// The pid on the far end of a connected UNIX socket (`LOCAL_PEERPID`, the
-/// same option the helper reads to authorize *this* side).
+/// The pid on the far end of a connected UNIX socket (`LOCAL_PEERPID`). The
+/// helper finds *this* side by its audit token (`CallerGate`).
 fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<libc::pid_t> {
     use std::os::unix::io::AsRawFd as _;
     const LOCAL_PEERPID: libc::c_int = 2;
@@ -2083,7 +2079,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "live helper + TCC integration; on a machine with both grants the helper refuses the test process as an unauthorized peer (t-3620) — run with --ignored once that is settled, with ZEROCODE_COMPUTER_MACOS_HELPER_APP_PATH naming the built helper"]
+    #[ignore = "live helper + TCC integration; sign this test binary as the window first (tools/signing/sign-as-window.sh), then run with --ignored and ZEROCODE_COMPUTER_MACOS_HELPER_APP_PATH naming the built helper"]
     fn the_built_helper_and_rust_owner_complete_the_authenticated_handshake() {
         super::super::shutdown();
         const TEST_NAME: &str = "authenticated Computer Use handshake";

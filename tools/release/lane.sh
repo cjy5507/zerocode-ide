@@ -1019,7 +1019,11 @@ run_build() {
         [ "$rc" = 0 ] && ! helper_in_bundle "$target" && { printf 'build-app: %s\n' "$WHY" >> "$log"; rc=1; }
       fi
       [ "$rc" = 0 ] && ! check_app_binaries "$target" \
-        && { printf 'build-app: %s\n' "$WHY" >> "$log"; log "build-app: $WHY"; rc=1; } ;;
+        && { printf 'build-app: %s\n' "$WHY" >> "$log"; log "build-app: $WHY"; rc=1; }
+      # The Computer Use helper answers only a window signed with its own certificate (CallerGate.swift).
+      [ "$rc" = 0 ] && [ "$(app_signer "$target/release/bundle/macos/$APP_NAME")" = adhoc ] \
+        && { WHY="the app is signed with no certificate, so Computer Use would not answer it (tools/signing/README.md)"
+             printf 'build-app: %s\n' "$WHY" >> "$log"; log "build-app: $WHY"; rc=1; } ;;
     zo)
       target=$(target_dir zo-release)
       if is_dry; then

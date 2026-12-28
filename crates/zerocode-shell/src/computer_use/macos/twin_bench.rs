@@ -44,8 +44,10 @@
 //! ZEROCODE_TWIN_BASELINE=/Applications/ZeroCode.app/Contents/Resources/ZeroCode\ Computer\ Use.app \
 //! ZEROCODE_TWIN_BUILT=<this build's helper .app> \
 //! ZEROCODE_TWIN_OUT=<dir>/twin-report.json \
-//! cargo test -p zerocode-shell --bin zerocode-shell twin_bench -- --ignored --nocapture --test-threads=1
+//! <test binary signed as the window> twin_bench --ignored --nocapture --test-threads=1
 //! ```
+//!
+//! What a helper answers, and which can be the baseline: see `parallel_bench.rs`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};

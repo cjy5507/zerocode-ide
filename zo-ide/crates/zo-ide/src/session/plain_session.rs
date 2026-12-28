@@ -1331,6 +1331,13 @@ impl PlainSession {
 
     pub(crate) fn invocation_failure(&self) -> Option<&str> { self.invocation.failure.as_deref() }
 
+    /// Whether `/resume` would list this conversation. One whose only turn
+    /// failed before its first answer it would not: that turn took the
+    /// person's words back.
+    pub(crate) fn holds_a_turn(&self) -> bool {
+        runtime::session::TranscriptHead::of_session(self.runtime.session(), Some(0)).has_user_input == Some(true)
+    }
+
     fn apply_invocation_context(&mut self) {
         if let Some(inner) = self.runtime.try_runtime_mut() {
             let context = inner.tool_executor_mut().tool_registry_mut().context();

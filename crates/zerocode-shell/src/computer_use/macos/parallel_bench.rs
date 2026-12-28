@@ -8,8 +8,11 @@
 //! ZEROCODE_PARALLEL_BASELINE=/Applications/ZeroCode.app/Contents/Resources/ZeroCode\ Computer\ Use.app \
 //! ZEROCODE_PARALLEL_BUILT=target/debug/ZeroCode\ Computer\ Use.app \
 //! ZEROCODE_PARALLEL_OUT=<dir>/report.json \
-//! cargo test -p zerocode-shell --bin zerocode-shell parallel_bench -- --ignored --nocapture
+//! <test binary signed as the window> parallel_bench --ignored --nocapture
 //! ```
+//!
+//! A helper answers only a program signed as the window (`tools/signing/README.md`).
+//! One built before 1.1.252 knew no such program and cannot be the baseline.
 //!
 //! The two helpers are measured turn about in one run, so the numbers compare the
 //! helpers and not the machine at two moments.
@@ -771,15 +774,13 @@ fn parallel_bench() {
 /// however many apps). A count of pointers starts with none shown
 /// (`none_shown`), and what each helper holds is read with four apps counted
 /// and after the first and the last stop, so pointers drawn and cleared over
-/// and over show what they leave behind. Build it in a folder named `target`:
-/// a helper admits a test only from `target/debug/deps`, and the build line's
-/// own folder is not one.
+/// and over show what they leave behind.
 ///
 /// ```text
-/// CARGO_TARGET_DIR=<checkout>/target ZEROCODE_PARALLEL_FIXTURE=… \
+/// ZEROCODE_PARALLEL_FIXTURE=… \
 /// ZEROCODE_PARALLEL_BASELINE=<the helper built before> ZEROCODE_PARALLEL_BUILT=<the helper built here> \
 /// ZEROCODE_PARALLEL_OUT=… \
-/// cargo test -p zerocode-shell --bin zerocode-shell parallel_bench_pointer -- --ignored --nocapture
+/// <test binary signed as the window> parallel_bench_pointer --ignored --nocapture
 /// ```
 #[test]
 #[ignore = "drives the signed helper against owned fixtures; run by hand, see the module comment"]

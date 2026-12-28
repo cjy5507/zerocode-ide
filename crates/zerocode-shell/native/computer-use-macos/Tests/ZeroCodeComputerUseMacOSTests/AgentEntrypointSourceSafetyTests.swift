@@ -46,6 +46,24 @@ final class AgentEntrypointSourceSafetyTests: XCTestCase {
         XCTAssertFalse(source.contains("unlink(socketPath)"))
     }
 
+    /// Who may talk to the helper is asked of the caller's signature and of nothing else: not of its
+    /// name, its parent or its bundle id, nor of anything the launch sets. The gate itself is held
+    /// with real signatures by `tools/signing/tests/test_helper_callers.py`.
+    func testAConnectionIsLetInByItsSignatureAlone() throws {
+        let source = try agentEntrypointSource()
+        let start = try XCTUnwrap(source.range(of: "func handleConnection("))
+        let end = try XCTUnwrap(source.range(of: "private func disconnectSession(", range: start.upperBound..<source.endIndex))
+        let body = String(source[start.lowerBound..<end.lowerBound])
+        XCTAssertEqual(source.components(separatedBy: "= CallerGate()").count - 1, 1)
+        XCTAssertTrue(body.contains("let authorizedPeer = callers.admits(fd)\n"))
+        XCTAssertEqual(body.components(separatedBy: "authorizedPeer: ").count, body.components(separatedBy: "authorizedPeer: authorizedPeer").count)
+        // The capture road and the guard's table: nothing else is read from what a launch sets.
+        XCTAssertEqual(source.components(separatedBy: "processInfo.environment").count - 1, 2)
+        // The bundle id says which windows the helper leaves alone; its five askers are none of them this road.
+        XCTAssertEqual(source.components(separatedBy: "isTrustedZeroCodeApplication(").count - 1, 6)
+        XCTAssertFalse(body.contains("isTrustedZeroCodeApplication("))
+    }
+
     func testSyntheticModifiersHaveGuaranteedReleaseAndModifiedClicksUseFlags() throws {
         let source = try agentEntrypointSource()
 

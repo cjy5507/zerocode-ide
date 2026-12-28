@@ -1,6 +1,8 @@
 import os
 import json
 from pathlib import Path
+import plistlib
+import re
 import subprocess
 import tempfile
 import unittest
@@ -61,7 +63,7 @@ class Signing(unittest.TestCase):
         import plistlib
         app = self.root / 'helper.app'
         (app / 'Contents').mkdir(parents=True)
-        (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': 'test.helper'}))
+        (app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIdentifier': 'test.helper', 'ZeroCodeGrantGeneration': '7'}))
         self.stub('codesign', 'exit 0\n')
         for available in (True, False):
             with self.subTest(available=available):
@@ -70,12 +72,39 @@ class Signing(unittest.TestCase):
                 result = subprocess.run(['bash', str(SIGNING / 'sign-computer-use.sh'), str(app)], env=self.env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = self.log.read_text()
+                self.assertIn('--options runtime ', calls)
                 if available:
-                    self.assertIn(f'certificate leaf = H"{FINGERPRINT}"', calls)
+                    self.assertIn(f'certificate leaf = H"{FINGERPRINT}" and info[ZeroCodeGrantGeneration] >= "7"', calls)
                     self.assertNotIn('--deep', calls)
                 else:
                     self.assertIn('--sign -', calls)
                     self.assertIn('identity=adhoc', result.stderr)
+
+    def test_a_window_built_here_is_signed_as_the_window_and_run_starts_it_even_unsigned(self):
+        program = self.root / 'a window'
+        program.write_text('#!/bin/bash\nprintf "%s\\n" "started $*" >> "$SIGNING_TEST_LOG"\n')
+        program.chmod(0o755)
+        self.stub('codesign', 'cp "$5" "$SIGNING_TEST_LOG.keys"\n')
+        signed = f'--force --options runtime --entitlements KEYS --sign {FINGERPRINT} --timestamp=none --identifier dev.zerocode.app {program}'
+        for available, flags, want, said in [
+                (True, [], 0, [signed]),
+                (True, ['--run'], 0, [signed, 'started one two three']),
+                (False, [], 1, []),
+                (False, ['--run'], 0, ['started one two three'])]:
+            with self.subTest(available=available, flags=flags):
+                self.log.unlink(missing_ok=True)
+                self.stub('security', f'echo \'1) {FINGERPRINT} "ZeroCode Local Signing"\'\n' if available else 'exit 1\n')
+                result = subprocess.run(['bash', str(SIGNING / 'sign-as-window.sh'), *flags, str(program), 'one', 'two three'],
+                                        env=dict(self.env, CI='true'), capture_output=True, text=True)
+                self.assertEqual(result.returncode, want, result.stderr)
+                calls = [re.sub('(?<=--entitlements )[^ ]+', 'KEYS', line)
+                         for line in self.log.read_text().splitlines() if not line.startswith('find-identity')]
+                self.assertEqual(calls, said)
+                self.assertEqual('Computer Use will not answer' in result.stderr, not available and bool(flags))
+        # The installed window's own keys, and library validation off for Chromium.
+        keys = plistlib.loads((self.root / 'calls.keys').read_bytes())
+        self.assertTrue(keys.pop('com.apple.security.cs.disable-library-validation'))
+        self.assertEqual(keys, plistlib.loads((ROOT / 'crates/zerocode-shell/app.entitlements.plist').read_bytes()))
 
     def test_stage_zo_signs_under_a_developer_id_before_tauri_seals_the_app(self):
         # tauri copies bundle.resources as data and signs only the code it

@@ -23,7 +23,7 @@ use crate::json::JsonValue;
 
 use super::{
     current_time_millis, generate_session_id, parse_jsonl_record, ContentBlock,
-    ConversationMessage, Session, SessionError, SessionFork, SessionJsonlRecord,
+    ConversationMessage, Session, SessionCompaction, SessionError, SessionFork, SessionJsonlRecord,
 };
 
 /// What a listing shows for one transcript.
@@ -34,12 +34,14 @@ pub struct TranscriptHead {
     pub created_at_ms: u64,
     pub fork: Option<SessionFork>,
     /// The first non-empty text block of the first meaningful user prompt, cut to the
-    /// `preview_chars` the reader asked for. `None` when no preview was asked,
+    /// `preview_chars` the reader asked for; where a fold kept no prompt, what its
+    /// summary tells of them. `None` when no preview was asked,
     /// when nobody spoke into the session, or when the first user message has
     /// no text (an image alone).
     pub first_user_text: Option<String>,
     /// Whether a meaningful user prompt was found, independently of a text
-    /// preview. Images count as input. `None` means only the header was read.
+    /// preview. Images count as input, and so does a fold: there was something
+    /// to fold. `None` means only the header was read.
     pub has_user_input: Option<bool>,
 }
 
@@ -54,6 +56,7 @@ impl TranscriptHead {
         let mut parsed_records = 0usize;
         let mut meta: Option<HeaderFields> = None;
         let mut first_user: Option<Option<String>> = None;
+        let mut folded: Option<Option<String>> = None;
         loop {
             line.clear();
             if reader.read_line(&mut line)? == 0 {
@@ -99,12 +102,16 @@ impl TranscriptHead {
                         first_user = Some(preview_chars.and_then(|n| first_text(&message, n)));
                     }
                 }
-                SessionJsonlRecord::Compaction(_) => {}
+                SessionJsonlRecord::Compaction(fold) => {
+                    folded = Some(preview_chars.and_then(|n| folded_text(&fold, n)));
+                }
             }
             if meta.is_some() && (preview_chars.is_none() || first_user.is_some()) {
                 break;
             }
         }
+        // One long turn folded keeps its last steps, none of them a prompt.
+        let first_user = first_user.or(folded);
         let header = meta.unwrap_or_else(HeaderFields::absent);
         Ok(Self {
             session_id: header.session_id,
@@ -120,15 +127,18 @@ impl TranscriptHead {
     /// streaming read is pinned against, and the road a non-JSONL file takes.
     #[must_use]
     pub fn of_session(session: &Session, preview_chars: Option<usize>) -> Self {
-        let first_user = preview_chars.and_then(|_| session.messages.iter().find(|message| has_user_input(message)));
-        let first_user_text = preview_chars.and_then(|n| first_user.and_then(|message| first_text(message, n)));
+        let first_user = preview_chars.and_then(|n| {
+            let kept = session.messages.iter().find(|message| has_user_input(message));
+            kept.map(|message| first_text(message, n))
+                .or_else(|| session.compaction.as_ref().map(|fold| folded_text(fold, n)))
+        });
         Self {
             session_id: session.session_id.clone(),
             name: session.name.clone(),
             created_at_ms: session.created_at_ms,
             fork: session.fork.clone(),
-            first_user_text,
             has_user_input: preview_chars.map(|_| first_user.is_some()),
+            first_user_text: first_user.flatten(),
         }
     }
 
@@ -168,12 +178,26 @@ impl HeaderFields {
 /// The first non-empty text block of `message`, cut to `chars` characters.
 fn first_text(message: &ConversationMessage, chars: usize) -> Option<String> {
     message.blocks.iter().find_map(|block| match block {
-        ContentBlock::Text { text } => {
-            let cut: String = text.trim_start().chars().take(chars).collect();
-            (!cut.is_empty()).then_some(cut)
-        }
+        ContentBlock::Text { text } => beginning(text, chars),
         _ => None,
     })
+}
+
+/// What a fold tells of the prompts it did not keep: the first of them, else
+/// what was asked for, else the first line of its summary that is neither a
+/// tag nor a heading.
+fn folded_text(fold: &SessionCompaction, chars: usize) -> Option<String> {
+    let anchor = fold.anchor.as_ref();
+    let told = anchor.and_then(|anchor| anchor.user_messages.first()).map(String::as_str);
+    let asked = anchor.and_then(|anchor| anchor.intent.lines().next());
+    let said = fold.summary.lines().find(|line| !line.starts_with('<') && !line.ends_with(':'));
+    [told, asked, said].into_iter().flatten().find_map(|text| beginning(text.trim_start_matches(['-', '*', ' ']), chars))
+}
+
+/// The first `chars` characters of `text`, when it says anything.
+fn beginning(text: &str, chars: usize) -> Option<String> {
+    let cut: String = text.trim_start().chars().take(chars).collect();
+    (!cut.is_empty()).then_some(cut)
 }
 
 /// The loader's torn-append rule, streamed: a line that is not JSON at all and
@@ -201,7 +225,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::TranscriptHead;
-    use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session, SessionFork};
+    use crate::session::{AnchorSummary, ContentBlock, ConversationMessage, MessageRole, Session, SessionFork};
 
     const PREVIEW: usize = 60;
 
@@ -341,6 +365,39 @@ mod tests {
         let head = assert_agrees(&empty, Some(PREVIEW));
         assert_eq!(head.first_user_text, None);
         assert_eq!(head.has_user_input, Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One long turn that was folded keeps only its last steps. The person's
+    /// words stand in the summary alone, and the conversation stays theirs.
+    #[test]
+    fn a_fold_that_kept_no_prompt_still_tells_what_was_asked() {
+        let dir = scratch("folded");
+        let listed_as = |name: &str, kept: Vec<ConversationMessage>, anchor: Option<AnchorSummary>| {
+            let path = dir.join(name);
+            let mut session = session_with(kept);
+            session.record_compaction_with_anchor("<summary>\n5. Problem Solving:\n- The parser is slow\n</summary>", 8, anchor);
+            session.save_to_path(&path).expect("save");
+            drop(session);
+            assert_eq!(assert_agrees(&path, None).has_user_input, None, "{name}: only the header was read");
+            let head = assert_agrees(&path, Some(PREVIEW));
+            assert_eq!(head.has_user_input, Some(true), "{name}");
+            head.first_user_text.expect("a text for the row")
+        };
+        let last_steps = || vec![text(MessageRole::System, "the summary"), text(MessageRole::Assistant, "the last step")];
+        let told = AnchorSummary {
+            intent: "- Repair the parser\n- Then the printer".into(),
+            user_messages: vec!["\"fix the parser\"".into(), "\"go on\"".into()],
+            ..AnchorSummary::default()
+        };
+        let asked = AnchorSummary { user_messages: Vec::new(), ..told.clone() };
+        assert_eq!(listed_as("told.jsonl", last_steps(), Some(told.clone())), "\"fix the parser\"");
+        assert_eq!(listed_as("asked.jsonl", last_steps(), Some(asked)), "Repair the parser");
+        assert_eq!(listed_as("bare.jsonl", last_steps(), None), "The parser is slow");
+        // A prompt that still stands in the transcript goes first, as before.
+        let mut spoken = last_steps();
+        spoken.push(text(MessageRole::User, "and now the printer"));
+        assert_eq!(listed_as("spoken.jsonl", spoken, Some(told)), "and now the printer");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

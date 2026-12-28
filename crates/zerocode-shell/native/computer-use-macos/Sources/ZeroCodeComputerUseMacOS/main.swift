@@ -9022,13 +9022,14 @@ private final class ButtonTarget: NSObject {
     }
 }
 
-private final class SocketListener: @unchecked Sendable {
+final class SocketListener: @unchecked Sendable {
     private let socketPath: String
     private let token: String?
     private let onSessionClaimed: () -> Void
     private let onSessionClosed: () -> Void
     private let provider = Provider()
     private let lanes = LaneLocks()
+    private let callers = CallerGate()
     private let sessionLock = NSLock()
     private var sessionOwnership = AgentSessionOwnership()
     private var lastConnectionID: UInt64 = 0
@@ -9138,7 +9139,7 @@ private final class SocketListener: @unchecked Sendable {
         return AgentSessionConnectionID(rawValue: lastConnectionID)
     }
 
-    private func handleConnection(_ fd: Int32, connectionID: AgentSessionConnectionID) {
+    func handleConnection(_ fd: Int32, connectionID: AgentSessionConnectionID) {
         var registeredSession = false
         var hangupMonitor: AuthenticatedConnectionHangupMonitor?
         defer {
@@ -9148,7 +9149,7 @@ private final class SocketListener: @unchecked Sendable {
             }
             close(fd)
         }
-        let authorizedPeer = peerProcessId(fd).map(isAuthorizedAgentPeer) == true
+        let authorizedPeer = callers.admits(fd)
         let decoder = JSONDecoder()
         var reader = BoundedLineReader()
         while let data = try? reader.next(read: { buffer in
@@ -9158,9 +9159,10 @@ private final class SocketListener: @unchecked Sendable {
             return count
         }) {
             let keepReading = autoreleasepool { () -> Bool in
-                guard let request = try? decoder.decode(Request.self, from: data)
+                // The window writes requests and nothing else: a line that is none ends its connection.
+                guard data.first == UInt8(ascii: "{"), let request = try? decoder.decode(Request.self, from: data)
                 else {
-                    return true
+                    return false
                 }
                 if !registeredSession && isAuthenticatedAgentSession(
                     expectedToken: token,
@@ -9228,80 +9230,16 @@ private func existingPathMode(_ path: String) -> mode_t? {
     return statInfo.st_mode
 }
 
-private func peerProcessId(_ fd: Int32) -> pid_t? {
-    var pid = pid_t(0)
-    var length = socklen_t(MemoryLayout<pid_t>.size)
-    let result = withUnsafeMutablePointer(to: &pid) { pointer in
-        getsockopt(fd, 0, 2, pointer, &length)
-    }
-    return result == 0 && pid > 0 ? pid : nil
-}
-
-private func isAuthorizedAgentPeer(_ pid: pid_t) -> Bool {
-    guard let command = processCommand(pid),
-          command.contains("zerocode-shell") || command.contains("zerocode_shell-")
-    else {
-        return false
-    }
-    if isTrustedZeroCodeApplication(pid) {
-        return true
-    }
-    guard let parentPid = parentProcessId(pid) else { return false }
-    if isTrustedZeroCodeApplication(parentPid) {
-        return true
-    }
-    // Development builds are not app bundles and therefore have no
-    // NSRunningApplication bundle identity. The Rust owner opts into this
-    // narrow fallback only in debug builds; the per-launch 0600 token still
-    // authenticates the exact socket session.
-    return ProcessInfo.processInfo.environment["ZEROCODE_COMPUTER_USE_ALLOW_UNBUNDLED"] == "1"
-        && (command.contains("/target/debug/zerocode-shell")
-            || command.contains("/target/release/zerocode-shell")
-            || command.contains("/target/debug/deps/zerocode_shell-"))
-}
-
+/// Whether `pid` is a ZeroCode window, by its bundle id: what the helper never
+/// presses, and lists as its own. Wide on purpose, so that a window of another
+/// build is left alone too. It lets nobody in; `CallerGate` does.
 private func isTrustedZeroCodeApplication(_ pid: pid_t) -> Bool {
     guard let app = NSRunningApplication(processIdentifier: pid),
           let bundleId = app.bundleIdentifier
     else {
         return false
     }
-    // Why: dev validation runs from per-worktree wrapper apps with stable
-    // ZeroCode-owned bundle ids; the sidecar peer check must still authorize them.
     return bundleId == "dev.zerocode.app" || bundleId.hasPrefix("dev.zerocode.app.dev.")
-}
-
-private func parentProcessId(_ pid: pid_t) -> pid_t? {
-    guard let output = processField(pid: pid, field: "ppid=") else {
-        return nil
-    }
-    let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard let parentPid = pid_t(trimmed), parentPid > 1 else {
-        return nil
-    }
-    return parentPid
-}
-
-private func processCommand(_ pid: pid_t) -> String? {
-    return processField(pid: pid, field: "command=")
-}
-
-private func processField(pid: pid_t, field: String) -> String? {
-    let process = Process()
-    let pipe = Pipe()
-    process.executableURL = URL(fileURLWithPath: "/bin/ps")
-    process.arguments = ["-p", "\(pid)", "-o", field]
-    process.standardOutput = pipe
-    process.standardError = Pipe()
-    do {
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8)
-    } catch {
-        return nil
-    }
 }
 
 @MainActor
@@ -9370,7 +9308,7 @@ func handleRequest(
         return ["id": request.id, "ok": false, "error": ["code": "permission_denied", "message": "invalid computer-use agent token"]]
     }
     if expectedToken != nil && !authorizedPeer {
-        return ["id": request.id, "ok": false, "error": ["code": "permission_denied", "message": "computer-use agent peer is not authorized"]]
+        return ["id": request.id, "ok": false, "error": ["code": "provider_incompatible", "message": "computer-use agent peer is not authorized: the helper answers only the ZeroCode window signed with the same certificate as itself. If ZeroCode was updated while it was running, restart ZeroCode"]]
     }
     if request.method == "terminate" {
         DispatchQueue.main.async {

@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use zerocode_core::computer_use::{
     COMPUTER_USE_PROTOCOL_VERSION, ComputerPermissionReport, ComputerPermissionState, guard_table,
 };
+use zerocode_core::computer_use_protocol::error_code;
 
 use super::{Launched, Session, peer_pid};
 use crate::computer_use::ComputerUseError;
@@ -30,7 +31,7 @@ use crate::computer_use::session::ProviderSession as _;
 /// The helper's words for a request whose token is not the session's.
 const WRONG_TOKEN: &str = "invalid computer-use agent token";
 /// The helper's words for a peer it does not authorize.
-const STRANGE_PEER: &str = "computer-use agent peer is not authorized";
+const STRANGE_PEER: &str = "computer-use agent peer is not authorized: the helper answers only the ZeroCode window signed with the same certificate as itself. If ZeroCode was updated while it was running, restart ZeroCode";
 /// The stop reason the person's chord writes in the helper (`StopReason`).
 const CHORD: &str = zerocode_core::computer_use::STOP_REASON_HOTKEY;
 
@@ -420,11 +421,11 @@ fn serve(stream: &UnixStream, shared: &Shared) {
                 peer,
                 token_ok,
             });
-        let refused = |message: &str| json!({ "id": id, "ok": false, "error": { "code": "permission_denied", "message": message } });
+        let refused = |code: &str, message: &str| json!({ "id": id, "ok": false, "error": { "code": code, "message": message } });
         let said = if !token_ok {
-            refused(WRONG_TOKEN)
+            refused(error_code::PERMISSION_DENIED, WRONG_TOKEN)
         } else if peer.is_none() || peer != own {
-            refused(STRANGE_PEER)
+            refused(error_code::PROVIDER_INCOMPATIBLE, STRANGE_PEER)
         } else {
             match answer(&method, &params, shared) {
                 Ok(result) => json!({ "id": id, "ok": true, "result": result }),
@@ -552,7 +553,6 @@ pub(super) fn probe_outcome() -> Option<Result<ComputerPermissionReport, Compute
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zerocode_core::computer_use_protocol::error_code;
 
     const TOKEN: &str = "stand-in-token";
 
