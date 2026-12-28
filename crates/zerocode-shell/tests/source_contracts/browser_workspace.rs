@@ -137,6 +137,13 @@ fn visibility_decision_and_bounds_run_together_on_the_native_ui_thread() {
 }
 
 #[test]
+fn the_words_the_window_is_started_with_are_no_switches_of_the_browser_engine() {
+    let start = block_after(CEF, "fn initialize(");
+    assert!(start.contains("command_line_args_disabled: 1,"));
+    assert!(start.contains("remote_debugging_port: 0,"));
+}
+
+#[test]
 fn managed_popups_use_one_deferred_backend_route_with_the_captured_revision() {
     // CEF's `on_before_popup` builds the window and takes its own gate below;
     // only `on_open_urlfrom_tab` still walks the pane.

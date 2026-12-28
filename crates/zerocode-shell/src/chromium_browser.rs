@@ -460,6 +460,9 @@ fn initialize(app: &AppHandle, root_cache: &Path) -> Result<(), String> {
         cache_path: CefString::from(root_cache.to_string_lossy().as_ref()),
         persist_session_cookies: 1,
         remote_debugging_port: 0,
+        // Any program of this user can start the window with words of its own:
+        // as Chromium's switches they open a debugging port or another proxy.
+        command_line_args_disabled: 1,
         ..Default::default()
     };
     // The engine puts in a SIGCHLD handler that does nothing (measured
