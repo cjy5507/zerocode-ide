@@ -10,7 +10,9 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
   exec bash "$SIGNING_DIR/sign-developer-id.sh" "$app" "$bundle_id"
 fi
 if fingerprint=$(bash "$SIGNING_DIR/ensure-local-identity.sh"); then
-  requirement="=designated => identifier \"$bundle_id\" and certificate leaf = H\"$fingerprint\""
+  # What macOS records with a grant: this generation of the helper or a later one.
+  generation=$(/usr/libexec/PlistBuddy -c 'Print :ZeroCodeGrantGeneration' "$app/Contents/Info.plist")
+  requirement="=designated => identifier \"$bundle_id\" and certificate leaf = H\"$fingerprint\" and info[ZeroCodeGrantGeneration] >= \"$generation\""
   codesign --force --options runtime --sign "$fingerprint" --timestamp=none --requirements "$requirement" "$app"
 else
   echo 'Computer Use identity=adhoc: local signing unavailable; rebuilt helpers may need permissions --reset' >&2

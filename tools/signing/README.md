@@ -34,8 +34,9 @@ Developer ID signing and notarization for distribution are outside this local si
 ## Whom the helper answers
 
 The helper answers one caller: `dev.zerocode.app`, signed with the certificate
-the helper itself is signed with (`CallerGate.swift`). There is no switch to
-widen this, so a program built here is signed before it talks to the helper:
+the helper itself is signed with and run with hardened runtime
+(`CallerGate.swift`). There is no switch to widen this, so a program built here
+is signed before it talks to the helper:
 
 - `just shell` signs the window it starts (`sign-as-window.sh --run`).
 - A test binary: `bash tools/signing/sign-as-window.sh target/debug/deps/zerocode_shell-…`.

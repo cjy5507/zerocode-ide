@@ -4,7 +4,8 @@ import Foundation
 import Security
 
 /// Whom the helper answers: the ZeroCode window, signed with the certificate
-/// the helper itself is signed with.
+/// the helper itself is signed with and run with hardened runtime, which keeps
+/// other programs' code out of it.
 ///
 /// The caller is found by the audit token of its connection, and macOS checks
 /// its running code against both the name and the certificate. A window built
@@ -35,7 +36,7 @@ public struct CallerGate: Sendable {
               SecRequirementCreateWithString(requirement as CFString, [], &needed) == errSecSuccess, let needed,
               let caller = Self.caller(on: connection)
         else { return false }
-        return SecCodeCheckValidity(caller, [], needed) == errSecSuccess
+        return SecCodeCheckValidity(caller, [], needed) == errSecSuccess && Self.hardened(caller)
     }
 
     private static func caller(on connection: Int32) -> SecCode? {
@@ -48,18 +49,28 @@ public struct CallerGate: Sendable {
         return code
     }
 
+    private static func hardened(_ code: SecCode) -> Bool {
+        guard let flags = signature(of: code)?[kSecCodeInfoFlags] as? UInt32 else { return false }
+        return SecCodeSignatureFlags(rawValue: flags).contains(.runtime)
+    }
+
     /// The certificate this process is signed with, as a requirement names it:
     /// its SHA-1.
     private static func ownCertificate() -> String? {
         var code: SecCode?
-        var file: SecStaticCode?
-        var facts: CFDictionary?
         guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
-              SecCodeCopyStaticCode(code, [], &file) == errSecSuccess, let file,
-              SecCodeCopySigningInformation(file, SecCSFlags(rawValue: kSecCSSigningInformation), &facts) == errSecSuccess,
-              let chain = (facts as NSDictionary?)?[kSecCodeInfoCertificates] as? [SecCertificate],
-              let leaf = chain.first
+              let leaf = (signature(of: code)?[kSecCodeInfoCertificates] as? [SecCertificate])?.first
         else { return nil }
         return Insecure.SHA1.hash(data: SecCertificateCopyData(leaf) as Data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// What the signature of a running program says of it.
+    private static func signature(of code: SecCode) -> NSDictionary? {
+        var file: SecStaticCode?
+        var facts: CFDictionary?
+        guard SecCodeCopyStaticCode(code, [], &file) == errSecSuccess, let file,
+              SecCodeCopySigningInformation(file, SecCSFlags(rawValue: kSecCSSigningInformation), &facts) == errSecSuccess
+        else { return nil }
+        return facts
     }
 }

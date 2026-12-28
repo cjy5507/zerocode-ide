@@ -1,5 +1,5 @@
 """The Computer Use helper answers one caller: the window, signed with the
-helper's own certificate. Held on the helper's own gate (CallerGate.swift) with
+helper's own certificate and hardened. Held on the helper's own gate (CallerGate.swift) with
 real signatures over a real socket: two throwaway identities, which this Mac
 trusts no more than another Mac trusts ours, in a keychain and a keychain list
 of the test's own."""
@@ -99,14 +99,14 @@ class HelperCallers(unittest.TestCase):
         said = run(openssl, 'x509', '-in', cert, '-noout', '-fingerprint', '-sha1').stdout
         return said.strip().split('=')[1].replace(':', '')
 
-    def sign(self, path, identity, identifier):
-        run('codesign', '--force', '--sign', identity, '--timestamp=none', '--identifier', identifier, path, env=self.env)
+    def sign(self, path, identity, identifier, options=('--options', 'runtime')):
+        run('codesign', '--force', *options, '--sign', identity, '--timestamp=none', '--identifier', identifier, path, env=self.env)
         return path
 
-    def copy(self, name, identity=None, identifier=None):
+    def copy(self, name, identity=None, identifier=None, **more):
         path = pathlib.Path(tempfile.mkdtemp(dir=self.root)) / name
         shutil.copy(self.root / ('listener' if name == 'helper' else 'caller'), path)
-        return self.sign(path, identity, identifier) if identity else path
+        return self.sign(path, identity, identifier, **more) if identity else path
 
     def helper(self, identity):
         """A listener signed as the helper; answers whether a started caller was let in."""
@@ -134,6 +134,7 @@ class HelperCallers(unittest.TestCase):
                 ('the name with no certificate', self.copy('zerocode-shell', ADHOC, WINDOW), 'out'),
                 ('the certificate under another name', self.copy('zerocode-shell', self.ours, 'zo'), 'out'),
                 ('a program as the linker left it', self.copy('zerocode-shell'), 'out'),
+                ('the window without hardened runtime', self.copy('window', self.ours, WINDOW, options=()), 'out'),
                 ('the window again', self.copy('window', self.ours, WINDOW), 'in')]:
             with self.subTest(who):
                 self.assertEqual(says(self.start(caller)), want)
