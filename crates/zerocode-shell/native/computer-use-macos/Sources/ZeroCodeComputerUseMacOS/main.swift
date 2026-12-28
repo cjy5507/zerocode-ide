@@ -10467,21 +10467,23 @@ private enum DesktopApps {
     }
 
     /// Whether the person chose what is in front since `launchedAt`, a system
-    /// uptime. The HID system's table counts what came through the input devices.
+    /// uptime, by either table that counts input (`DesktopBorrowHost.inputTables`).
     /// The helper's process input (`HandRoute.process`, CGEventHandPoster)
     /// and window input (WindowEventEncoding, a private source) go by
-    /// `postToPid` into one process's queue and never pass the HID system,
-    /// so its ages do not count them. Its desktop input is posted at the
-    /// HID tap and may count; DesktopBorrowHost stamps each such post and
-    /// `FrontWatch.personChose` takes a matching age for it. Read from the code, not
-    /// measured on a person's machine.
+    /// `postToPid` into one process's queue, and neither table counts them.
+    /// Its desktop input is posted at the HID tap and may count;
+    /// DesktopBorrowHost stamps each such post and `FrontWatch.personChose`
+    /// takes a matching age for it.
     private static func personChose(since launchedAt: TimeInterval) -> Bool {
-        FrontWatch.personChose(
-            sinceLaunch: ProcessInfo.processInfo.systemUptime - launchedAt,
-            reading: DesktopBorrowHost.reading(),
-            commandHeld: FrontWatch.choosesAnApp(CGEventSource.flagsState(.hidSystemState)),
-            sinceClick: pressEvents.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
-        )
+        let sinceLaunch = ProcessInfo.processInfo.systemUptime - launchedAt
+        let reading = DesktopBorrowHost.reading()
+        let commandHeld = FrontWatch.choosesAnApp(CGEventSource.flagsState(.hidSystemState))
+        return DesktopBorrowHost.inputTables.contains { table in
+            FrontWatch.personChose(
+                sinceLaunch: sinceLaunch, reading: reading, commandHeld: commandHeld,
+                sinceClick: DesktopBorrowHost.since(pressEvents, in: table)
+            )
+        }
     }
 
     private static func giveBack(to front: NSRunningApplication) {
@@ -11228,10 +11230,21 @@ enum DesktopBorrowHost {
         }
     }
 
+    /// Where the system counts input: this Mac's own devices, and everything
+    /// that came into the login session. The hand of a person who works through
+    /// Screen Sharing is only in the second. What goes to one process by
+    /// `postToPid` is in neither (measured 12-29).
+    static let inputTables: [CGEventSourceStateID] = [.hidSystemState, .combinedSessionState]
+
+    /// Seconds since the newest of these events, by one table.
+    static func since(_ types: [CGEventType], in table: CGEventSourceStateID) -> Double {
+        types.map { CGEventSource.secondsSinceLastEventType(table, eventType: $0) }.min() ?? .infinity
+    }
+
     static func pressPerson() -> PressCertainty.Person? {
         guard let foreground = frontPidNow(), foreground > 0 else { return nil }
-        let counts = (pointerEvents + [.keyDown, .keyUp, .flagsChanged]).map {
-            CGEventSource.counterForEventType(.hidSystemState, eventType: $0)
+        let counts = inputTables.flatMap { table in
+            (pointerEvents + [.keyDown, .keyUp, .flagsChanged]).map { CGEventSource.counterForEventType(table, eventType: $0) }
         }
         return PressCertainty.Person(foreground: foreground, events: counts)
     }
@@ -11243,15 +11256,16 @@ enum DesktopBorrowHost {
         let ownWarp = ownWarpAt
         lock.unlock()
         let at = now()
-        func since(_ types: [CGEventType]) -> Double {
-            types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
-        }
+        // Held buttons and modifiers are asked of the devices alone: the session
+        // holds down whatever this helper is holding down too.
         return DesktopBorrow.Reading(
-            sinceKey: since([.keyDown, .flagsChanged]),
-            sincePointer: since(pointerEvents),
+            sinceKey: since([.keyDown, .flagsChanged], in: .hidSystemState),
+            sincePointer: since(pointerEvents, in: .hidSystemState),
+            sinceSessionKey: since([.keyDown, .flagsChanged], in: .combinedSessionState),
+            sinceSessionPointer: since(pointerEvents, in: .combinedSessionState),
             buttonHeld: buttons.contains { CGEventSource.buttonState(.hidSystemState, button: $0) },
             modifierHeld: !CGEventSource.flagsState(.hidSystemState).intersection(chordFlags).isEmpty,
-            sinceModifier: since([.flagsChanged]),
+            sinceModifier: since([.flagsChanged], in: .hidSystemState),
             sinceOwnKey: ownKey.map { at - $0 },
             sinceOwnPointer: ownPointer.map { at - $0 },
             sinceOwnWarp: ownWarp.map { at - $0 }

@@ -42,6 +42,10 @@ public enum DesktopBorrow {
     public struct Reading: Equatable {
         public var sinceKey: Double
         public var sincePointer: Double
+        /// The same by the login session's table. A person who works through
+        /// Screen Sharing touches no device of this Mac: only this one has them.
+        public var sinceSessionKey: Double
+        public var sinceSessionPointer: Double
         public var buttonHeld: Bool
         public var modifierHeld: Bool
         public var sinceModifier: Double
@@ -53,6 +57,8 @@ public enum DesktopBorrow {
         public init(
             sinceKey: Double,
             sincePointer: Double,
+            sinceSessionKey: Double = .infinity,
+            sinceSessionPointer: Double = .infinity,
             buttonHeld: Bool = false,
             modifierHeld: Bool = false,
             sinceModifier: Double = .infinity,
@@ -62,6 +68,8 @@ public enum DesktopBorrow {
         ) {
             self.sinceKey = sinceKey
             self.sincePointer = sincePointer
+            self.sinceSessionKey = sinceSessionKey
+            self.sinceSessionPointer = sinceSessionPointer
             self.buttonHeld = buttonHeld
             self.modifierHeld = modifierHeld
             self.sinceModifier = sinceModifier
@@ -82,15 +90,21 @@ public enum DesktopBorrow {
         return system
     }
 
-    /// Whether the person is on a device this very moment.
+    /// Whether the person is on a device this very moment. Each table is told
+    /// from this helper's own posts by itself: one may hold our post as its last
+    /// event while the other still holds the person's.
     public static func busy(_ reading: Reading) -> Busy? {
         if reading.buttonHeld { return .pointing }
-        let pointer = personAge(system: reading.sincePointer, own: reading.sinceOwnPointer, reading.sinceOwnWarp)
-        if pointer < pointerQuietSeconds { return .pointing }
+        let pointer = [reading.sincePointer, reading.sinceSessionPointer].contains {
+            personAge(system: $0, own: reading.sinceOwnPointer, reading.sinceOwnWarp) < pointerQuietSeconds
+        }
+        if pointer { return .pointing }
         // A modifier held down is a chord on its way, for as long as a chord takes.
         if reading.modifierHeld, reading.sinceModifier < modifierHeldSeconds { return .typing }
-        if personAge(system: reading.sinceKey, own: reading.sinceOwnKey) < keysQuietSeconds { return .typing }
-        return nil
+        let key = [reading.sinceKey, reading.sinceSessionKey].contains {
+            personAge(system: $0, own: reading.sinceOwnKey) < keysQuietSeconds
+        }
+        return key ? .typing : nil
     }
 
     /// How often an act refused for the person's input is run again at most,
