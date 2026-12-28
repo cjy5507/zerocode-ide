@@ -208,6 +208,7 @@ fn computer_use_info_plist() -> String {
 <plist version="1.0">
 <dict>
   <key>ZeroCodePermissionTargets</key><string>__PERMISSION_TARGETS__</string>
+  <key>ZeroCodeGrantGeneration</key><string>2</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>zerocode-computer-use-macos</string>
   <key>CFBundleIdentifier</key><string>dev.zerocode.app.computer-use</string>

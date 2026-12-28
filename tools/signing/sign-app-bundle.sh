@@ -13,23 +13,34 @@ fingerprint=$(bash "$SIGNING_DIR/ensure-local-identity.sh" || true)
 [ -n "$fingerprint" ] ||
   echo 'ZeroCode identity=adhoc: local signing unavailable; a rebuilt app needs ScreenCapture re-grant' >&2
 
-# Never `--options runtime` here. Hardened runtime turns on library validation,
-# which admits only libraries signed by Apple or by the process's own Team ID —
-# and a self-signed identity (adhoc too) has no Team ID, so the shell rejected
-# its own Chromium Embedded Framework at dlopen ("mapping process and mapped
-# file (non-platform) have different Team IDs") and exited before the window
-# (1.3.11, 09-09). Hardened runtime belongs to Developer ID signing, which has
-# a Team ID and is outside this local flow (README). The entitlements still
-# ride along: the same plist a Developer ID re-sign would carry.
+# Hardened runtime on every one of them: no other program's library is loaded
+# into a process that holds the person's grants. It also turns on library
+# validation, which admits only libraries signed by Apple or by the process's
+# own Team ID, and a self-signed identity (adhoc too) has none: the shell once
+# rejected its own Chromium Embedded Framework at dlopen and exited before the
+# window (1.3.11, 09-09). So whatever loads that framework is signed here with
+# library validation off. A Developer ID re-sign has a Team ID and leaves it on.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+loads_chromium() { # ENTITLEMENTS -> the same, for a signer without a Team ID
+  local local_copy
+  local_copy="$work/$(basename "$1")"
+  cp "$SIGNING_DIR/../../crates/zerocode-shell/$1" "$local_copy"
+  /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.disable-library-validation bool true' "$local_copy" >/dev/null
+  printf '%s\n' "$local_copy"
+}
 sign_bundle() { # APP-OR-EXE  [BUNDLE-ID]  [ENTITLEMENTS]
-  local path=$1 id=${2:-} entitlements=${3:-}
-  local extra=(--force)
+  local path=$1 id=${2:-} entitlements=${3:-} generation requirement
+  local extra=(--force --options runtime)
   [ -z "$entitlements" ] || extra+=(--entitlements "$entitlements")
   if [ -z "$fingerprint" ]; then
     codesign "${extra[@]}" --sign - "$path"
   elif [ -n "$id" ]; then
-    codesign "${extra[@]}" --sign "$fingerprint" --timestamp=none \
-      --requirements "=designated => identifier \"$id\" and certificate leaf = H\"$fingerprint\"" "$path"
+    requirement="=designated => identifier \"$id\" and certificate leaf = H\"$fingerprint\""
+    # What macOS records with a grant: this generation or a later one.
+    generation=$(/usr/libexec/PlistBuddy -c 'Print :ZeroCodeGrantGeneration' "$path/Contents/Info.plist" 2>/dev/null || true)
+    [ -z "$generation" ] || requirement+=" and info[ZeroCodeGrantGeneration] >= \"$generation\""
+    codesign "${extra[@]}" --sign "$fingerprint" --timestamp=none --requirements "$requirement" "$path"
   else
     codesign "${extra[@]}" --sign "$fingerprint" --timestamp=none "$path"
   fi
@@ -37,10 +48,9 @@ sign_bundle() { # APP-OR-EXE  [BUNDLE-ID]  [ENTITLEMENTS]
 bundle_id() { /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist"; }
 
 # Inside-out: nested code first, then the sealing outer app.
-cef_entitlements=
 framework="$app/Contents/Frameworks/Chromium Embedded Framework.framework"
 if [ -d "$framework" ]; then
-  cef_entitlements="$SIGNING_DIR/../../crates/zerocode-shell/chromium.entitlements.plist"
+  cef_entitlements=$(loads_chromium chromium.entitlements.plist)
   # CEF's Libraries directory is not discovered by codesign --deep.
   while IFS= read -r -d '' binary; do
     case "$(file -b "$binary")" in
@@ -64,7 +74,8 @@ done
 # lane-built 1.3.48 carried unsigned by this identity.
 zo="$app/Contents/Resources/bin/zo"
 [ -f "$zo" ] && sign_bundle "$zo"
-sign_bundle "$app" "$(bundle_id "$app")" "$cef_entitlements"
+app_entitlements=$(loads_chromium app.entitlements.plist)
+sign_bundle "$app" "$(bundle_id "$app")" "$app_entitlements"
 codesign --verify --strict "$app"
 # The package smoke's nested-code gate: every Mach-O signed like the app, and
 # every nested executable started once from the signed bytes.

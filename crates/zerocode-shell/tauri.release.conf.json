@@ -17,7 +17,7 @@
         "Resources/chromium/stage.json": "bin/chromium/stage.json"
       },
       "minimumSystemVersion": "14.0",
-      "entitlements": "chromium.entitlements.plist"
+      "entitlements": "app.entitlements.plist"
     },
     "resources": {
       "native/ios-emulator-helper/LICENSE-APACHE-2.0": "native/ios-emulator-helper/LICENSE-APACHE-2.0",
