@@ -30,7 +30,9 @@ public struct CallerGate: Sendable {
         }
     }
 
-    /// Whether the program at the other end of `connection` is let in.
+    /// Whether the program at the other end of `connection` is let in. It is
+    /// looked up once more at the end: its process number may have gone to
+    /// another program meanwhile.
     public func admits(_ connection: Int32) -> Bool {
         var needed: SecRequirement?
         guard let requirement,
@@ -58,18 +60,16 @@ public struct CallerGate: Sendable {
     }
 
     /// Whether the process itself opened the other end of `connection`. Every
-    /// connection the window opens is close-on-exec; one that a program finds
-    /// open when it starts never is.
+    /// connection the window opens is close-on-exec, and so is each copy it makes
+    /// of one; what a program finds open when it starts never is.
     private static func opened(_ connection: Int32, by pid: pid_t) -> Bool {
         guard let other = descriptor(connection, of: getpid())?.psi.soi_proto.pri_un.unsi_conn_so else { return false }
         let one = MemoryLayout<proc_fdinfo>.stride
         let room = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         var open = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(room) / one)
         let listed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &open, room)
-        return open.prefix(Int(listed) / one).contains { file in
-            guard let held = descriptor(file.proc_fd, of: pid) else { return false }
-            return held.psi.soi_so == other && held.pfi.fi_status & UInt32(PROC_FP_CLEXEC) != 0
-        }
+        let held = open.prefix(Int(listed) / one).compactMap { descriptor($0.proc_fd, of: pid) }.filter { $0.psi.soi_so == other }
+        return !held.isEmpty && held.allSatisfy { $0.pfi.fi_status & UInt32(PROC_FP_CLEXEC) != 0 }
     }
 
     /// What macOS tells of a process's open socket; nothing for another kind of file.

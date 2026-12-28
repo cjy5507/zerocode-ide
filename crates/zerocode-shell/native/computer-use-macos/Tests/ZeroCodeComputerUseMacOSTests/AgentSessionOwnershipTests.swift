@@ -109,6 +109,27 @@ final class AgentSessionOwnershipTests: XCTestCase {
         XCTAssertEqual(refused["code"], "provider_incompatible")
         XCTAssertTrue(try XCTUnwrap(refused["message"]).hasSuffix("restart ZeroCode"))
     }
+
+    /// The window writes requests and nothing else: a line that is none is the last one read.
+    func testNothingIsReadBehindALineThatIsNoRequest() throws {
+        let path = NSTemporaryDirectory() + UUID().uuidString
+        let listener = try SocketListener(socketPath: path, token: "expected", onSessionClaimed: {}, onSessionClosed: {})
+        defer { listener.stop(); unlink(path) }
+        func answer(to words: Data) -> String {
+            var ends: [Int32] = [0, 0]
+            XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &ends), 0)
+            let caller = FileHandle(fileDescriptor: ends[1], closeOnDealloc: true)
+            caller.write(words)
+            shutdown(ends[1], SHUT_WR)
+            listener.handleConnection(ends[0], connectionID: connection(1))
+            return String(decoding: caller.readDataToEndOfFile(), as: UTF8.self)
+        }
+        let request = #"{"id":1,"method":"handshake","token":"expected"}"#
+        let wide = try XCTUnwrap(request.data(using: .utf32BigEndian))
+        XCTAssertTrue(answer(to: Data(request.utf8)).contains("provider_incompatible"))
+        XCTAssertEqual(answer(to: Data("/a/folder\n\(request)".utf8)), "")
+        XCTAssertEqual(answer(to: wide), "")
+    }
 }
 
 private func connection(_ rawValue: UInt64) -> AgentSessionConnectionID {

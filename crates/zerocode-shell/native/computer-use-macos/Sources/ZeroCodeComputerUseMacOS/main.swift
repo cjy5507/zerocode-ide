@@ -9001,7 +9001,7 @@ private final class ButtonTarget: NSObject {
     }
 }
 
-private final class SocketListener: @unchecked Sendable {
+final class SocketListener: @unchecked Sendable {
     private let socketPath: String
     private let token: String?
     private let onSessionClaimed: () -> Void
@@ -9118,7 +9118,7 @@ private final class SocketListener: @unchecked Sendable {
         return AgentSessionConnectionID(rawValue: lastConnectionID)
     }
 
-    private func handleConnection(_ fd: Int32, connectionID: AgentSessionConnectionID) {
+    func handleConnection(_ fd: Int32, connectionID: AgentSessionConnectionID) {
         var registeredSession = false
         var hangupMonitor: AuthenticatedConnectionHangupMonitor?
         defer {
@@ -9138,9 +9138,10 @@ private final class SocketListener: @unchecked Sendable {
             return count
         }) {
             let keepReading = autoreleasepool { () -> Bool in
-                guard let request = try? decoder.decode(Request.self, from: data)
+                // The window writes requests and nothing else: a line that is none ends its connection.
+                guard data.first == UInt8(ascii: "{"), let request = try? decoder.decode(Request.self, from: data)
                 else {
-                    return true
+                    return false
                 }
                 if !registeredSession && isAuthenticatedAgentSession(
                     expectedToken: token,

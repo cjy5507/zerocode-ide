@@ -51,7 +51,7 @@ final class AgentEntrypointSourceSafetyTests: XCTestCase {
     /// with real signatures by `tools/signing/tests/test_helper_callers.py`.
     func testAConnectionIsLetInByItsSignatureAlone() throws {
         let source = try agentEntrypointSource()
-        let start = try XCTUnwrap(source.range(of: "private func handleConnection("))
+        let start = try XCTUnwrap(source.range(of: "func handleConnection("))
         let end = try XCTUnwrap(source.range(of: "private func disconnectSession(", range: start.upperBound..<source.endIndex))
         let body = String(source[start.lowerBound..<end.lowerBound])
         XCTAssertEqual(source.components(separatedBy: "= CallerGate()").count - 1, 1)

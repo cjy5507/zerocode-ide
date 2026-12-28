@@ -45,9 +45,10 @@ while true {
 '''
 
 # Says that it runs, connects when a line comes on stdin, and stays until the
-# listener hangs up. The connection is close-on-exec like each of the window's,
-# except when a second program is named: this one becomes that program, with the
-# connection open in it.
+# listener hangs up. The connection is close-on-exec like each of the window's;
+# the other socket it holds is not. When a second program is named, neither is:
+# this one becomes that program, which finds the connection open, makes a
+# close-on-exec copy of it and closes its stdout.
 CALLER = '''
 #include <fcntl.h>
 #include <string.h>
@@ -57,12 +58,13 @@ CALLER = '''
 int main(int argc, char **argv) {
   char line;
   struct sockaddr_un to = {.sun_family = AF_UNIX};
-  if (argc < 2) return pause();
+  if (argc < 2) return fcntl(3, F_DUPFD_CLOEXEC, 0) < 0 || close(1) || pause();
   strlcpy(to.sun_path, argv[1], sizeof to.sun_path);
   write(1, "up\\n", 3);
   read(0, &line, 1);
   int s = socket(AF_UNIX, SOCK_STREAM, 0);
-  fcntl(argc < 3 ? s : 1, F_SETFD, FD_CLOEXEC);
+  socket(AF_UNIX, SOCK_STREAM, 0);
+  if (argc < 3) fcntl(s, F_SETFD, FD_CLOEXEC);
   if (connect(s, (struct sockaddr *)&to, sizeof to)) return 1;
   if (argc > 2) return execl(argv[2], argv[2], (char *)0);
   return (int)read(s, &line, 1);
@@ -158,7 +160,7 @@ class HelperCallers(unittest.TestCase):
     def test_a_connection_the_window_did_not_open_is_not_let_in(self):
         self.helper(self.ours)
         window = self.copy('window', self.ours, WINDOW)
-        # The helper looks once the caller has become the window: its stdout closes then.
+        # The helper looks once the caller has become the window and closes its stdout.
         self.listener.send_signal(signal.SIGSTOP)
         caller = self.start(self.copy('zerocode-shell'), window)
         self.addCleanup(caller.communicate)
