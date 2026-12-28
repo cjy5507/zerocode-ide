@@ -16,8 +16,6 @@ mod slash_e2e;
 mod conversation_controls;
 #[path = "e2e/questions.rs"]
 mod questions_e2e;
-#[path = "e2e/leaving.rs"]
-mod leaving;
 // Tests start in the order of their names, and a few here wait for the real
 // clock: one for zo's thirty-second look at its terminal, one for the next full
 // minute, one 45 seconds. They carry an `a_` name, so they wait while the

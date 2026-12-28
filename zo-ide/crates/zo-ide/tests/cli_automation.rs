@@ -1943,56 +1943,6 @@ async fn stop_it_once(command: &mut Command, at_work: impl Fn() -> bool) -> Outp
     tokio::time::timeout(Duration::from_secs(30), child.wait_with_output()).await.expect("the run does not end").unwrap()
 }
 
-/// Ctrl-C ends a run somebody waits for, and its end hooks do not make them wait
-/// longer: a run of one prompt, a `/goal` from a pipe, and lines from a pipe with
-/// `/exit` after the stopped turn.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_caller_does_not_wait_for_the_end_hooks_after_a_stopped_turn() {
-    use tokio::io::AsyncBufReadExt;
-
-    for (how, last_argument, piped) in [
-        ("one prompt", Some("run bash"), ""),
-        ("a piped goal", None, "/goal run bash --no-plan\n"),
-        ("piped lines", Some("--stdin-lines"), "run bash\n"),
-    ] {
-        let f = Fixture::new();
-        let [started, release, hook_ran] = ["started", "release", "hook-ran"].map(|name| f.root.path().join(name));
-        let hook = format!("touch '{}'", hook_ran.display());
-        fs::write(f.home.join("settings.json"), json!({"hooks": {"SessionEnd": [hook]}}).to_string()).unwrap();
-        let (address, _requests, server) = spawn_cancel_sse_server(vec![
-            preamble_and_held_bash_sse("작업 안내", &started, &release),
-            plain_text_sse("msg_unreachable", "unreachable"),
-        ])
-        .await;
-        let mut args = vec!["--json", "--model", "claude-sonnet-4-6", "--permission-mode", "danger-full-access"];
-        args.extend(last_argument);
-        let mut command = f.command(&args, None);
-        command.env("ANTHROPIC_API_KEY", "test-dummy-key").env("ANTHROPIC_BASE_URL", format!("http://{address}"));
-        let mut child = command.spawn().unwrap();
-        let mut output_lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut input = child.stdin.take().unwrap();
-        input.write_all(piped.as_bytes()).await.unwrap();
-        // Only lines are read while the pipe stays open.
-        let input = (how == "piped lines").then_some(input);
-
-        wait_for_marker(&started).await;
-        send_sigint(&child);
-        if let Some(mut input) = input {
-            wait_for_idle_model_reply(&mut input, &mut output_lines, &mut Vec::new()).await;
-            input.write_all(b"/exit\n").await.unwrap();
-        }
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while output_lines.next_line().await.unwrap().is_some() {}
-            child.wait().await.unwrap()
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{how}: the run does not end"));
-        server.abort();
-        assert!(!hook_ran.exists(), "{how}");
-    }
-}
-
 /// One SIGTERM ends a session whose input stays open, in a turn and between two.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

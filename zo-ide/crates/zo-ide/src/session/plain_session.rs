@@ -2193,12 +2193,6 @@ impl PlainSession {
             .fire_session_start_hook(&payload);
     }
 
-    /// The stop of the last turn held that turn. Its signal stays with the
-    /// runtime, where it would stop the end hooks before they start.
-    pub(crate) fn lift_turn_stop(&mut self) {
-        self.runtime.set_hook_abort_signal(HookAbortSignal::new());
-    }
-
     pub fn fire_session_end(&mut self, reason: &str) {
         // The process-global completion producer may be re-registered by a
         // `/resume` in this same process. Retire only this conversation's
