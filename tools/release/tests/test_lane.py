@@ -1075,6 +1075,14 @@ class Phases(LaneCase):
         self.assertEqual(inst["zo"]["sha"], SHA_B, "zo swaps on its own")
         self.assertTrue((self.lane.app_dir / "ZeroCode.app.old").is_dir() or True)
 
+    def test_an_app_signed_with_no_certificate_is_red_and_never_installed(self):
+        """The Computer Use helper answers only a window signed with its own
+        certificate (CallerGate.swift): an ad hoc app has none."""
+        self.lane.enqueue(SHA_A)
+        self.assertNotEqual(self.lane.run(SIGNED_WITH="adhoc").returncode, 0)
+        self.assertIn("build-app", self.lane.status()["reason"])
+        self.assertFalse((self.lane.app_dir / "ZeroCode.app").exists())
+
     def test_each_half_says_the_version_it_was_built_from(self):
         """t-3237: a red app build leaves the app half at its old sha AND its
         old version while the zo half moves to the new pair; the previous
