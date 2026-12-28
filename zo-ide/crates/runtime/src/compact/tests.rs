@@ -3036,6 +3036,30 @@ fn local_summarizer_matches_compact_session_output() {
     );
 }
 
+/// `/resume` shows a conversation by the person's first words. A summary written
+/// without a model names them under no number, so the row is its first line that
+/// says something: not the tag and the headings every such summary begins with.
+#[test]
+fn a_conversation_folded_without_a_model_is_listed_by_a_line_of_its_summary() {
+    let mut session = Session::new();
+    session.messages = ::std::sync::Arc::new(vec![
+        ConversationMessage::user_text("one ".repeat(200)),
+        ConversationMessage::assistant(vec![ContentBlock::Text { text: "two ".repeat(200) }]),
+        ConversationMessage::assistant(vec![ContentBlock::Text { text: "recent".into() }]),
+        ConversationMessage::assistant(vec![ContentBlock::Text { text: "tail".into() }]),
+    ]);
+    let config = CompactionConfig {
+        preserve_recent_messages: 2,
+        max_estimated_tokens: 1,
+        ..CompactionConfig::default()
+    };
+
+    let folded = compact_session(&session, config).compacted_session;
+
+    let row = crate::session::TranscriptHead::of_session(&folded, Some(100)).first_user_text;
+    assert_eq!(row.as_deref(), Some("Scope: 2 earlier messages compacted (user=1, assistant=1, tool=0)."));
+}
+
 #[test]
 fn compaction_system_prompt_contains_required_tags() {
     assert!(super::COMPACTION_SYSTEM_PROMPT.contains("<analysis>"));

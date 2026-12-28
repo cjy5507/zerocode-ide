@@ -184,12 +184,14 @@ fn first_text(message: &ConversationMessage, chars: usize) -> Option<String> {
 }
 
 /// What a fold tells of the prompts it did not keep: the first of them, else
-/// what was asked for, else how its summary begins.
+/// what was asked for, else the first line of its summary that is neither a
+/// tag nor a heading.
 fn folded_text(fold: &SessionCompaction, chars: usize) -> Option<String> {
     let anchor = fold.anchor.as_ref();
     let told = anchor.and_then(|anchor| anchor.user_messages.first()).map(String::as_str);
-    let asked = anchor.map(|anchor| anchor.intent.trim_start_matches(['-', '*', ' ']));
-    [told, asked, Some(fold.summary.as_str())].into_iter().flatten().find_map(|text| beginning(text, chars))
+    let asked = anchor.and_then(|anchor| anchor.intent.lines().next());
+    let said = fold.summary.lines().find(|line| !line.starts_with('<') && !line.ends_with(':'));
+    [told, asked, said].into_iter().flatten().find_map(|text| beginning(text.trim_start_matches(['-', '*', ' ']), chars))
 }
 
 /// The first `chars` characters of `text`, when it says anything.
@@ -374,7 +376,7 @@ mod tests {
         let listed_as = |name: &str, kept: Vec<ConversationMessage>, anchor: Option<AnchorSummary>| {
             let path = dir.join(name);
             let mut session = session_with(kept);
-            session.record_compaction_with_anchor("Conversation summary:\n- Scope", 8, anchor);
+            session.record_compaction_with_anchor("<summary>\n5. Problem Solving:\n- The parser is slow\n</summary>", 8, anchor);
             session.save_to_path(&path).expect("save");
             drop(session);
             assert_eq!(assert_agrees(&path, None).has_user_input, None, "{name}: only the header was read");
@@ -384,14 +386,14 @@ mod tests {
         };
         let last_steps = || vec![text(MessageRole::System, "the summary"), text(MessageRole::Assistant, "the last step")];
         let told = AnchorSummary {
-            intent: "- Repair the parser".into(),
+            intent: "- Repair the parser\n- Then the printer".into(),
             user_messages: vec!["\"fix the parser\"".into(), "\"go on\"".into()],
             ..AnchorSummary::default()
         };
         let asked = AnchorSummary { user_messages: Vec::new(), ..told.clone() };
         assert_eq!(listed_as("told.jsonl", last_steps(), Some(told.clone())), "\"fix the parser\"");
         assert_eq!(listed_as("asked.jsonl", last_steps(), Some(asked)), "Repair the parser");
-        assert_eq!(listed_as("bare.jsonl", last_steps(), None), "Conversation summary:\n- Scope");
+        assert_eq!(listed_as("bare.jsonl", last_steps(), None), "The parser is slow");
         // A prompt that still stands in the transcript goes first, as before.
         let mut spoken = last_steps();
         spoken.push(text(MessageRole::User, "and now the printer"));
