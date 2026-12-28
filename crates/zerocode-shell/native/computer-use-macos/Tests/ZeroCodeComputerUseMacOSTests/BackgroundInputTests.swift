@@ -131,7 +131,7 @@ final class BackgroundInputTests: XCTestCase {
     /// The helper asks both tables that count input when it looks for the
     /// person: the one of this Mac's devices, and the login session's, where the
     /// hand of someone who works through Screen Sharing is. What is held down is
-    /// asked of the devices alone, since the session holds what the helper holds.
+    /// asked of the devices alone.
     func testThePersonIsLookedForInBothTablesThatCountInput() throws {
         let source = try helperSource()
         XCTAssertTrue(source.contains("static let inputTables: [CGEventSourceStateID] = [.hidSystemState, .combinedSessionState]"))

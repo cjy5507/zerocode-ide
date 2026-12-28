@@ -30,6 +30,17 @@ final class DesktopBorrowTests: XCTestCase {
         XCTAssertEqual(DesktopBorrow.busy(reading(pointer: 30, button: true)), .pointing)
     }
 
+    /// The system shows the button this helper holds like any other, so a slow
+    /// drag asks for the person before it presses and not again before it lets go.
+    func testASlowDragThatHasBegunGoesToItsEnd() throws {
+        let source = try helperSource()
+        let drag = try body(of: "static func desktopDriveDrag(from start: CGPoint, to end: CGPoint, steps: Int, fast: Bool = false) throws {", in: source)
+        let pressed = try XCTUnwrap(drag.range(of: "try desktopPost(.buttonDown(.left, clickState: 1), at: start)"))
+        XCTAssertTrue(drag[..<pressed.lowerBound].contains("try DesktopBorrowHost.refuseIfThePersonIsBusy()"))
+        XCTAssertFalse(drag[pressed.upperBound...].contains("refuseIfThePersonIsBusy"))
+        XCTAssertTrue(drag[pressed.upperBound...].contains("try desktopPost(.buttonUp(.left, clickState: 1), at: end)"))
+    }
+
     func testAModifierHeldDownIsTyping() {
         XCTAssertEqual(DesktopBorrow.busy(reading(key: 30, modifier: 2)), .typing)
     }

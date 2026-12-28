@@ -10174,12 +10174,11 @@ extension Input {
         let path = dragPoints.enumerated().map { index, pt in
             PointerWaypoint(x: pt.x, y: pt.y, dueNs: startNs &+ UInt64(index) &* desktopStepNs)
         }
+        // Once the button is down the drag goes to its end. Asking for the person
+        // here found this helper's own button, and letting go half way would drop
+        // what is dragged there.
         do {
-            try OperatorHandHost.walk(path, beforePost: {
-                if RequestContext.current.asksThePerson {
-                    try DesktopBorrowHost.refuseIfThePersonIsBusy()
-                }
-            }) { HandEvent(.buttonDrag(.left, clickState: 1), x: $0.x, y: $0.y) }
+            try OperatorHandHost.walk(path) { HandEvent(.buttonDrag(.left, clickState: 1), x: $0.x, y: $0.y) }
             try OperatorHandHost.sleep(nanoseconds: desktopStepNs)
         } catch {
             try? desktopPost(.buttonUp(.left, clickState: 1), at: desktopCursorPosition())
@@ -11257,8 +11256,9 @@ enum DesktopBorrowHost {
         let ownWarp = ownWarpAt
         lock.unlock()
         let at = now()
-        // Held buttons and modifiers are asked of the devices alone: the session
-        // holds down whatever this helper is holding down too.
+        // Held buttons and modifiers are asked of the devices alone: how long a
+        // remote hand's stay held in the session was not measured, and one that
+        // never came up again would refuse every act.
         return DesktopBorrow.Reading(
             sinceKey: since([.keyDown, .flagsChanged], in: .hidSystemState),
             sincePointer: since(pointerEvents, in: .hidSystemState),
