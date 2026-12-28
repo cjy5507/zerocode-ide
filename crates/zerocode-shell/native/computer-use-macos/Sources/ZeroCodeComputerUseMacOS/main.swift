@@ -10443,7 +10443,7 @@ private enum DesktopApps {
         }
     }
 
-    /// The buttons going down: a press, by the HID system's table.
+    /// The buttons going down: a press.
     private static let pressEvents: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
 
     private static func watchFront(_ watching: inout FrontWatch, of front: NSRunningApplication, launchedAt: TimeInterval, standing: FrontEpoch.Standing, for seconds: TimeInterval) -> Bool {
@@ -10472,8 +10472,8 @@ private enum DesktopApps {
     /// and window input (WindowEventEncoding, a private source) go by
     /// `postToPid` into one process's queue, and neither table counts them.
     /// Its desktop input is posted at the HID tap and may count;
-    /// DesktopBorrowHost stamps each such post and `FrontWatch.personChose`
-    /// takes a matching age for it.
+    /// DesktopBorrowHost stamps what a request posts there, and
+    /// `FrontWatch.personChose` takes a matching age for it.
     private static func personChose(since launchedAt: TimeInterval) -> Bool {
         let sinceLaunch = ProcessInfo.processInfo.systemUptime - launchedAt
         let reading = DesktopBorrowHost.reading()
@@ -11188,10 +11188,11 @@ enum DesktopBorrowHost {
     private static func now() -> TimeInterval { ProcessInfo.processInfo.systemUptime }
 
     /// Record an event this helper just posted through the input devices: whether
-    /// the system's table counts it is the table's business, and `personAge` takes
-    /// either answer. Background input goes through neither, and says nothing.
+    /// the system's tables count it is their business, and `personAge` takes
+    /// either answer. Input sent to one window or one process is in neither table:
+    /// a stamp for it would only hide a person who types at that moment.
     static func noteOwn(_ event: HandEvent) {
-        if case .window = event.route { return }
+        guard case .desktop = event.route else { return }
         let at = now()
         lock.lock()
         if event.points {
@@ -11200,7 +11201,7 @@ enum DesktopBorrowHost {
             ownKeyAt = at
         }
         lock.unlock()
-        if case .desktop = event.route, placesThePointer(event.kind) {
+        if placesThePointer(event.kind) {
             RequestContext.current.pointerPosted = SmoothPointerPath.Point(x: event.x, y: event.y)
         }
     }

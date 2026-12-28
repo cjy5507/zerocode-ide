@@ -594,10 +594,10 @@ final class DesktopBorrowTests: XCTestCase {
 
     /// Background input does not go through the input devices, so it says nothing
     /// about them, and stamping it would hide the person behind another agent.
-    func testAWindowScopedEventLeavesNoStampOfOurOwn() throws {
+    func testBackgroundInputLeavesNoStampOfOurOwn() throws {
         let source = try helperSource()
         let note = try XCTUnwrap(source.range(of: "static func noteOwn(_ event: HandEvent) {"))
-        XCTAssertTrue(source[note.upperBound...].prefix(160).contains("if case .window = event.route { return }"))
+        XCTAssertTrue(source[note.upperBound...].prefix(160).contains("guard case .desktop = event.route else { return }"))
     }
 
     /// Acts that take the shared desktop outright, with no borrow, ask too, and
