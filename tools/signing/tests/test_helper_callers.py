@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
   struct sockaddr_un to = {.sun_family = AF_UNIX};
   if (argc < 2) return pause();
   strlcpy(to.sun_path, argv[1], sizeof to.sun_path);
-  write(1, "up\n", 3);
+  write(1, "up\\n", 3);
   read(0, &line, 1);
   int s = socket(AF_UNIX, SOCK_STREAM, 0);
   fcntl(argc < 3 ? s : 1, F_SETFD, FD_CLOEXEC);
