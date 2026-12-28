@@ -4,6 +4,7 @@ then runs the package smoke's nested-code gate on what it signed.
 Driven with a fake `codesign` (it remembers who signed what and answers
 --display from that), a fake `file`, and a fake identity, in a copy of the
 repo's layout so the real scripts/native-package-smoke.macos.sh is the gate."""
+import hashlib
 import os
 import pathlib
 import plistlib
@@ -28,7 +29,7 @@ VERSION = "1.2.3"
 # anything else for itself, and a Mach-O no one signed carries the linker's
 # adhoc signature.
 FAKE_CODESIGN = r'''#!/usr/bin/env python3
-import os, plistlib, sys
+import hashlib, os, plistlib, sys
 CALLS, STATE = {calls!r}, {state!r}
 args = sys.argv[1:]
 with open(CALLS, "a") as log:
@@ -36,6 +37,15 @@ with open(CALLS, "a") as log:
 path = os.path.realpath(args[-1]) if args else ""
 if "--sign" in args:
     runtime = "runtime" in args
+    # The entitlements stand in a folder the signer removes as it leaves.
+    if "--entitlements" in args:
+        keys = plistlib.load(open(args[args.index("--entitlements") + 1], "rb"))
+        with open(STATE + ".entitlements", "a") as log:
+            log.write(os.path.basename(path) + "\t" + " ".join(sorted(keys)) + "\n")
+    if "--library-constraint" in args:
+        rule = plistlib.load(open(args[args.index("--library-constraint") + 1], "rb"))
+        with open(STATE + ".libraries", "a") as log:
+            log.write(os.path.basename(path) + "\t" + rule["cdhash"].hex() + "\n")
     with open(STATE, "a") as state:
         state.write(f"{{path}}\t{{args[args.index('--sign') + 1]}}\t{{runtime}}\n")
     sys.exit(0)
@@ -68,6 +78,7 @@ if found is None:
 identity, runtime = found
 flags = "0x10000(runtime)" if runtime else ("0x2(adhoc)" if identity == "-" else "0x0(none)")
 sys.stderr.write(f"CodeDirectory v=20500 size=1 flags={{flags}} hashes=1+0 location=embedded\n")
+sys.stderr.write(f"CDHash={{hashlib.sha1(os.path.basename(path).encode()).hexdigest()}}\n")
 sys.stderr.write("Signature=adhoc\n" if identity == "-" else f"Authority=Local {{identity}}\n")
 '''
 
@@ -108,14 +119,15 @@ class SignAppBundle(unittest.TestCase):
     def make_app(self):
         app = self.tmp / "ZeroCode.app"
         contents = app / "Contents"
-        self.info(app, "dev.zerocode.app", "zerocode-shell", CFBundleShortVersionString=VERSION)
+        self.info(app, "dev.zerocode.app", "zerocode-shell", CFBundleShortVersionString=VERSION,
+                  ZeroCodeGrantGeneration="7")
         self.executable(contents / "MacOS" / "zerocode-shell")
         self.executable(contents / "MacOS" / "zerocode-mirror",
                         'echo "zerocode-mirror: real binary path missing" >&2; exit 127')
         self.executable(contents / "MacOS" / "zerocode-pick",
                         'echo "usage: zerocode-pick --kind folder|folders|file|files" >&2; exit 2')
         helper = contents / "Resources" / "ZeroCode Computer Use.app"
-        self.info(helper, "dev.zerocode.app.computer-use", "zerocode-computer-use-macos")
+        self.info(helper, "dev.zerocode.app.computer-use", "zerocode-computer-use-macos", ZeroCodeGrantGeneration="8")
         self.executable(helper / "Contents" / "MacOS" / "zerocode-computer-use-macos",
                         '[ "$1" = --agent ] || exit 0\n'
                         'echo "usage: zerocode-computer-use-macos --agent <socket-path>" >&2; exit 2')
@@ -146,6 +158,10 @@ class SignAppBundle(unittest.TestCase):
         script_copy = signing / "sign-app-bundle.sh"
         script_copy.write_text(SCRIPT.read_text())
         (tmp / "repo" / "scripts" / "native-package-smoke.macos.sh").write_text(SMOKE.read_text())
+        shell = tmp / "repo" / "crates" / "zerocode-shell"
+        shell.mkdir(parents=True)
+        for name in ("app.entitlements.plist", "chromium.entitlements.plist"):
+            shutil.copy(ROOT / "crates" / "zerocode-shell" / name, shell / name)
         fake_ident = signing / "ensure-local-identity.sh"
         fake_ident.write_text(f'#!/bin/sh\n{"printf %s " + fingerprint if fingerprint else "exit 1"}\n')
         bindir = tmp / "bin"
@@ -168,8 +184,11 @@ class SignAppBundle(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         joined = "\n".join(calls)
         # The helper and the outer app each get a leaf-pinned designated requirement.
-        self.assertIn('identifier "dev.zerocode.app.computer-use" and certificate leaf = H"ABCDEF0123456789"', joined)
-        self.assertIn('identifier "dev.zerocode.app" and certificate leaf = H"ABCDEF0123456789"', joined)
+        # Each says from which generation of its own on a grant holds.
+        self.assertIn('identifier "dev.zerocode.app.computer-use" and certificate leaf = H"ABCDEF0123456789"'
+                      ' and info[ZeroCodeGrantGeneration] >= "8"', joined)
+        self.assertIn('identifier "dev.zerocode.app" and certificate leaf = H"ABCDEF0123456789"'
+                      ' and info[ZeroCodeGrantGeneration] >= "7"', joined)
         # The sibling helpers are signed too (no requirement needed).
         signed = sign_calls(calls)
         self.assertTrue(any(c.endswith("/zerocode-mirror") for c in signed), signed)
@@ -186,7 +205,8 @@ class SignAppBundle(unittest.TestCase):
         zo_at = next(i for i, c in enumerate(calls) if "--sign" in c and c.endswith("/Resources/bin/zo"))
         self.assertLess(zo_at, outer_sign_calls(calls)[0], "zo signs before the sealing outer app")
         verify_at = next(i for i, c in enumerate(calls) if "--verify --strict" in c)
-        gate = [i for i, c in enumerate(calls) if c.startswith("--display")]
+        # The signer itself reads the framework's hash, for the window's library constraint.
+        gate = [i for i, c in enumerate(calls) if c.startswith("--display") and not c.endswith(CEF_FRAMEWORK)]
         self.assertTrue(gate and min(gate) > verify_at, "the nested gate reads what was signed and verified")
         self.assertIn("every Mach-O signed as Authority=Local ABCDEF0123456789, 9 nested executables started", out.stdout)
         started = self.ran.read_text().splitlines()
@@ -194,21 +214,31 @@ class SignAppBundle(unittest.TestCase):
                          sorted(["zo", "zerocode-mirror", "zerocode-pick", "zerocode-computer-use-macos", *CEF_HELPERS]),
                          "every nested executable once, and never the window itself")
 
-    def test_chromium_carries_entitlements_but_never_hardened_runtime(self):
-        # Library validation — a hardened-runtime rule — admits only libraries
+    def test_everything_is_hardened_and_what_loads_chromium_may_load_it(self):
+        # Library validation, a hardened-runtime rule, admits only libraries
         # signed by the process's own Team ID, and neither the local identity
-        # nor adhoc has one: `--options runtime` made the shell reject its own
-        # CEF framework at dlopen and exit before the window (1.3.11, 09-09).
+        # nor adhoc has one: the shell once rejected its own CEF framework at
+        # dlopen and exited before the window (1.3.11, 09-09).
+        unvalidated = "com.apple.security.cs.disable-library-validation"
         for fingerprint in ("ABCDEF0123456789", None):
             with self.subTest(identity=fingerprint or "adhoc"):
                 out, calls = self.run_with(fingerprint)
                 self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
                 self.assertTrue(any(c.endswith(CEF_FRAMEWORK) for c in sign_calls(calls)), "the framework is signed")
-                for name in CEF_HELPERS:
-                    self.assertTrue(any(f"{name}.app" in c and "--entitlements" in c for c in calls), name)
-                outer = [calls[i] for i in outer_sign_calls(calls)]
-                self.assertTrue(outer and all("--entitlements" in c for c in outer), outer)
-                self.assertFalse(any("--options" in c for c in calls), "hardened runtime would turn on library validation")
+                self.assertEqual([c for c in sign_calls(calls) if "--options runtime" not in c], [])
+                given = dict(line.split("\t") for line in
+                             (self.tmp / "codesign.state.entitlements").read_text().splitlines())
+                self.assertEqual(sorted(given), sorted(["ZeroCode.app", *(f"{name}.app" for name in CEF_HELPERS)]))
+                for name, keys in given.items():
+                    self.assertIn(unvalidated, keys.split(), name)
+                    self.assertIn("com.apple.security.cs.allow-jit", keys.split(), name)
+                # With validation off, the window alone holds grants: it names the one framework it loads.
+                self.assertEqual((self.tmp / "codesign.state.libraries").read_text().splitlines(),
+                                 [f"ZeroCode.app\t{hashlib.sha1(CEF_FRAMEWORK.encode()).hexdigest()}"])
+                self.assertTrue(all("--enforce-constraint-validity" in c for c in calls if "--library-constraint" in c))
+                # A program in a terminal is asked for on behalf of the window alone.
+                self.assertIn("com.apple.security.device.audio-input", given["ZeroCode.app"].split())
+                self.assertNotIn("com.apple.security.device.audio-input", given["ZeroCode Helper.app"].split())
 
     def test_no_identity_falls_back_to_adhoc(self):
         out, calls = self.run_with(None)

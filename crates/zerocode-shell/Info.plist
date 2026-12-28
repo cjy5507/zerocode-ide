@@ -15,9 +15,17 @@
   macOS terminates a process that does so without
   NSBluetoothAlwaysUsageDescription. NSBluetoothPeripheralUsageDescription
   is for iOS before version 13, not this macOS bundle.
+
+  ZeroCodeGrantGeneration is part of what macOS ties the person's grants to:
+  the signer writes "this generation or a later one" into the designated
+  requirement (tools/signing/sign-app-bundle.sh). Raise it, here and in the
+  Computer Use helper's plist (build.rs), when an older build must no longer
+  hold them. Everyone is then asked for each grant once more.
 -->
 <plist version="1.0">
 <dict>
+    <key>ZeroCodeGrantGeneration</key>
+    <string>2</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>ZeroCode asks on behalf of the developer tools you launch from its terminals, so they can record and transcribe audio.</string>
     <key>NSCameraUsageDescription</key>

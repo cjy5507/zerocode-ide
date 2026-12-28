@@ -10,6 +10,20 @@ new executable hash retains the same TCC identity. Both build.rs and the local
 release lane use this script. Keep the certificate and its private key; repair
 an unavailable existing identity rather than silently replacing it.
 
+`sign-app-bundle.sh` signs everything in the app with hardened runtime. This
+identity has no Team ID, so the window and the Chromium helpers are signed with
+library validation off, or they could not load the Chromium framework. The
+window carries a library constraint instead: beside the system's own libraries
+it loads that one framework, named by its hash. A library the window has to load
+from anywhere else must be added there. The window's own entitlements are
+`crates/zerocode-shell/app.entitlements.plist`.
+
+The window and the Computer Use helper also carry `ZeroCodeGrantGeneration` in
+their Info.plist, and their designated requirement asks for that generation or a
+later one. A grant given to a build of this generation is not honoured for an
+earlier build. A grant given before generation 2 keeps the requirement it was
+recorded with until it is reset (`permissions --id … --reset`) and given again.
+
 If no local identity is available, signing falls back to ad-hoc with a warning;
 the permission report reads the actual signature and returns `identity: "adhoc"`
 or `"local"`. Initial migration from ad-hoc may need `permissions --reset`.
