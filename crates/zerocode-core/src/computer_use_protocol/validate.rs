@@ -145,7 +145,7 @@ impl FocusFailure {
                 "keyboard input requires the target {app_name} window to be focused; retry with --restore-window or use set-value for editable elements"
             ),
             Self::TargetNotFocusedAfterRestore => format!(
-                "keyboard input requires the target {app_name} window to be focused; --restore-window was requested but the target is still not focused; bring it forward manually or check Accessibility permissions"
+                "keyboard input requires the target {app_name} window to be focused; the window was brought up and is still not focused; bring it forward manually or check Accessibility permissions"
             ),
         }
     }
@@ -628,7 +628,7 @@ mod tests {
         assert!(
             FocusFailure::TargetNotFocusedAfterRestore
                 .message("Notes")
-                .contains("still not focused")
+                .contains("the window was brought up and is still not focused")
         );
     }
 }

@@ -26,6 +26,12 @@ public enum BackgroundInput {
     /// (t-125705 R5).
     public static let clipboardWords = "background keys never use the shared clipboard; pass text directly instead"
 
+    /// Why the background road sends no key and no pointer to the app in front. It
+    /// cannot tell whether the person or the agent brought it there, so the words
+    /// serve both.
+    public static let inFrontWords = "this app is in front, and keys, text, scrolling and clicks by place go only behind the person. A control's own press and set-value still go. If the person has the app open, come back later; if a step of yours brought it up, --foreground acts in it"
+    public static let unknownFrontWords = "which app is in front could not be read, and without that nothing more goes behind the person. Look at the window before the next try"
+
     /// The app's own actions that still take the person's screen: a window
     /// raised over theirs, a menu opened over their app — which takes their
     /// keyboard focus while it is open.

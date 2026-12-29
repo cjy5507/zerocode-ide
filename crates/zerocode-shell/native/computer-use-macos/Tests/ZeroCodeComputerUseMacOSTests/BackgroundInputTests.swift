@@ -111,7 +111,7 @@ final class BackgroundInputTests: XCTestCase {
         let admission = try XCTUnwrap(Self.slice(source, from: "private func backgroundTargetIsInFront(", to: "private func standBackInTheirApp()"))
         XCTAssertTrue(admission.contains("BackgroundInput.admission(target: snapshot.app.pid, foreground: frontPidNow())"))
         XCTAssertFalse(admission.contains("NSWorkspace"), "the workspace answers only from inside the live reader")
-        XCTAssertTrue(admission.contains("case nil: throw backgroundTargetInUse()"), "an unknown front app is still refused")
+        XCTAssertTrue(admission.contains("case nil: throw ProviderError.coded(\"requires_foreground\", BackgroundInput.unknownFrontWords)"), "an unknown front app is still refused")
 
         let reader = try XCTUnwrap(Self.slice(source, from: "private func frontPidNow() -> pid_t? {", to: "private func raiseSettled("))
         let live = try XCTUnwrap(reader.range(of: "live: { copyElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String).flatMap(pidAttribute) }"))
@@ -150,6 +150,37 @@ final class BackgroundInputTests: XCTestCase {
         let chose = try XCTUnwrap(Self.slice(source, from: "private static func personChose(since launchedAt: TimeInterval) -> Bool {", to: "private static func giveBack(to front: NSRunningApplication) {"))
         XCTAssertTrue(chose.contains("DesktopBorrowHost.inputTables.contains { table in"))
         XCTAssertTrue(chose.contains("sinceClick: DesktopBorrowHost.since(pressEvents, in: table)"))
+    }
+
+    /// Keys sent in front whose window is behind go once more with it brought up,
+    /// and the window that comes up is the one the act named, or a sheet of it that
+    /// has the keyboard. What it shows after the act brings nothing up again.
+    func testKeysInFrontBringTheirOwnWindowUpOnce() throws {
+        let again = { (method: String, refusal: String, restored: Bool, guarded: Bool) in
+            Provider.bringsItsWindowUp(method: method, params: restored ? ["restoreWindow": .bool(true)] : [:], refusal: refusal, guarded: guarded)
+        }
+        for method in ["typeText", "pressKey", "hotkey", "pasteText"] {
+            XCTAssertTrue(again(method, "window_not_focused", false, false), method)
+            XCTAssertFalse(again(method, "window_not_focused", true, false), "\(method): once")
+            XCTAssertFalse(again(method, "window_not_focused", false, true), "\(method): held to the field it was read in")
+            XCTAssertFalse(again(method, "person_typing", false, false), "\(method): the person comes first")
+        }
+        XCTAssertFalse(again("click", "window_not_focused", false, false))
+
+        let source = try helperSource()
+        XCTAssertTrue(source.contains("the window was brought up and is still not focused"), "nobody need have asked for it")
+        let handle = try XCTUnwrap(Self.slice(source, from: "func handle(method: String, params: [String: JSONValue]) throws -> Any {", to: "static func bringsItsWindowUp("))
+        XCTAssertTrue(handle.contains("where !background && !RequestContext.current.sent\n            && Self.bringsItsWindowUp("))
+        XCTAssertTrue(handle.contains("return try act(method: method, params: foregroundParams(params), scoped: false)"))
+        XCTAssertFalse(Provider.bringsItsWindowUp(method: "pressKey", params: ["windowIndex": .number(1)], refusal: "window_not_focused", guarded: false), "bringing a window up changes the places")
+        let observe = try XCTUnwrap(Self.slice(source, from: "private func observe(params: [String: JSONValue], acting: Bool = false) throws -> Snapshot {", to: "let namespace = snapshotNamespace(params)"))
+        XCTAssertTrue(observe.contains("let named = acting ? windowId : nil\n"), "a look brings up what it always did")
+        XCTAssertTrue(observe.contains("try recoverWindow(app, windowId: named, windowBounds: named.flatMap { DesktopWindows.bounds(windowId: $0, ownerPid: owner.pid) }, orItsOwn: true)"))
+        XCTAssertEqual(source.components(separatedBy: "orItsOwn: true").count, 2, "a click needs the window itself")
+        let recovery = try XCTUnwrap(Self.slice(source, from: "private func recoverWindow(", to: "private func frontPidNow() -> pid_t? {"))
+        XCTAssertTrue(recovery.contains("if orItsOwn, let focusedWindow, let named, belongs(focusedWindow, to: named) {\n            targetWindow = focusedWindow\n"), "its own sheet keeps the keyboard")
+        let after = try XCTUnwrap(Self.slice(source, from: "private func lookAfterAct(", to: "private static func changes("))
+        XCTAssertLessThan(try XCTUnwrap(after.range(of: "quiet[\"restoreWindow\"] = nil")).lowerBound, try XCTUnwrap(after.range(of: "observe(params: quiet)")).lowerBound)
     }
 
     /// The foreground road asks the same reader which app takes the keys

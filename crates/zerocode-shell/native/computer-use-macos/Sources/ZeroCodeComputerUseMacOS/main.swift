@@ -878,7 +878,20 @@ final class Provider {
             // the agent borrow the pointer and the keyboard, so it does, and
             // gives them back when it is done.
             return try borrowingDesktop(method: method, params: foregroundParams(params))
+        } catch let error as ProviderError where !background && !RequestContext.current.sent
+            && Self.bringsItsWindowUp(method: method, params: params, refusal: error.code, guarded: hasGuardedKeyParams(params)) {
+            return try act(method: method, params: foregroundParams(params), scoped: false)
         }
+    }
+
+    /// Keys sent in front whose window is behind go once more with it brought up:
+    /// what the refusal tells an agent to ask for next. The whole act runs again,
+    /// so the window, the field and what is the person's to press are read anew.
+    /// Not a key held to the field it was read in, nor a window named by its place
+    /// in the list: bringing one up changes the places.
+    static func bringsItsWindowUp(method: String, params: [String: JSONValue], refusal: String, guarded: Bool) -> Bool {
+        refusal == "window_not_focused" && keyboardMethods.contains(method)
+            && params["restoreWindow"]?.bool != true && params["windowIndex"] == nil && !guarded
     }
 
     /// One hand (realtime v1 §5.4): an acting request holds its part of it from
@@ -1413,6 +1426,8 @@ final class Provider {
 
     private func lookAfterAct(params: [String: JSONValue], afterAct: String?, before: Snapshot?, action: [String: Any]) throws -> Snapshot {
         var quiet = params
+        // The act is over: the look at what it did brings nothing to the front.
+        quiet["restoreWindow"] = nil
         if afterAct == AfterAct.changes { quiet["noScreenshot"] = .bool(true) }
         let after = try observe(params: quiet)
         guard afterAct == AfterAct.changes, let before, Self.changes(from: before, to: after).isEmpty,
@@ -1598,7 +1613,10 @@ final class Provider {
             if let windowId, DesktopWindows.ownerPid(windowId: windowId) != owner.pid {
                 throw ProviderError.coded("window_not_found", "the requested window cannot be verified for this app")
             }
-            try recoverWindow(app)
+            // An act goes to the window it names, so that one comes up: the app
+            // alone brings back the one it had last.
+            let named = acting ? windowId : nil
+            try recoverWindow(app, windowId: named, windowBounds: named.flatMap { DesktopWindows.bounds(windowId: $0, ownerPid: owner.pid) }, orItsOwn: true)
         }
         let namespace = snapshotNamespace(params)
         let shape = try LookShape(params)
@@ -4597,7 +4615,7 @@ final class Provider {
     }
 
     private func backgroundTargetInUse() -> ProviderError {
-        .coded("requires_foreground", "background input pauses while the person is using the target app or the foreground app is unknown")
+        .coded("requires_foreground", BackgroundInput.inFrontWords)
     }
 
     /// Whether a background act's app is the one the person has in front, read
@@ -4607,7 +4625,7 @@ final class Provider {
         switch BackgroundInput.admission(target: snapshot.app.pid, foreground: frontPidNow()) {
         case .behind: return false
         case .inFront: return true
-        case nil: throw backgroundTargetInUse()
+        case nil: throw ProviderError.coded("requires_foreground", BackgroundInput.unknownFrontWords)
         }
     }
 
@@ -4686,8 +4704,9 @@ final class Provider {
         }
         let focus = backgroundFocusedElement(snapshot)
         try requireBackgroundFocus(focus, in: snapshot)
-        guard let focus, MarkPin.textEntryRoles.contains(rawStringAttribute(focus, kAXRoleAttribute as String) ?? "") else {
-            throw ProviderError.coded("focus_changed", "background text requires a readable text field in its target window")
+        let role = focus.flatMap { rawStringAttribute($0, kAXRoleAttribute as String) }
+        guard let focus, let role, MarkPin.textEntryRoles.contains(role) else {
+            throw ProviderError.coded("focus_changed", "text goes behind the person only into a text field, and that window's keyboard is on \(role ?? "nothing it names"): nothing was typed. Click the field first, or give it its text with set-value; an app that draws its own field takes text only in front (--foreground)")
         }
         try requireBackgroundField(focus, in: snapshot)
         if pasting || isMultiLineText(focus) || !KeyboardInputSafety.movesTheFocus(text), isSettable(focus, kAXValueAttribute as String) {
@@ -5795,7 +5814,7 @@ private func requireTargetWindowFocused(_ snapshot: Snapshot, restoreWindowReque
     case .targetNotFocused:
         throw ProviderError.coded("window_not_focused", "keyboard input requires the target \(snapshot.app.name) window to be focused; retry with --restore-window or use set-value for editable elements")
     case .targetNotFocusedAfterRestore:
-        throw ProviderError.coded("window_not_focused", "keyboard input requires the target \(snapshot.app.name) window to be focused; --restore-window was requested but the target is still not focused; bring it forward manually or check Accessibility permissions")
+        throw ProviderError.coded("window_not_focused", "keyboard input requires the target \(snapshot.app.name) window to be focused; the window was brought up and is still not focused; bring it forward manually or check Accessibility permissions")
     }
 }
 
@@ -5855,10 +5874,13 @@ private func matchingWindow(appElement: AXUIElement, capture: WindowCapture, foc
     return called.count == 1 ? called[0] : focused
 }
 
+/// `orItsOwn`: a sheet or a panel of the window that has the keyboard keeps it. Keys
+/// may go there; a click into the window needs the window itself.
 private func recoverWindow(
     _ app: AppDescriptor,
     windowId: CGWindowID? = nil,
-    windowBounds: CGRect? = nil
+    windowBounds: CGRect? = nil,
+    orItsOwn: Bool = false
 ) throws {
     // Use the same fresh focus proof as synthetic delivery. Some apps omit
     // AXWindowNumber; the existing fallback accepts only a unique exact-frame
@@ -5909,10 +5931,15 @@ private func recoverWindow(
         let exactWindow = windowId.flatMap { targetId in
             windows().first { windowNumber($0) == targetId } ?? windows().first { WindowServerNumber.of($0) == targetId }
         }
-        targetWindow = exactWindow ?? windowBounds.flatMap { targetBounds in
+        let named = exactWindow ?? windowBounds.flatMap { targetBounds in
             windows().first { window in
                 absoluteFrame(window).map { windowFramesMatch($0, targetBounds) } == true
             }
+        }
+        if orItsOwn, let focusedWindow, let named, belongs(focusedWindow, to: named) {
+            targetWindow = focusedWindow
+        } else {
+            targetWindow = named
         }
     }
     if let window = targetWindow ?? focusedWindow ?? windows().first {
