@@ -777,6 +777,13 @@ final class Provider {
         "setValue", "performSecondaryAction",
     ]
 
+    /// The verbs that only bring an app or a window up: they post nothing, and
+    /// still take what the person has in front of them.
+    static func takesTheFront(method: String, params: [String: JSONValue]) -> Bool {
+        method == "activateApp"
+            || method == "windowAction" && params["action"]?.string == DesktopWindowAction.focus.rawValue
+    }
+
     /// The lane a request runs in: the app it names, so one app's slow answer
     /// holds up nobody else; a press borrowed for one app's window, that app's;
     /// whatever else names no app, the one desktop lane; and the reads that
@@ -884,6 +891,7 @@ final class Provider {
         return try OperatorHandHost.whileHeld(scoped: scoped) {
             try OperatorGuardHost.admit()
             guard shared else {
+                if Self.takesTheFront(method: method, params: params) { try DesktopBorrowHost.waitForThePerson() }
                 // What repaints from here on may be this act's doing (§7.1 eye).
                 ScreenEye.markAct()
                 defer { ScreenEye.finishAct() }
@@ -10755,11 +10763,15 @@ private enum DesktopWindows {
         guard ownerPid(windowId: windowId) == pid, pidAttribute(element) == pid else {
             throw ProviderError.coded("window_stale", "the window changed owners. Look again before acting")
         }
+        var inFront: Bool?
         switch action {
         case .focus:
             frontEpoch.advance()
             NSRunningApplication(processIdentifier: pid)?.activate(options: [])
             try perform(element, kAXRaiseAction as String)
+            // Keys that name no app may come next, and go to whatever is in front.
+            inFront = raiseSettled(pid, timeout: DesktopApps.settleTimeoutSeconds)
+            if inFront == true { DesktopBorrowHost.namedTheFront(agent: RequestContext.current.agent) }
         case .move:
             var point = CGPoint(x: try requiredNumber(params, "x"), y: try requiredNumber(params, "y"))
             guard let value = AXValueCreate(.cgPoint, &point) else { throw ProviderError.coded("accessibility_error", "no point value") }
@@ -10776,13 +10788,15 @@ private enum DesktopWindows {
             try press(element, kAXCloseButtonAttribute as String)
         }
         let frame = absoluteFrame(element)
-        return [
+        var answer: [String: Any] = [
             "windowId": Int(windowId),
             // Whose window it is: what the act's evidence holds the number to.
             "pid": Int(pid),
             "action": action.rawValue,
             "frame": frame.map { ["x": $0.minX, "y": $0.minY, "width": $0.width, "height": $0.height] } ?? NSNull(),
         ]
+        answer["active"] = inFront
+        return answer
     }
 
     private static func perform(_ element: AXUIElement, _ action: String) throws {

@@ -588,6 +588,28 @@ final class OpenBehindWatchTests: XCTestCase {
         }
     }
 
+    /// Bringing a window up posts nothing, and still takes what the person has in
+    /// front of them: it waits for their pause like an act of the shared hand. Its
+    /// answer comes once the app is in front: the next act may name none.
+    func testAWindowComesUpOnlyOnceThePersonPausesAndIsInFrontWhenTheAnswerComes() throws {
+        let focus: [String: JSONValue] = ["action": .string("focus"), "windowId": .number(7)]
+        XCTAssertTrue(Provider.takesTheFront(method: "activateApp", params: ["app": .string("Fixture")]))
+        XCTAssertTrue(Provider.takesTheFront(method: "windowAction", params: focus))
+        XCTAssertFalse(Provider.takesTheFront(method: "windowAction", params: ["action": .string("move"), "windowId": .number(7)]))
+        XCTAssertFalse(Provider.takesTheFront(method: "launchApp", params: ["app": .string("Fixture")]))
+
+        let source = try helperSource()
+        let own = try slice(source, from: "guard shared else {", to: "try DesktopBorrowHost.waitForThePerson()\n            RequestContext.current.asksThePerson = true")
+        let waits = try XCTUnwrap(own.range(of: "if Self.takesTheFront(method: method, params: params) { try DesktopBorrowHost.waitForThePerson() }"))
+        XCTAssertLessThan(waits.lowerBound, try XCTUnwrap(own.range(of: "try dispatch(method: method, params: params)")).lowerBound)
+        let raise = try slice(source, from: "case .focus:", to: "case .move:")
+        let raises = try XCTUnwrap(raise.range(of: "try perform(element, kAXRaiseAction as String)"))
+        let settles = try XCTUnwrap(raise.range(of: "inFront = raiseSettled(pid, timeout: DesktopApps.settleTimeoutSeconds)"))
+        XCTAssertLessThan(raises.lowerBound, settles.lowerBound)
+        // As with activate: as long a wait, and the agent then knows what is in front.
+        XCTAssertLessThan(settles.lowerBound, try XCTUnwrap(raise.range(of: "if inFront == true { DesktopBorrowHost.namedTheFront(agent: RequestContext.current.agent) }")).lowerBound)
+    }
+
     func testALaunchAndEveryOpenBeginTheirWatchOnWhatHoldsFromTheirOwnStart() throws {
         let source = try helperSource()
         let launch = try slice(source, from: "static func launch(params: [String: JSONValue], running: [AppDescriptor])", to: "/// How long an app is watched")

@@ -34,7 +34,7 @@ public enum DesktopBorrow {
         let doing = busy == .typing ? "typing" : "using the mouse"
         return inTheirApp
             ? "the person is \(doing) with this act's app in front of them; nothing was done. Try again shortly"
-            : "the person is \(doing), and this act needs the keyboard or the pointer; nothing was done. Try again shortly"
+            : "the person is \(doing), and this act needs the keyboard, the pointer or the front of the screen; nothing was done. Try again shortly"
     }
 
     /// What the system says about the input devices right now, and when this
