@@ -544,13 +544,14 @@ final class DesktopBorrowTests: XCTestCase {
             let key = try body(of: signature, in: source)
             XCTAssertTrue(key.contains("KeyMap.parse(key).stroke"), signature)
             XCTAssertTrue(key.contains("stroke.downs(") && key.contains("stroke.ups("), signature)
-            XCTAssertFalse(key.contains(".unicode("), signature)
+            XCTAssertFalse(key.contains(".unicode(") || key.contains("letter"), signature)
         }
-        let encoder = try body(of: "private func make(_ event: HandEvent)", in: source)
+        let encoder = try body(of: "func make(_ event: HandEvent)", in: source)
         let cases = encoder.components(separatedBy: "\n        case ")
         let physical = try XCTUnwrap(cases.first { $0.hasPrefix("let .key(") })
         XCTAssertTrue(physical.contains("virtualKey: code, keyDown: down"))
-        XCTAssertFalse(physical.contains("keyboardSetUnicodeString"))
+        // A key writes what the input source makes of it, but for one given a letter.
+        XCTAssertTrue(physical.contains("if let units = event.letter.map("))
         let literal = try XCTUnwrap(cases.first { $0.hasPrefix("let .unicode(") })
         XCTAssertTrue(literal.contains("virtualKey: 0, keyDown: down"))
         XCTAssertTrue(literal.contains("Array(text.utf16)"))

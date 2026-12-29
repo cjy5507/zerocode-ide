@@ -309,14 +309,17 @@ public struct HandEvent: Equatable, Sendable {
     public let flags: UInt64
     public let route: HandRoute
     public let source: HandSource
+    /// What a key writes; nil leaves that to the input source in use.
+    public let letter: String?
 
-    public init(_ kind: Kind, x: Double = 0, y: Double = 0, flags: UInt64 = 0, route: HandRoute = .desktop, source: HandSource = .none) {
+    public init(_ kind: Kind, x: Double = 0, y: Double = 0, flags: UInt64 = 0, route: HandRoute = .desktop, source: HandSource = .none, letter: String? = nil) {
         self.kind = kind
         self.x = x
         self.y = y
         self.flags = flags
         self.route = route
         self.source = source
+        self.letter = letter
     }
 
     /// What this event holds down, if it presses.
@@ -364,7 +367,7 @@ public struct HandEvent: Equatable, Sendable {
         case let .buttonDown(button, clickState):
             return HandEvent(.buttonUp(button, clickState: clickState), x: point.x, y: point.y, flags: flags, route: route, source: source)
         case let .key(code, true, modifier):
-            return HandEvent(.key(code: code, down: false, modifier: modifier), flags: flags, route: route, source: source)
+            return HandEvent(.key(code: code, down: false, modifier: modifier), flags: flags, route: route, source: source, letter: letter)
         case let .unicode(text, true):
             return HandEvent(.unicode(text, down: false), flags: flags, route: route, source: source)
         case .capsLock(true):

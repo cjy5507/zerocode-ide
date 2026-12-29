@@ -18,6 +18,8 @@ public struct KeyChordStroke: Equatable, Sendable {
 
     public let key: UInt16
     public let modifiers: [Modifier]
+    /// What the key writes (`HandEvent.letter`).
+    public var letter: String?
 
     public init(key: UInt16, modifiers: [Modifier]) {
         self.key = key
@@ -35,14 +37,14 @@ public struct KeyChordStroke: Equatable, Sendable {
             held |= modifier.flag
             events.append(HandEvent(.key(code: modifier.code, down: true, modifier: modifier.flag), flags: held, route: route, source: source))
         }
-        events.append(HandEvent(.key(code: key, down: true, modifier: 0), flags: held, route: route, source: source))
+        events.append(HandEvent(.key(code: key, down: true, modifier: 0), flags: held, route: route, source: source, letter: letter))
         return events
     }
 
     /// The releases, in order: the key, then each modifier, newest first.
     public func ups(route: HandRoute, source: HandSource = .none) -> [HandEvent] {
         var held = flags
-        var events = [HandEvent(.key(code: key, down: false, modifier: 0), flags: held, route: route, source: source)]
+        var events = [HandEvent(.key(code: key, down: false, modifier: 0), flags: held, route: route, source: source, letter: letter)]
         for modifier in modifiers.reversed() {
             held &= ~modifier.flag
             events.append(HandEvent(.key(code: modifier.code, down: false, modifier: 0), flags: held, route: route, source: source))

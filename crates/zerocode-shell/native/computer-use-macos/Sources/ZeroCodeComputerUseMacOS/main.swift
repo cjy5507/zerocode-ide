@@ -4235,6 +4235,7 @@ final class Provider {
         if params["background"]?.bool == true {
             return try backgroundKey(key, snapshot: snapshot, params: params)
         }
+        try refuseAPasteElsewhere(key, pid: snapshot.app.pid)
         let writes = KeyboardInputSafety.chordWrites(key)
         _ = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
@@ -4271,6 +4272,7 @@ final class Provider {
             }
             return try backgroundKey(key, snapshot: snapshot, params: params)
         }
+        try refuseAPasteElsewhere(key, pid: snapshot.app.pid)
         let writes = KeyboardInputSafety.chordWrites(key)
         _ = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
         if isSelectAllHotkey(key), let focused = focusedRecord(snapshot) {
@@ -4320,6 +4322,7 @@ final class Provider {
                 deadline: try optionalKeyboardDeadline(params)
             )
         }
+        try refuseAPasteElsewhere("cmd+v", pid: snapshot.app.pid)
         let wantProof = params["requestGuardedKeyProof"]?.bool == true
         let deadline = try optionalKeyboardDeadline(params)
         let config = keyboardGuardConfig(params)
@@ -4390,12 +4393,20 @@ final class Provider {
     private func gateDesktopChord(_ key: String) throws -> SecureInputState {
         let writes = KeyboardInputSafety.chordWrites(key)
         let focused = systemWideFocusedElement()
+        let receiver = focused.flatMap(pidAttribute) ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        try refuseAPasteElsewhere(key, pid: receiver)
         return try gateSecretEntry(
             writesText: writes == .character,
             pastes: writes == .clipboard,
             focused: [focused].compactMap { $0 },
-            receiver: focused.flatMap(pidAttribute) ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+            receiver: receiver
         )
+    }
+
+    /// No paste goes to another computer's screen (`RemoteScreen.pastes`).
+    private func refuseAPasteElsewhere(_ chord: String, pid: pid_t?) throws {
+        guard RemoteScreen.pastes(chord), typesOnAnotherComputer(pid) else { return }
+        throw ProviderError.coded("unsupported_capability", RemoteScreen.pasteWords)
     }
 
     /// Keys typed as synthetic input by the shared plan (`text_entry_plan`):
@@ -4431,6 +4442,10 @@ final class Provider {
         case let .failure(refusal):
             throw ProviderError.coded("invalid_argument", "\(refusal.rawValue): \(focusedAppName(focus))")
         }
+        // Another computer's screen takes keys: all of the text, or none of it.
+        let keys = background == nil && typesOnAnotherComputer(receiver ?? focus.flatMap(pidAttribute) ?? frontPidNow())
+            ? try RemoteScreen.strokes(text).mapError { ProviderError.coded("invalid_argument", $0.words) }.get()
+            : nil
         guard pieces.count <= 1 || config != nil else {
             throw ProviderError.coded("invalid_argument", "text that moves the focus is typed by the window's keyboard table, which this request does not carry")
         }
@@ -4468,6 +4483,8 @@ final class Provider {
                     }
                     _ = try self.gateSecretEntry(writesText: true, pastes: false, focused: [current], receiver: pid)
                 }
+            } else if let keys {
+                try Input.typeKeys(keys, pid: pid)
             } else {
                 try Input.typeText(piece, pid: pid)
             }
@@ -4656,6 +4673,9 @@ final class Provider {
 
     private func backgroundTypeText(_ text: String, snapshot: Snapshot, config: KeyboardGuardConfig?, pasting: Bool = false, requestProof: Bool = false, deadline: SetValueDeadline? = nil, guardWords: [String: [String]]? = nil) throws -> [String: Any] {
         try requireBackgroundWindow(snapshot)
+        guard !typesOnAnotherComputer(snapshot.app.pid) else {
+            throw ProviderError.coded("requires_foreground", RemoteScreen.behindWords)
+        }
         let focus = backgroundFocusedElement(snapshot)
         try requireBackgroundFocus(focus, in: snapshot)
         guard let focus, MarkPin.textEntryRoles.contains(rawStringAttribute(focus, kAXRoleAttribute as String) ?? "") else {
@@ -4740,6 +4760,9 @@ final class Provider {
             throw ProviderError.coded("requires_foreground", BackgroundInput.clipboardWords)
         }
         try requireBackgroundWindow(snapshot)
+        guard !RemoteScreen.holdsAModifier(key) || !typesOnAnotherComputer(snapshot.app.pid) else {
+            throw ProviderError.coded("requires_foreground", RemoteScreen.behindWords)
+        }
         let isGuardedKey = hasGuardedKeyParams(params)
         let writes = KeyboardInputSafety.chordWrites(key)
         var state = SecureInputState.now()
@@ -5902,6 +5925,14 @@ private func frontPidNow() -> pid_t? {
         live: { copyElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String).flatMap(pidAttribute) },
         workspace: { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     )
+}
+
+/// Whether this app's keys go to another computer now (`RemoteScreen`).
+private func typesOnAnotherComputer(_ pid: pid_t?) -> Bool {
+    guard let pid else { return false }
+    return RemoteScreen.takesTheKeys(of: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) {
+        appFocusedElement(pid).map { (rawStringAttribute($0, kAXRoleAttribute as String), isSettable($0, kAXValueAttribute as String)) }
+    }
 }
 
 /// Whether `pid` came to the front within `timeout`, looking as often as it is cheap to.
@@ -7624,6 +7655,36 @@ private enum Input {
             // go of it at once.
             try OperatorHandHost.post(HandEvent(.unicode(stroke, down: true), route: route))
             try OperatorHandHost.post(HandEvent(.unicode(stroke, down: false), route: route))
+        }
+    }
+
+    /// Text as keys (`RemoteScreen`), a person's typing gap apart. That takes long
+    /// enough to meet the person, and what is left would land in whatever they turn
+    /// to: each key asks first (`RemoteScreen.keepsTyping`). Of their own keys only
+    /// a held modifier can be told from ours, a gap apart. Nor does it go on in
+    /// another window of the app's, where a space may press a dialog's button.
+    static func typeKeys(_ strokes: [KeyChordStroke], pid: pid_t) throws {
+        let route = keyRoute(pid: pid)
+        let app = pid > 0 ? pid : frontPidNow()
+        func window() -> AXUIElement? {
+            app.flatMap { copyElement(AXUIElementCreateApplication($0), kAXFocusedWindowAttribute as String) }
+        }
+        try RequestContext.current.askThePersonIfFirst()
+        let first = window()
+        for (typed, stroke) in strokes.enumerated() {
+            if typed > 0 { try OperatorHandHost.sleep(nanoseconds: MirroredPhoneHand.keyGapNanoseconds) }
+            guard RemoteScreen.keepsTyping(
+                into: app, front: frontPidNow(),
+                busy: DesktopBorrow.busy(DesktopBorrowHost.reading()), held: CGEventSource.flagsState(.hidSystemState)
+            ), window() == first else {
+                throw ProviderError.coded("focus_changed", "typed \(typed) of \(strokes.count): another window or app came to the front, or the person took the pointer or a shortcut key, and the rest was not typed. Look before going on")
+            }
+            let ups = stroke.ups(route: route)
+            defer {
+                for modifier in ups.dropFirst() { try? OperatorHandHost.post(modifier) }
+            }
+            for press in stroke.downs(route: route) { try OperatorHandHost.post(press) }
+            try OperatorHandHost.post(ups[0])
         }
     }
 
@@ -10258,7 +10319,18 @@ struct CGEventHandPoster: HandPoster {
         return SmoothPointerPath.Point(x: location.x, y: location.y)
     }
 
-    private func make(_ event: HandEvent) throws -> CGEvent {
+    /// The flags with which of a modifier's two keys is held, as a keyboard sends
+    /// them: the left one, whose code goes down. A remote desktop client drops a
+    /// modifier that does not say (Deskflow 3b05a82ffc).
+    private static func asAKeyboardSays(_ flags: CGEventFlags) -> CGEventFlags {
+        let left: [(CGEventFlags, Int32)] = [
+            (.maskShift, NX_DEVICELSHIFTKEYMASK), (.maskControl, NX_DEVICELCTLKEYMASK),
+            (.maskAlternate, NX_DEVICELALTKEYMASK), (.maskCommand, NX_DEVICELCMDKEYMASK),
+        ]
+        return left.reduce(flags) { $1.0.isSubset(of: flags) ? $0.union(CGEventFlags(rawValue: UInt64($1.1))) : $0 }
+    }
+
+    func make(_ event: HandEvent) throws -> CGEvent {
         var source: CGEventSource?
         if event.source == .session {
             guard let session = CGEventSource(stateID: .combinedSessionState) else {
@@ -10267,7 +10339,7 @@ struct CGEventHandPoster: HandPoster {
             source = session
         }
         let point = CGPoint(x: event.x, y: event.y)
-        let flags = CGEventFlags(rawValue: event.flags)
+        let flags = Self.asAKeyboardSays(CGEventFlags(rawValue: event.flags))
         switch event.kind {
         case .pointerMove:
             return try mouse(.mouseMoved, source, point, .left, flags, clickState: 0)
@@ -10288,6 +10360,9 @@ struct CGEventHandPoster: HandPoster {
                 throw ProviderError.coded("accessibility_error", "failed to create key event")
             }
             made.flags = flags
+            if let units = event.letter.map({ Array($0.utf16) }) {
+                made.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            }
             return made
         case let .unicode(text, down):
             guard let made = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else {
