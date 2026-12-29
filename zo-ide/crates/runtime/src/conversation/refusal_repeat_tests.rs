@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::fallback::{TurnLoop, REFUSAL_SURFACED_NOTICE};
+use super::fallback::REFUSAL_SURFACED_NOTICE;
 use super::{
     ApiClient, ApiRequest, AssistantEvent, AsyncApiClient, ConversationRuntime, RuntimeError,
     StaticToolExecutor, StreamingTurnError, TurnSummary,
@@ -141,7 +141,7 @@ impl AsyncApiClient for Declining {
     }
 }
 
-/// The same provider behind the headless loop's client.
+/// The same provider behind a helper's client.
 struct DecliningSync(Arc<Declining>);
 
 impl ApiClient for DecliningSync {
@@ -459,7 +459,7 @@ fn the_same_words_after_a_decline_that_stood_send_nothing_and_record_nothing() {
     }
 }
 
-/// The headless loop keeps the same rule: the same words after a decline that
+/// A helper's turns keep the same rule: the same words after a decline that
 /// stood send nothing, leave nothing behind, and answer with the one line.
 #[test]
 fn the_headless_loop_sends_nothing_for_the_same_words_either() {
@@ -773,7 +773,7 @@ fn a_decline_that_stood_does_not_stop_the_same_words_on_another_road() {
         let provider = Declining::new(UNROUTED);
         let mut runtime = stood_runtime(&env, &provider);
         assert!(
-            runtime.repeats_a_standing_decline(WORDS, TurnLoop::Streaming),
+            runtime.repeats_a_standing_decline(WORDS),
             "{road}: on its own road the words would repeat"
         );
 
@@ -811,7 +811,7 @@ fn a_routed_decline_repeated_walks_the_ladder_every_turn() {
         cleaned.push(lines.iter().any(|line| line == REFUSAL_CONTEXT_CLEANED_WARN));
         assert!(runtime.surfaced_decline.is_none(), "a routed decline is not kept");
         assert!(
-            !runtime.repeats_a_standing_decline(WORDS, TurnLoop::Streaming),
+            !runtime.repeats_a_standing_decline(WORDS),
             "so its repeat is never found"
         );
     }
@@ -832,15 +832,15 @@ fn a_repeat_needs_the_decline_kept_standing_and_the_same_words() {
     let (ended, _) = turn(&mut runtime, WORDS, Vec::new());
     ended.expect("turn one surfaces the decline");
     assert!(
-        !runtime.repeats_a_standing_decline(WORDS, TurnLoop::Streaming),
+        !runtime.repeats_a_standing_decline(WORDS),
         "a decline surfaced after the ladder has not stood yet: the next turn asks once"
     );
     let (ended, _) = turn(&mut runtime, WORDS, Vec::new());
     ended.expect("turn two stands");
-    assert!(runtime.repeats_a_standing_decline(WORDS, TurnLoop::Streaming));
-    assert!(!runtime.repeats_a_standing_decline(OTHER_WORDS, TurnLoop::Streaming), "other words");
+    assert!(runtime.repeats_a_standing_decline(WORDS));
+    assert!(!runtime.repeats_a_standing_decline(OTHER_WORDS), "other words");
     assert!(
-        !runtime.repeats_a_standing_decline(&format!("{WORDS} "), TurnLoop::Streaming),
+        !runtime.repeats_a_standing_decline(&format!("{WORDS} ")),
         "other bytes are other words"
     );
 
@@ -848,7 +848,7 @@ fn a_repeat_needs_the_decline_kept_standing_and_the_same_words() {
     ended_otherwise.renewed = false;
     let kept = runtime.surfaced_decline.replace(ended_otherwise);
     assert!(
-        !runtime.repeats_a_standing_decline(WORDS, TurnLoop::Streaming),
+        !runtime.repeats_a_standing_decline(WORDS),
         "the latest public turn did not surface it"
     );
     runtime.surfaced_decline = kept;
@@ -860,21 +860,21 @@ fn a_repeat_needs_the_decline_kept_standing_and_the_same_words() {
     drifted.extend(messages.iter().cloned());
     runtime.session.messages = Arc::new(drifted);
     assert!(
-        !runtime.repeats_a_standing_decline(WORDS, TurnLoop::Streaming),
+        !runtime.repeats_a_standing_decline(WORDS),
         "the conversation changed by the drift, though it still ends on the same words and notice"
     );
     runtime.session.messages = messages;
-    assert!(runtime.repeats_a_standing_decline(WORDS, TurnLoop::Streaming));
+    assert!(runtime.repeats_a_standing_decline(WORDS));
 
     runtime.quota_dry_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
     assert!(
-        !runtime.repeats_a_standing_decline(WORDS, TurnLoop::Streaming),
+        !runtime.repeats_a_standing_decline(WORDS),
         "a quota cooldown could carry the turn to another provider"
     );
     runtime.quota_dry_until = None;
 
     runtime.set_context_model("claude-opus-5");
-    assert!(!runtime.repeats_a_standing_decline(WORDS, TurnLoop::Streaming), "another model");
+    assert!(!runtime.repeats_a_standing_decline(WORDS), "another model");
 }
 
 /// The lifecycle hook contract, on every loop a turn runs on. A turn, or a
@@ -892,7 +892,7 @@ mod hook_contract {
     use super::{
         answer_of, first_words, standing_notices, turn, AsyncApiClient, ContentBlock,
         ConversationMessage, ConversationRuntime, Declining, DecliningSync, Hermetic, MessageRole,
-        PermissionMode, PermissionPolicy, Session, StaticToolExecutor, Trace, TurnLoop, TurnSummary,
+        PermissionMode, PermissionPolicy, Session, StaticToolExecutor, Trace, TurnSummary,
         OTHER_WORDS, REFUSAL_STANDING_NOTICE, REFUSAL_STANDING_REPEAT_NOTICE, UNROUTED, WORDS,
     };
     use crate::compact::{compact_session, CompactionConfig, COMPACTION_SYSTEM_PROMPT};
@@ -904,7 +904,7 @@ mod hook_contract {
     /// A follow-up that is not that.
     const OTHER_FOLLOW_UP: &str = "now say which of them is the oldest";
 
-    /// The loops a turn runs on: the headless one and the streaming dispatcher.
+    /// The roads into a turn: a helper's and a session's.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Road {
         Headless,
@@ -917,14 +917,6 @@ mod hook_contract {
     type Runtime = ConversationRuntime<DecliningSync, StaticToolExecutor>;
 
     impl Road {
-        /// The loop this road's turns run on.
-        fn turn_loop(self) -> TurnLoop {
-            match self {
-                Self::Headless => TurnLoop::Sync,
-                Self::Streaming => TurnLoop::Streaming,
-            }
-        }
-
         /// Opus 5.5 with `hooks`, every request going to `provider`.
         fn runtime(self, env: &Hermetic, provider: &Arc<Declining>, hooks: &CountingHooks) -> Runtime {
             let mut runtime = ConversationRuntime::new_with_features(
@@ -966,7 +958,7 @@ mod hook_contract {
                 "{self:?}: the decline stood once"
             );
             assert!(
-                runtime.repeats_a_standing_decline(WORDS, self.turn_loop()),
+                runtime.repeats_a_standing_decline(WORDS),
                 "{self:?}: the same words again would only repeat it"
             );
         }
@@ -1141,10 +1133,10 @@ mod hook_contract {
     }
 
     /// The case of a stop gate. The same words after a decline that stood run
-    /// no `UserPromptSubmit` and no `TurnEnd` hook on the headless loop or the
-    /// streaming dispatcher, so nothing asks a follow-up; they leave a turn's
-    /// cleanup nothing to settle. The next turn, other words, runs both hooks
-    /// and asks the follow-up — the same on both loops.
+    /// no `UserPromptSubmit` and no `TurnEnd` hook on either road, so nothing
+    /// asks a follow-up; they leave a turn's cleanup nothing to settle. The
+    /// next turn, other words, runs both hooks and asks the follow-up — the
+    /// same on both roads.
     #[test]
     fn a_repeat_runs_no_lifecycle_hook_on_any_loop_and_the_next_turn_runs_them() {
         let accounts = ROADS.map(|road| (road, account(road)));
@@ -1163,7 +1155,7 @@ mod hook_contract {
             );
             assert!(seen.follow_up_asked, "{road:?}: and its stop gate's follow-up is asked");
         }
-        assert_eq!(accounts[0].1, accounts[1].1, "the headless and the streaming loop do the same");
+        assert_eq!(accounts[0].1, accounts[1].1, "a helper's turn and a session's do the same");
     }
 
     /// What one turn sent, ran and settled: the words of each request it
@@ -1331,8 +1323,8 @@ mod hook_contract {
 
     /// The same for a stop gate's follow-up. After a leg the decline stood on,
     /// a follow-up the model answered in the notice's words is asked when the
-    /// stop gate gives it again, on every loop: on the headless loop a
-    /// follow-up leg folds nothing, so the decline kept is still the latest.
+    /// stop gate gives it again, on every road: in a helper's turn a follow-up
+    /// leg folds nothing, so the decline kept is still the latest.
     #[test]
     fn a_follow_up_answered_in_the_notices_words_is_asked_again() {
         for road in ROADS {
@@ -1386,7 +1378,7 @@ mod hook_contract {
                 road.stand(&mut runtime);
                 arm(&mut runtime);
                 assert!(
-                    !runtime.repeats_a_standing_decline(WORDS, road.turn_loop()),
+                    !runtime.repeats_a_standing_decline(WORDS),
                     "{road:?}, {route}: not a repeat"
                 );
 
@@ -1523,7 +1515,7 @@ mod hook_contract {
                     road.stand(&mut runtime);
                     let _snapshot = snapshot_held.then(|| Arc::clone(&runtime.session.messages));
                     make(&env, &mut runtime);
-                    if runtime.repeats_a_standing_decline(WORDS, road.turn_loop()) {
+                    if runtime.repeats_a_standing_decline(WORDS) {
                         taken.push(case(road, change, snapshot_held));
                     }
                 }
@@ -1553,7 +1545,7 @@ mod hook_contract {
                 .push(ConversationMessage::user_text("a change whose write failed"));
             runtime.session.messages = captured;
             assert!(
-                runtime.repeats_a_standing_decline(WORDS, road.turn_loop()),
+                runtime.repeats_a_standing_decline(WORDS),
                 "{road:?}: rolled back, the decline still stands"
             );
 
@@ -1611,9 +1603,9 @@ mod hook_contract {
 /// taken for its repeat only while the client their loop would send them on
 /// names the endpoint that request went to when it went out, on the model it
 /// went out on. Every runtime here has both clients installed, each at its own
-/// endpoint, so each loop shows that what counts is the client that loop
-/// really sends on: the sync one for the headless loop, the async one for the
-/// streaming dispatcher.
+/// endpoint, so each road shows that what counts is the client that road
+/// really sends on: the sync one for a helper's turn, the async one for a
+/// session's.
 mod destination {
     use std::sync::{Arc, Mutex};
 
@@ -1684,7 +1676,7 @@ mod destination {
         }
     }
 
-    /// A client of `provider` at `place`, for either loop.
+    /// A client of `provider` at `place`, for either road.
     struct Located {
         provider: Arc<Declining>,
         place: Arc<Place>,
@@ -1762,7 +1754,7 @@ mod destination {
         }
     }
 
-    /// The loops a turn runs on: the headless one and the streaming dispatcher.
+    /// The roads into a turn: a helper's and a session's.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Loop {
         Headless,

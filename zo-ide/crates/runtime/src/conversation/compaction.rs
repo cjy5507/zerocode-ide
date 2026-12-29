@@ -807,11 +807,11 @@ impl LocalSummary {
         }
     }
 
-    /// The one line a compaction leaves for it: a row in a turn, and a `[zo]`
-    /// line on the sync road's stderr. A summary cut at its deadline did not
-    /// come (t-68694); any other could not be used, and its line names the
-    /// kind of failure only — never the provider's message, the summary's
-    /// text or the conversation's (t-69472).
+    /// The one line a compaction leaves for it: a row in a session's turn, and a
+    /// `[zo]` line on stderr in a helper's. A summary cut at its deadline did not
+    /// come (t-68694); any other could not be used, and its line names the kind
+    /// of failure only — never the provider's message, the summary's text or the
+    /// conversation's (t-69472).
     fn notice(&self) -> String {
         match self.kind {
             LocalSummaryKind::Deadline => format!(
@@ -859,9 +859,9 @@ fn summary_failure_kind(error: &RuntimeError, reason: &str) -> &'static str {
     }
 }
 
-/// The sync road's word on a local summary that folded the conversation:
-/// stderr is the only screen a helper's turn or a headless run has, so the
-/// line goes there, the headless notice convention (t-69472).
+/// What a helper's overflow guard says of a local summary that folded the
+/// conversation: stderr is the only screen a helper's turn has, so the line
+/// goes there, the headless notice convention (t-69472).
 pub(super) fn say_local_summary_on_stderr(local_summary: Option<&LocalSummary>) {
     if let Some(local_summary) = local_summary {
         eprintln!("[zo] {}", local_summary.notice());
@@ -870,9 +870,8 @@ pub(super) fn say_local_summary_on_stderr(local_summary: Option<&LocalSummary>) 
 
 // --- Runtime-side compaction driver (moved from the conversation core) ---
 //
-// The sync turn loop's auto-compaction surface: threshold check, summary
-// generation (api-first with deterministic fallback), and session rewrite.
-// The turn loop itself only calls [`ConversationRuntime::maybe_auto_compact`].
+// The turn loop's auto-compaction surface: threshold check, summary generation
+// (api-first with deterministic fallback), and session rewrite.
 
 /// The token budget of the preserved tail an auto round keeps verbatim for a
 /// session on `context_window`: 12% of the window capped at 40k tokens, or
@@ -1236,8 +1235,8 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     }
 
     // `pub(super)` for the same reason as `auto_compaction_config_if_ready`: the
-    // gate has to be assertable on its own, without `apply_auto_compaction`
-    // making a summarize round-trip inside the assertion.
+    // gate has to be assertable on its own, without a summarize round-trip inside
+    // the assertion.
     pub(super) fn auto_compaction_config_if_preflight_ready(&self) -> Option<CompactionConfig> {
         let context_tokens = self.preflight_context_tokens();
         if self.auto_compaction_enabled {
@@ -1294,16 +1293,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
             .is_some_and(|floor| floor >= u64::from(self.auto_compaction_input_tokens_threshold))
     }
 
-    pub(super) fn maybe_auto_compact(&mut self) -> Option<AutoCompactionEvent> {
-        let config = self.auto_compaction_config_if_ready()?;
-        self.apply_auto_compaction(config)
-    }
-
-    pub(super) fn recover_provider_context_overflow(&mut self) -> Option<AutoCompactionEvent> {
-        let config = self.compaction_config_if_possible()?;
-        self.compact_for_cause(config, AutoCompactCause::Overflow)
-    }
-
     /// Adopt a prompt ceiling the provider stated while rejecting a request, when
     /// it is smaller than the window this session was configured with.
     ///
@@ -1332,11 +1321,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
              compaction thresholds re-derived from the real ceiling."
         );
         true
-    }
-
-    pub(super) fn maybe_auto_compact_preflight(&mut self) -> Option<AutoCompactionEvent> {
-        let config = self.auto_compaction_config_if_preflight_ready()?;
-        self.apply_auto_compaction(config)
     }
 
     /// Tier-1 trim (Claude Code "microcompact" parity): at the active
@@ -1715,6 +1699,15 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         self.maybe_microcompact_for_tokens(self.preflight_context_tokens())
     }
 
+    /// Let the screen draw the row just sent. A helper's turn has none.
+    ///
+    /// `&mut`, though nothing changes: a turn is spawned and has to be `Send`.
+    async fn let_the_screen_draw(&mut self) {
+        if !self.helper_turn {
+            tokio::task::yield_now().await;
+        }
+    }
+
     pub(super) async fn maybe_microcompact_streaming(
         &mut self,
         render_tx: &mpsc::Sender<RenderBlock>,
@@ -1732,7 +1725,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 text: format_microcompact_notice(event),
             })
             .await;
-        tokio::task::yield_now().await;
+        self.let_the_screen_draw().await;
         Some(event)
     }
 
@@ -1749,7 +1742,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                 text: format_microcompact_notice(event),
             })
             .await;
-        tokio::task::yield_now().await;
+        self.let_the_screen_draw().await;
         Some(event)
     }
 
@@ -1773,6 +1766,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         if self.precompaction_warned || !self.auto_compaction_enabled {
             return None;
         }
+        // A helper's turn has no screen to warn on.
+        if self.helper_turn {
+            return None;
+        }
         let window = self.context_window;
         if window == 0 {
             return None;
@@ -1794,8 +1791,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// Emit the pre-compaction early-warning line once, if the session has just
     /// crossed the warn band (see [`Self::precompaction_warning_line`]), then
     /// latch so it does not repeat until the next real compaction re-arms it.
-    /// Streaming-only: a helper inside zo's own process has no such turn, and
-    /// no screen for the warning.
     pub(super) async fn maybe_precompaction_warn_streaming(
         &mut self,
         render_tx: &mpsc::Sender<RenderBlock>,
@@ -1835,27 +1830,6 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         files
     }
 
-    pub(super) fn apply_auto_compaction(&mut self, config: CompactionConfig) -> Option<AutoCompactionEvent> {
-        self.compact_for_cause(config, AutoCompactCause::Threshold)
-    }
-
-    fn compact_for_cause(&mut self, config: CompactionConfig, cause: AutoCompactCause) -> Option<AutoCompactionEvent> {
-        let trigger = cause.trigger();
-        let pre = self.run_lifecycle_hook(HookEvent::PreCompact,
-            &json!({"message_count": self.session.messages.len(), "trigger": trigger}));
-        if let Some(notice) = cause.veto_notice(&pre) {
-            eprintln!("{notice}");
-            return None;
-        }
-        let (result, local_summary) = self.compact_with_api_fallback_explained(config, None);
-        let event = self.finish_auto_compaction(result)?;
-        let post = self.run_lifecycle_hook(HookEvent::PostCompact,
-            &json!({"removed":event.removed_message_count, "trigger":trigger}));
-        self.apply_post_compact_hook_context(&post);
-        say_local_summary_on_stderr(local_summary.as_ref());
-        Some(event)
-    }
-
     fn apply_post_compact_hook_context(&mut self, post_compact: &crate::hooks::HookRunResult) {
         if post_compact.is_denied() || post_compact.is_failed() || post_compact.is_cancelled() {
             return;
@@ -1870,7 +1844,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         }
     }
 
-    /// Shared tail of sync/async auto-compaction: swap in the compacted session
+    /// The tail of an auto-compaction: swap in the compacted session
     /// and re-assert the post-compaction system reminders. Pure mutation, no I/O.
     /// `pub(super)` so the conversation test module can simulate an auto round
     /// directly when exercising mixed auto→manual reminder replacement.
@@ -2073,10 +2047,18 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         let pre = self.run_lifecycle_hook_async(HookEvent::PreCompact,
             &json!({"message_count":self.session.messages.len(), "trigger":trigger})).await;
         if let Some(text) = cause.veto_notice(&pre) {
-            let _ = render_tx.send(RenderBlock::System { id: id_gen.next(), level: SystemLevel::Warn, text }).await;
+            if self.helper_turn {
+                // This row carries no `[zo]` on a helper's stderr.
+                eprintln!("{text}");
+            } else {
+                self.say(render_tx, id_gen, SystemLevel::Warn, text).await;
+            }
             return None;
         }
-        if pre.is_cancelled() {
+        // A helper that is stopped in the hook folds all the same, and hears the stop
+        // behind the fold. Behind a request the provider refused, one that did not
+        // would end as refused, not as stopped.
+        if pre.is_cancelled() && !self.helper_turn {
             return None;
         }
         let _ = render_tx
@@ -2091,7 +2073,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         let _ = render_tx
             .send(RenderBlock::StreamPhase(StreamPhase::Compacting))
             .await;
-        tokio::task::yield_now().await;
+        self.let_the_screen_draw().await;
 
         // Route the summarizing round-trip through the async client when one is
         // installed (the live TUI path) so it await-suspends instead of blocking
@@ -2112,13 +2094,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // A local summary that folded the conversation is said on screen:
         // the turn did not stop, and the model's summary did not stand.
         if let Some(local_summary) = event.and(local_summary.as_ref()) {
-            let _ = render_tx
-                .send(RenderBlock::System {
-                    id: id_gen.next(),
-                    level: SystemLevel::Warn,
-                    text: local_summary.notice(),
-                })
-                .await;
+            self.say(render_tx, id_gen, SystemLevel::Warn, local_summary.notice()).await;
         }
         let _ = render_tx
             .send(RenderBlock::StreamPhase(StreamPhase::CompactionEnded))
@@ -2135,7 +2111,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
                     ),
                 })
                 .await;
-            tokio::task::yield_now().await;
+            self.let_the_screen_draw().await;
             Some(event)
         } else {
             None
@@ -2148,6 +2124,11 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         id_gen: &BlockIdGen,
     ) -> Option<AutoCompactionEvent> {
         let due = self.auto_compaction_config_if_ready();
+        // No summary is written beside a helper's turn. A hook may hold its fold back
+        // also over the request budget: its guard folds in front of the request.
+        if self.helper_turn {
+            return self.apply_auto_compaction_streaming(due?, render_tx, id_gen).await;
+        }
         // While the next request still fits, the turn does not stop for a
         // summary that is being written beside it.
         if (due.is_some() || self.nears_auto_compaction())
@@ -2180,6 +2161,10 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         id_gen: &BlockIdGen,
     ) -> Option<AutoCompactionEvent> {
         let config = self.auto_compaction_config_if_preflight_ready()?;
+        // As at the gate above.
+        if self.helper_turn {
+            return self.apply_auto_compaction_streaming(config, render_tx, id_gen).await;
+        }
         if self.next_request_fits() && self.first_request_goes_before_compaction() {
             return None;
         }

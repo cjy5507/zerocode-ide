@@ -19,8 +19,8 @@ use crate::request_timings::{take_recorded, timing_record, StreamStamps, TimingC
 use crate::session::{ContentBlock, ConversationMessage, MessageRole, Session};
 use crate::{MemoryEntry, MemoryHit, MemoryRetriever, TurnProgress};
 
-/// The sync client a runtime is built with; every request here goes out on
-/// the async one.
+/// The sync client [`runtime_with`] builds a runtime with; every request of such
+/// a runtime goes out on the async one.
 struct UnusedSyncClient;
 
 impl ApiClient for UnusedSyncClient {
@@ -413,6 +413,31 @@ fn only_a_turns_first_row_carries_the_judgments_wait_and_the_preflight() {
     let second = &rows[1];
     assert!(second["judge_wait_ms"].is_null() && second["preflight_ms"].is_null(), "{second}");
     assert!(second["turn_start_ms"].as_u64() >= Some(entered), "{second}");
+}
+
+/// A client that hands over a whole answer never says when its request left, so
+/// a helper's turn leaves no timing row: there is nothing measured to write.
+#[test]
+fn a_whole_answer_leaves_no_timing_row() {
+    struct WholeAnswer;
+    impl ApiClient for WholeAnswer {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Ok(vec![AssistantEvent::TextDelta("done".to_string()), AssistantEvent::MessageStop])
+        }
+    }
+
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        WholeAnswer,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    take_recorded();
+
+    runtime.run_turn("read a.rs").expect("the turn");
+
+    assert!(take_recorded().is_empty());
 }
 
 /// Z6: the turn's clock takes the turn-start judgments' wait when one was

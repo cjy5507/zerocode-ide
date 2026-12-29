@@ -85,8 +85,8 @@ pub(crate) struct AgentJob {
     /// What the conversation that started this agent handed it.
     pub handed_on: crate::HandedOn,
     /// Cooperative cancel signal shared with the parent-side agent registry.
-    /// Foreground Ctrl+C aborts it, and the sync conversation loop exits at the
-    /// next safe boundary instead of running another model/tool iteration.
+    /// Foreground Ctrl+C aborts it, and the agent's turn ends at the next safe
+    /// boundary instead of running another model/tool iteration.
     pub cancel_signal: runtime::HookAbortSignal,
     /// The worker attempt this agent's route need judges (Phase 4 verdict
     /// channel), frozen when this verifier was bound to it — carried verbatim

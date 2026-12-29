@@ -149,8 +149,7 @@ impl std::error::Error for RuntimeError {}
 /// code can `?` both sources without pulling in `anyhow`.
 #[derive(Debug, thiserror::Error)]
 pub enum StreamingTurnError {
-    /// The agent loop failed in the same way the synchronous `run_turn`
-    /// would fail (API error, bad assistant message, max iterations, …).
+    /// The agent loop failed (API error, bad assistant message, …).
     #[error("runtime: {0}")]
     Runtime(RuntimeError),
 

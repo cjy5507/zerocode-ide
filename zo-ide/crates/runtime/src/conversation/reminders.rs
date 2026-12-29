@@ -1,9 +1,8 @@
 //! Transient wire-reminder management for [`ConversationRuntime`]: the
 //! todo-progress and `UserPromptSubmit`-context
-//! reminders plus the per-turn reminder toggles. Split out of `mod.rs` so the
-//! turn loops there read as orchestration. Behaviour-preserving: these were
-//! `ConversationRuntime` methods and module-level helpers, now `pub(super)`
-//! where the loops in `mod.rs` (and `compaction`/tests) still reach them.
+//! reminders plus the per-turn reminder toggles. Apart from the turn loop
+//! (`streaming_turn.rs`) so that it reads as orchestration, and `pub(super)`
+//! where the loop, `compaction` or the tests reach them.
 
 use crate::todo_progress::PLAN_WRITING_TOOLS;
 
@@ -287,12 +286,12 @@ where
             .partition(|notice| self.transcript_tells(notice));
         let told: Vec<String> = told.into_iter().map(|notice| notice.text.clone()).collect();
         let untold: Vec<String> = untold.into_iter().map(|notice| notice.text.clone()).collect();
-        // Session-scope recall dedup at the one choke point both the sync and
-        // streaming paths share: a plain re-appearing memory entry is omitted
-        // because its full body already sits earlier in the transcript, while
-        // contradiction/supersession warnings survive. Non-recall reminders
-        // pass through untouched, and the pre-absorb renders stay pure and
-        // byte-identical across both paths.
+        // Session-scope recall dedup at the one choke point every request of a
+        // turn passes; only a fold asks for its summary past it. A plain
+        // re-appearing memory entry is omitted because its full body already
+        // sits earlier in the transcript, while contradiction/supersession
+        // warnings survive. Non-recall reminders pass through untouched, and the
+        // pre-absorb renders stay pure.
         let mut newly_seen: Vec<String> = Vec::new();
         let blocks: Vec<crate::ContentBlock> = reminders
             .iter()

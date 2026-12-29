@@ -10,8 +10,7 @@
 //!
 //! This guards the Option (A) seam decision documented in
 //! `.zo/tasks/L7c-tui-integration.md`: the runtime must support a
-//! live SSE provider stack without disturbing the legacy sync path
-//! used by the `-p` / ndjson CLI path.
+//! live SSE provider stack beside the synchronous client a helper has.
 
 // Every test opens with the trace-root call, ahead of the test's own local items.
 #![allow(clippy::items_after_statements)]
@@ -1843,9 +1842,8 @@ async fn refusal_on_quota_fallback_does_not_arm_opus_override() {
     );
 }
 
-/// Sync (`run_turn`) path parity: a quota-exhausted headless text turn swaps
-/// onto the async cross-provider fallback via the sync→async bridge and
-/// completes, without the sync main client being re-hit.
+/// A helper's turn (`run_turn`) that ran out of quota swaps onto the async
+/// cross-provider fallback and completes, without its own client being re-hit.
 #[test]
 fn sync_run_turn_swaps_to_quota_fallback() {
     crate::trace_root::isolate();
@@ -1876,12 +1874,12 @@ fn sync_run_turn_swaps_to_quota_fallback() {
     let fallback = Arc::new(RecordingAnswerAsyncApi::new("sync fallback answer"));
     runtime.set_quota_fallback_client(Some((fallback.clone(), "gpt-peer-x".to_string())));
 
-    let summary = runtime
-        .run_turn("hi")
+    // The other provider's client asks for a runtime, and a helper's turn brings none.
+    let summary = api::sync_bridge::run_blocking(async { runtime.run_turn("hi") })
         .expect("the sync turn should continue on the async fallback, not fail");
 
     assert_eq!(fallback.call_count(), 1, "the async fallback carried the sync turn");
-    assert!(summary.iterations >= 2, "the sync loop re-requested on the fallback");
+    assert!(summary.iterations >= 2, "the turn re-requested on the fallback");
     let history = runtime
         .session()
         .messages
@@ -2173,8 +2171,8 @@ async fn a_5xx_on_the_lighter_tier_too_ends_the_turn_or_changes_provider() {
     assert_eq!(warn_texts(&blocks).len(), 2, "the demotion, then the swap: {blocks:?}");
 }
 
-/// (5) The headless `run_turn` road takes the same escape: it has its own decision
-/// site, and a spent 5xx ladder must not die there while the streaming turn lives.
+/// (5) A helper's turn (`run_turn`) takes the same escape: a spent 5xx ladder must
+/// not end it.
 #[test]
 fn sync_run_turn_demotes_a_spent_5xx_ladder() {
     crate::trace_root::isolate();
@@ -2209,7 +2207,7 @@ fn sync_run_turn_demotes_a_spent_5xx_ladder() {
         .run_turn("hi")
         .expect("the sync turn continues one tier down, not fails");
 
-    assert!(summary.iterations >= 2, "the sync loop re-requested one tier down");
+    assert!(summary.iterations >= 2, "the turn re-requested one tier down");
     let history = runtime
         .session()
         .messages
@@ -2963,6 +2961,198 @@ async fn streaming_empty_answer_exhaustion_sets_unanswered_attempts_and_recovery
 
     let recovered = run_streaming(Arc::new(ExhaustedEmptyThenTextAsyncApi::new())).await;
     assert_eq!(recovered.unanswered_attempts, None);
+}
+
+/// Names the road whose turns a child of this test's binary runs.
+const TURNS_OF_A: &str = "ZO_TEST_TURNS_OF_A";
+
+/// Stands on a helper's stderr between the two turns of its last scene.
+const THE_NEXT_TURN: &str = "the next turn";
+
+/// Gives its answers in turn, and the last one for ever. One that has none fails:
+/// no quota is left, or another program wrote into the conversation's `file`.
+struct ItsAnswers {
+    answers: Vec<Vec<AssistantEvent>>,
+    file: Option<std::path::PathBuf>,
+}
+
+impl ApiClient for ItsAnswers {
+    fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        match (self.answers.len(), &self.file) {
+            (0, None) => Err(RuntimeError::with_provider_error_class(
+                "no quota is left",
+                ProviderErrorClass::account_rate_limit(None),
+            )),
+            (0, Some(file)) => {
+                std::fs::write(file, "another program's words\n").expect("the conversation's file");
+                Err(RuntimeError::new("400 bad request"))
+            }
+            (1, _) => Ok(self.answers[0].clone()),
+            _ => Ok(self.answers.remove(0)),
+        }
+    }
+}
+
+/// The turns whose rows the test below reads, on a session's screen or on stderr.
+fn turns_of_a(road: &str) {
+    let asks = |tool: &str| {
+        let call = AssistantEvent::ToolUse { id: "call".to_string(), name: tool.to_string(), input: "{}".to_string() };
+        vec![call, AssistantEvent::MessageStop]
+    };
+    let stops = |reason: &str| vec![AssistantEvent::StopReason(reason.to_string()), AssistantEvent::MessageStop];
+    let folder = tempfile::tempdir().expect("a folder");
+    let says = folder.path().join("says.json");
+    std::fs::write(&says, r#"{"decision":"block","reason":"not now"}"#).expect("what the hook says");
+    let no_fold = format!("{} \"{}\"", if cfg!(windows) { "type" } else { "cat" }, says.display());
+    let config = runtime::RuntimeFeatureConfig::default()
+        .with_hooks(runtime::RuntimeHookConfig::default().with_pre_compact(vec![no_fold]));
+    let claude = api::latest_anthropic_model();
+    let scenes = [
+        // No answer, a refused call, and then the same call for ever.
+        ("gemini-4-neon", vec![vec![AssistantEvent::MessageStop], asks("deploy"), asks("echo")], false),
+        // Declined, and declined again.
+        (claude, vec![stops("refusal")], false),
+        // Never an answer: the turn goes on with another provider's model.
+        ("gemini-4-neon", vec![stops("MALFORMED_RESPONSE")], true),
+        // A failure, and nobody can store what the turn takes back.
+        ("gemini-4-neon", Vec::new(), false),
+        // No quota is left: the turn goes on with the other model, and the next one
+        // begins on it. A fold is due in both, and the hook holds it back.
+        (claude, Vec::new(), true),
+    ];
+    for (number, (model, answers, goes_on)) in scenes.into_iter().enumerate() {
+        let (answered, spent) = (goes_on || !answers.is_empty(), goes_on && answers.is_empty());
+        let file = folder.path().join(format!("{number}.jsonl"));
+        let mut session = Session::new().with_persistence_path(&file);
+        if spent {
+            session.messages = Arc::new(vec![runtime::ConversationMessage::user_text("w".repeat(6_000)); 6]);
+        }
+        let rules = runtime::RuntimePermissionRuleConfig::new(Vec::new(), vec!["deploy".to_string()], Vec::new());
+        let mut runtime = ConversationRuntime::new_with_features(
+            session,
+            ItsAnswers { answers, file: (!goes_on).then_some(file) },
+            StaticToolExecutor::new().register("echo", |_| Ok("done".to_string())),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess).with_permission_rules(&rules),
+            vec!["system".to_string()],
+            &config,
+        );
+        runtime.set_context_model(model);
+        // Where the rule of equal rounds is broken this ends the turn, in other words.
+        runtime.set_max_iterations(200);
+        if spent {
+            // Some 9,000 tokens: enough for a fold, and not too many for a request.
+            runtime.set_context_window(20_000);
+            runtime = runtime.with_auto_compaction_input_tokens_threshold(5_000);
+        }
+        runtime.set_transient_system_reminder("a standing reminder", true);
+        runtime.set_classifier_fallback(runtime::ClassifierFallback::Auto);
+        if goes_on {
+            let other = Arc::new(AnsweringAsyncApi::new("the other model's answer"));
+            runtime.set_quota_fallback_client(Some((other, "gpt-peer-x".to_string())));
+        }
+        for again in [false, true].into_iter().take(1 + usize::from(spent)) {
+            if road == "helper" {
+                if again {
+                    eprintln!("{THE_NEXT_TURN}");
+                }
+                // The other provider's client asks for a runtime, and a helper's turn brings none.
+                let mut turn = || runtime.run_turn("go");
+                let ended = if goes_on { api::sync_bridge::run_blocking(async { turn() }) } else { turn() };
+                assert_eq!(ended.is_ok(), answered);
+                continue;
+            }
+            let shown = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime").block_on(async {
+                let (tx, rx) = mpsc::channel(DEFAULT_STREAMING_CHANNEL_CAPACITY);
+                let drain = drain_task(rx);
+                assert_eq!(runtime.run_turn_streaming("go", tx, Arc::new(DenyPrompter)).await.is_ok(), answered);
+                drain.await.expect("drain")
+            });
+            for block in shown {
+                if let RenderBlock::System { text, .. } = block {
+                    println!("on the screen: {text}");
+                }
+            }
+        }
+    }
+}
+
+/// What a helper's turn says of itself stands on its stderr, marked: that it was
+/// ended, that another model is asked. A hook's word on a fold it holds back stands
+/// there too, without the mark, and in front of the model a turn begins on. Nothing
+/// else of these turns does: no refused call, no empty or declined answer that is
+/// asked for again, no conversation that could not be stored. A session's screen is
+/// told all of it. Each road runs in a child of this test's own binary, which prints
+/// what its screen was told.
+#[test]
+fn a_helpers_stderr_holds_only_what_its_turn_says_of_itself() {
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+    if let Ok(road) = std::env::var(TURNS_OF_A) {
+        return turns_of_a(&road);
+    }
+
+    let run = |road: &str| {
+        let child = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", "a_helpers_stderr_holds_only_what_its_turn_says_of_itself", "--nocapture"])
+            .env(TURNS_OF_A, road)
+            .output()
+            .expect("the turns run in a child");
+        let (screen, stderr) = (String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        assert!(child.status.success(), "{screen}{stderr}");
+        // A fold that is held back is tried again in every round and behind the answer.
+        let mut lines: Vec<String> = stderr.lines().map(ToString::to_string).collect();
+        lines.dedup();
+        (screen.into_owned(), lines)
+    };
+    // This notice carries the mark itself, on a screen too.
+    let stopped = "[zo] Stopped after ";
+    let no_answer = "gemini-4-neon sent no answer in 5 attempts (MALFORMED_RESPONSE); this turn continues on gpt-peer-x.";
+    let no_fold = "Automatic compaction skipped: not now. ";
+    let no_quota = "Quota fallback active on gpt-peer-x; the main model is rate-limited";
+    let still_none = format!(
+        "Quota fallback active on gpt-peer-x; {} is still cooling down",
+        api::resolve_model_alias(api::latest_anthropic_model())
+    );
+
+    let (_, stderr) = run("helper");
+    let marked = |words: &str| format!("[zo] {words}");
+    let said = [
+        stopped.to_string(),
+        marked(no_answer),
+        no_fold.to_string(),
+        marked(no_quota),
+        no_fold.to_string(),
+        THE_NEXT_TURN.to_string(),
+        no_fold.to_string(),
+        marked(&still_none),
+        no_fold.to_string(),
+    ];
+    assert!(
+        stderr.len() == said.len() && stderr.iter().zip(&said).all(|(line, words)| line.starts_with(words)),
+        "{stderr:#?}"
+    );
+
+    let (screen, stderr) = run("session");
+    for words in [
+        stopped,
+        no_answer,
+        no_fold,
+        no_quota,
+        &still_none,
+        "empty answer; retrying",
+        "denied 'deploy'",
+        "The model's safety classifier declined this response — retrying once",
+        "Failed to persist withdrawn turn input to session file",
+    ] {
+        assert!(screen.contains(&format!("on the screen: {words}")), "{words}: {screen}");
+    }
+    // A session hears first on which model its turn begins.
+    let first = format!("so this turn continues on gpt-peer-x.\non the screen: {no_fold}");
+    assert!(screen.contains(&first), "{screen}");
+    // Its stderr holds zo's own record of what went wrong.
+    let recorded = ["[zo:empty-answer] ", "zo: failed to persist withdrawn transcript rollback "];
+    assert!(recorded.iter().all(|words| stderr.iter().any(|line| line.starts_with(words))), "{stderr:#?}");
+    assert!(stderr.iter().all(|line| recorded.iter().any(|words| line.starts_with(words))), "{stderr:#?}");
 }
 
 #[test]

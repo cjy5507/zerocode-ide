@@ -314,8 +314,8 @@ where
         crate::skill_repeat::fold_repeated_skill(&self.session.messages, output)
     }
 
-    /// The model-facing result of a call with what repeats in it folded, on
-    /// both roads: a refusal of a class already refused this turn
+    /// The model-facing result of a call with what repeats in it folded: a
+    /// refusal of a class already refused this turn
     /// ([`Self::fold_repeated_mode_denial`]), an answer that is a skill
     /// whose text already stands above ([`Self::fold_repeated_skill_text`]).
     pub(super) fn fold_repeats(&mut self, tool_name: &str, output: String, is_error: bool) -> String {

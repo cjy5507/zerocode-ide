@@ -307,7 +307,7 @@ where
 
 }
 
-/// Both loops recover textual tool calls. Each surface chooses whether to
+/// Every turn recovers textual tool calls. Each surface chooses whether to
 /// check promises and questions. All corrections share a turn limit.
 pub(super) fn take_turn_end_gate_issue(
     final_text: &str,

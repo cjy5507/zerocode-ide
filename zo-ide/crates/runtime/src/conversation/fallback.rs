@@ -1,20 +1,14 @@
-//! Refusal and cross-provider quota fallback for [`ConversationRuntime`], split
-//! out of `mod.rs` so the turn loops there read as orchestration.
-//! Behaviour-preserving: these were `ConversationRuntime` methods and
-//! module-level helpers, now `pub(super)` where the loops in `mod.rs` still
-//! reach them.
+//! Refusal and cross-provider quota fallback for [`ConversationRuntime`], apart
+//! from the turn loop so that it reads as orchestration.
 
 use std::sync::{Arc, Weak};
 
-use tokio::sync::mpsc;
-
-use crate::message_stream::types::{BlockIdGen, RenderBlock, WireModelSource};
+use crate::message_stream::types::WireModelSource;
 use crate::session::{ContentBlock, ConversationMessage, DeclineKind};
 
 use super::{
-    ApiClient, ApiRequest, AssistantEvent, AsyncApiClient, Attendance, ClassifierFallback,
-    ConversationRuntime, RuntimeError, ToolExecutor,
-    DEFAULT_STREAMING_CHANNEL_CAPACITY,
+    ApiClient, AsyncApiClient, Attendance, ClassifierFallback, ConversationRuntime, RuntimeError,
+    ToolExecutor,
 };
 
 /// The SAME-provider model the catalog routes a refusal on `model` in
@@ -67,7 +61,7 @@ pub(super) const REFUSAL_SAME_MODEL_RETRY_WARN: &str =
      classifier is sampling-dependent, so an identical retry often passes).";
 
 /// One rung of zo's ladder for a safety-classifier refusal (t-6747) — the one
-/// table both turn loops walk, first to last; what no rung answers is
+/// table the turn loop walks, first to last; what no rung answers is
 /// surfaced.
 ///
 /// Measured on this machine's own records, 2026-09-10..24: after a decline
@@ -215,17 +209,6 @@ impl std::fmt::Debug for RequestDestination {
     }
 }
 
-/// The loop a turn runs on, which decides the client its requests go out on
-/// (t-57512, m-59387): the sync loop sends on the cross-provider fallback when
-/// the turn swapped to one, else on the runtime's own client
-/// ([`ConversationRuntime::sync_stream_events`]); the streaming dispatcher
-/// on [`ConversationRuntime::active_async_client`], else on that own client.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum TurnLoop {
-    Sync,
-    Streaming,
-}
-
 /// When a surfaced decline still stands — the one table of the rule
 /// (t-15890).
 pub(super) struct StandingRule {
@@ -356,7 +339,7 @@ pub(super) fn quota_wait_hold_warn(model: &str, wait: std::time::Duration) -> St
 ///
 /// The swap machinery is shared: a quota-exhausted turn and a doubly-refused
 /// turn both continue on a different provider's client through the same
-/// `active_async_client` / `sync_stream_events` / wire-model path. This says
+/// `active_async_client` / wire-model path. This says
 /// which of the two armed it, so `active_async_client` picks the matching
 /// installed client and the wire badge shows the right reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,64 +495,6 @@ pub(super) fn refusal_surfaced_message(standing: bool) -> ConversationMessage {
     } else {
         DeclineKind::Surfaced
     })
-}
-/// Drive an [`AsyncApiClient`] to completion from a synchronous context and
-/// return its assembled [`AssistantEvent`] sequence, discarding the render
-/// deltas. Used only by the sync turn loop's quota-fallback dispatch
-/// ([`ConversationRuntime::sync_stream_events`]): the cross-provider fallback
-/// client is async, but `run_turn_once` runs without an ambient runtime on the
-/// headless `-p` text path. Mirrors the runtime-flavor-aware sync→async bridge
-/// in [`crate::bash`] so it is correct whether called with no runtime (fresh
-/// current-thread runtime), inside a multi-thread runtime (`block_in_place`), or
-/// inside a current-thread runtime such as a `#[tokio::test]` (a dedicated
-/// thread, since `block_in_place` panics on single-threaded executors).
-fn block_on_async_client(
-    client: Arc<dyn AsyncApiClient>,
-    request: ApiRequest,
-) -> Result<Vec<AssistantEvent>, RuntimeError> {
-    // A bounded render channel drained concurrently with the stream: the client
-    // "should short-circuit as soon as the next send().await fails", so the
-    // receiver must stay alive until the stream finishes. Discard every block.
-    async fn drive(
-        client: Arc<dyn AsyncApiClient>,
-        request: ApiRequest,
-    ) -> Result<Vec<AssistantEvent>, RuntimeError> {
-        let (tx, mut rx) = mpsc::channel::<RenderBlock>(DEFAULT_STREAMING_CHANNEL_CAPACITY);
-        let block_id = BlockIdGen::default().next();
-        let stream = client.stream_async(request, tx, block_id);
-        tokio::pin!(stream);
-        loop {
-            tokio::select! {
-                result = &mut stream => {
-                    while rx.try_recv().is_ok() {}
-                    return result;
-                }
-                _ = rx.recv() => {}
-            }
-        }
-    }
-
-    use tokio::runtime::{Builder, Handle, RuntimeFlavor};
-    if let Ok(handle) = Handle::try_current() {
-        return if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
-            std::thread::spawn(move || {
-                let runtime = Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|error| RuntimeError::new(error.to_string()))?;
-                runtime.block_on(drive(client, request))
-            })
-            .join()
-            .map_err(|_| RuntimeError::new("quota fallback bridge thread panicked"))?
-        } else {
-            tokio::task::block_in_place(|| handle.block_on(drive(client, request)))
-        };
-    }
-    let runtime = Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| RuntimeError::new(error.to_string()))?;
-    runtime.block_on(drive(client, request))
 }
 
 impl<C, T> ConversationRuntime<C, T>
@@ -968,7 +893,7 @@ where
     }
 
     /// Record the person's "stay" — or a question nobody answered (t-7153:
-    /// a prompt ceiling passed, a headless loop with nobody to ask), which
+    /// a prompt ceiling passed, a turn with nobody to ask), which
     /// is the same for the model: no rung leaves the chosen one again this
     /// turn; a same-model rung still may.
     pub(super) fn refuse_refusal_switch(&mut self) {
@@ -1147,13 +1072,13 @@ where
     /// are, to the byte, the words that turn asked with, and nothing else; and
     /// the request would go out on the model the person chose, as that one
     /// did, with nothing armed to move it elsewhere when the turn starts; and
-    /// it would go where that one went: the client `turn_loop` sends on names
-    /// the endpoint that one's client named when it went out, on the same model
+    /// it would go where that one went: the client it goes out on names the
+    /// endpoint that one's client named when it went out, on the same model
     /// ([`Self::request_destination`], m-59387). Other words, another model,
     /// provider, endpoint or session, an endpoint either client cannot name,
     /// and a routed category are not this case; nor is a turn that brings
     /// pictures, which its caller rules out.
-    pub(super) fn repeats_a_standing_decline(&self, words: &str, turn_loop: TurnLoop) -> bool {
+    pub(super) fn repeats_a_standing_decline(&self, words: &str) -> bool {
         let Some(declined) = self.surfaced_decline.as_ref().filter(|declined| {
             declined.renewed
                 && declined.stood
@@ -1170,7 +1095,7 @@ where
         }
         // Two places nobody can name are never the same place.
         let sent_to = declined.notice.as_ref().and_then(|notice| notice.sent_to.as_ref());
-        if sent_to.is_none() || self.request_destination(turn_loop).as_ref() != sent_to {
+        if sent_to.is_none() || self.request_destination().as_ref() != sent_to {
             return false;
         }
         let on_the_chosen_model = matches!(self.wire_model(), Some((_, WireModelSource::Session)))
@@ -1198,20 +1123,14 @@ where
                 })
     }
 
-    /// Where a request `turn_loop` sends now would go: the model on the wire
-    /// and the endpoint the client that loop sends on names; `None` when
-    /// either is unknown (t-57512, m-59387). The one answer for the request
-    /// that goes out ([`Self::sent_to`]) and for the repeat the rule weighs.
-    pub(super) fn request_destination(&self, turn_loop: TurnLoop) -> Option<RequestDestination> {
-        let endpoint = match turn_loop {
-            TurnLoop::Sync => match self.active_cross_fallback_client() {
-                Some((client, _)) => client.destination(),
-                None => self.api_client.destination(),
-            },
-            TurnLoop::Streaming => match self.active_async_client() {
-                Some(client) => client.destination(),
-                None => self.api_client.destination(),
-            },
+    /// Where a request sent now would go: the model on the wire and the
+    /// endpoint the client it goes out on names; `None` when either is unknown
+    /// (t-57512, m-59387). The one answer for the request that goes out
+    /// ([`Self::sent_to`]) and for the repeat the rule weighs.
+    pub(super) fn request_destination(&self) -> Option<RequestDestination> {
+        let endpoint = match self.active_async_client() {
+            Some(client) => client.destination(),
+            None => self.api_client.destination(),
         }?;
         let (model, _) = self.wire_model()?;
         Some(RequestDestination {
@@ -1311,10 +1230,10 @@ where
     }
 
     /// Fold the just-finished PUBLIC turn into the consecutive-refusal streak.
-    /// The sync loop skips this for its Stop-hook continuations so they cannot
-    /// count as further user turns. The hit
-    /// flag is cleared only at this public boundary; each successful
-    /// [`RefusalDecision::Retry`] within the new turn can set it once.
+    /// A helper's turn skips this for its Stop-hook continuations so they cannot
+    /// count as further user turns. The hit flag is cleared only at this public
+    /// boundary; each successful [`RefusalDecision::Retry`] within the new turn
+    /// can set it once.
     pub(super) fn fold_finished_refusal_turn(&mut self) {
         if self.refusal_turn_hit {
             self.refusal_consecutive_turns = self.refusal_consecutive_turns.saturating_add(1);
@@ -1398,9 +1317,8 @@ where
     }
 
     /// The pre-arm notice text for the model this turn is pre-armed onto: the
-    /// same-provider Opus override or the cross-provider refusal client. Named so
-    /// the two emitters (sync eprintln, streaming render block) cannot drift, and
-    /// so the cross-provider case says which provider carries the session rather
+    /// same-provider Opus override or the cross-provider refusal client, so that
+    /// the cross-provider case says which provider carries the session rather
     /// than the Fable/Opus-only wording.
     pub(super) fn refusal_prearm_notice_text(&self) -> String {
         let model = self
@@ -1419,8 +1337,8 @@ where
         )
     }
 
-    /// Turn-start quota-fallback state management, called from both turn entry
-    /// points (`begin_turn_once`, `begin_streaming_turn`). Mirrors the per-turn
+    /// Turn-start quota-fallback state management, called from the turn's entry
+    /// point (`begin_streaming_turn`). Mirrors the per-turn
     /// refusal-fallback reset but with the session-cooldown twist:
     ///
     /// - a stale/elapsed [`Self::quota_dry_until`] is dropped so the session
@@ -1486,8 +1404,7 @@ where
     }
 
     /// The prearm notice for this turn, stamped with the main model's name and
-    /// the cooldown time left — both live on `self`, so the two emitters (sync
-    /// eprintln, streaming render block) cannot drift apart.
+    /// the cooldown time left.
     pub(super) fn quota_prearm_notice_text(&self, fallback_model: &str) -> String {
         quota_fallback_prearm_info(
             fallback_model,
@@ -1700,27 +1617,6 @@ where
         QuotaEscape::Fallback(model)
     }
 
-
-    /// Drive one request through whichever client the SYNC turn loop
-    /// ([`Self::run_turn_once`]) should use: the native [`ApiClient::stream`]
-    /// normally, or — when this turn has swapped to the cross-provider quota
-    /// fallback — the async fallback client driven to completion on a scoped
-    /// tokio runtime (mirrors `bash.rs`'s sync→async bridge). The fallback is an
-    /// [`AsyncApiClient`]; the sync loop has no ambient runtime (the headless
-    /// `-p` text path is a sync context), so the bridge picks the same three
-    /// cases `bash.rs` does. The render deltas the async client emits are
-    /// drained and discarded — the sync loop rebuilds its own view from the
-    /// returned events, exactly as it does for the native client.
-    pub(super) fn sync_stream_events(
-        &mut self,
-        request: ApiRequest,
-    ) -> Result<Vec<AssistantEvent>, RuntimeError> {
-        self.sent_to = self.request_destination(TurnLoop::Sync);
-        if let Some((client, _)) = self.active_cross_fallback_client().cloned() {
-            return block_on_async_client(client, request);
-        }
-        self.api_client.stream(request)
-    }
 }
 
 #[cfg(test)]

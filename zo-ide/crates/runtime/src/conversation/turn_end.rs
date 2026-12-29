@@ -1,9 +1,7 @@
 //! Turn-completion support for [`ConversationRuntime`]: exhausted-budget
 //! closers, the `TurnEnd`-hook context builder, the changed-files snapshot, and
-//! the deterministic spec-literal auto-patch (opt-in). Split out of `mod.rs` so the turn
-//! loops there read as orchestration. Behaviour-preserving: these were
-//! `ConversationRuntime` methods and module-level helpers, now `pub(super)`
-//! where the loops in `mod.rs` (and tests) still reach them.
+//! the deterministic spec-literal auto-patch (opt-in), apart from the turn loop
+//! so that it reads as orchestration.
 
 use std::path::{Path, PathBuf};
 
@@ -32,9 +30,9 @@ fn budget_exhausted_label(kind: BudgetExhausted) -> &'static str {
 
 /// The user-facing one-liner recorded when a turn stops on an exhausted budget:
 /// what ran out, that the work so far is preserved, and how to proceed. Kept
-/// short and factual — the same text is used for the synthetic closer message,
-/// the headless `eprintln`, and the streaming `System { Warn }` notice. A turn
-/// that went round used up no budget, and going on as before leads back into it.
+/// short and factual — the same text is used for the synthetic closer message
+/// and for what the turn says (`say`). A turn that went round used up no budget,
+/// and going on as before leads back into it.
 pub(super) fn budget_exhausted_notice(kind: BudgetExhausted, iterations: usize) -> String {
     let why = budget_exhausted_label(kind);
     if kind == BudgetExhausted::ToolRepetition {
@@ -526,16 +524,10 @@ where
             .map_or_else(|| std::env::current_dir().unwrap_or_default(), Path::to_path_buf)
     }
 
-    /// Assemble the [`TurnSummary`] for a completed turn. Shared by the sync
-    /// ([`Self::run_turn_once`]) and streaming
-    /// ([`Self::run_turn_streaming_with_images`]) loops, which built an identical
-    /// record inline — `turn_output_tokens` is the in-turn output-token delta
-    /// (cumulative-now minus the `turn_start_output_tokens` baseline captured at
-    /// turn start). `verification_issues` starts empty.
     /// Append the synthetic budget-exhausted closer to the session, record it as
     /// this turn's terminal assistant iteration, and mirror it into
-    /// `assistant_messages`. Shared by the sync and streaming budget seams; the
-    /// caller maps the session-push error into its own turn-error type. When a
+    /// `assistant_messages`. The caller maps the session-push error into the
+    /// turn's error. When a
     /// budget check trips, the prior iteration has already closed the session
     /// well-formed (it ends on a `user` tool-result / input message), so
     /// appending an assistant closer keeps user/assistant alternation valid

@@ -4090,9 +4090,9 @@ async fn one_attempt_key_joins_the_ledgers(service: &ScriptedAnthropicService) {
         "the spawn must name the turn that paid for it"
     );
 
-    // The timing ledger joins on the same key. Only the streaming turn loop
-    // feeds it — a row is written from the probe-channel stamps — and a
-    // spawned agent runs the sync loop, which mirrors no blocks
+    // The timing ledger joins on the same key. A row is written from the
+    // probe-channel stamps, and a spawned agent's client hands over a whole
+    // answer, which leaves none
     // (`StreamStamps::left_the_runtime`). So the child's waits are on its
     // manifest, not here; what this ledger must never do is write a row that
     // names no attempt, because such a row joins to nothing.

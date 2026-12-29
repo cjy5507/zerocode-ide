@@ -1,4 +1,4 @@
-//! The turn loops hand every response's prompt-cache events to the break
+//! The turn loop hands every response's prompt-cache events to the break
 //! ledger (`crate::prompt_cache_breaks`) with the turn's context, so the
 //! "why did the prefix move" question can be answered from a file rather
 //! than from a `[cache]` row that scrolled away.

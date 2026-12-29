@@ -1,7 +1,6 @@
 //! Per-turn request assembly and session-trace recording for
-//! [`ConversationRuntime`], split out of `mod.rs` so the turn loop there reads
-//! as orchestration. Behaviour-preserving: these were `impl ConversationRuntime`
-//! methods, now `pub(super)` so the loop in `mod.rs` still calls them.
+//! [`ConversationRuntime`], apart from the turn loop so that it reads as
+//! orchestration.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -181,7 +180,7 @@ where
     /// Declare the attempt the next requests belong to, and deposit it where
     /// the prompt-cache recorder reads it.
     ///
-    /// Called at every turn start, from both turn loops, next to
+    /// Called at every turn start, next to
     /// [`Self::record_turn_started`] and BEFORE the user message is pushed —
     /// so the ordinal it counts is the number of turns this session had
     /// already started, and this turn is the next one. A child runtime keeps
@@ -371,9 +370,9 @@ where
     /// Async sibling of [`Self::request_wire_reminders`]' recall half: runs the
     /// memory recall in `spawn_blocking` so its file reads and its ranking never
     /// run on the streaming drive-loop `select!` task and starve
-    /// render/reveal/input (FREEZE-1). The streaming turn path awaits this; the
-    /// synchronous `build_request`/headless paths keep the sync recall (no
-    /// render loop there to starve).
+    /// render/reveal/input (FREEZE-1). The turn loop awaits this;
+    /// [`Self::build_request`] keeps the sync recall (no render loop there to
+    /// starve).
     /// Takes OWNED inputs — the caller clones them out of `&self` first — so
     /// the enclosing spawned turn future never holds a `&self` borrow across
     /// this await. That matters because the runtime is `Send` but not `Sync`
@@ -535,6 +534,8 @@ where
         }
     }
 
+    /// A request built where nothing waits beside it: the one that asks a helper
+    /// for its structured report ([`Self::force_structured_output_call`]).
     pub(super) fn build_request(
         &mut self,
         tool_choice: Option<::api::ToolChoice>,
@@ -555,13 +556,10 @@ where
     /// model window (minus output headroom), compact now so the request does
     /// not 400. **Synchronous and potentially expensive** — a fired guard runs
     /// `compact_with_api_fallback`, a blocking LLM summary round-trip on the
-    /// caller's thread. On the streaming path that thread is the TUI `select!`
-    /// loop, so the streaming caller runs async preflight compaction *before*
-    /// building the request and then assembles via [`Self::assemble_request`]
-    /// directly, skipping this guard. The synchronous `run_turn` paths (no async
-    /// preflight) still call it through [`Self::build_request`]. Split out of
-    /// `build_request` so the two responsibilities — mutate-to-fit vs. assemble
-    /// a snapshot — read separately (SRP).
+    /// caller's thread. A helper's turn has no screen to freeze, and nobody types
+    /// `/compact` to it: it calls this in front of each of its requests. A
+    /// session's turn runs on the TUI `select!` loop, so behind its async
+    /// compactions it only asks [`Self::ensure_request_context_budget`].
     pub(super) fn enforce_request_overflow_guard(
         &mut self,
         wire_reminders: &[String],

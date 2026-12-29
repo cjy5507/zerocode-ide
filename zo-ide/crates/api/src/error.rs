@@ -1379,7 +1379,7 @@ mod tests {
 
     /// A 413 is a BYTE-size rejection, and the only lever the stack has is to
     /// shrink the body — so it must classify as `ContextOverflow`, which is
-    /// what drives `recover_provider_context_overflow` (compact, then re-send).
+    /// what drives `recover_provider_context_overflow_streaming` (compact, then re-send).
     /// It previously matched no classifier arm and fell through to
     /// `NonRetryable`, killing the turn with a raw transport error.
     #[test]

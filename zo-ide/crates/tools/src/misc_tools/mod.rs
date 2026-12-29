@@ -129,11 +129,11 @@ pub(crate) struct ToolSearchInput {
 pub(crate) struct SleepInput {
     pub duration_ms: u64,
     /// 런타임이 이미 비차단 `tokio::time::sleep` 으로 대기했음을 표시한다.
-    /// live 디스패치(`conversation::run_turn`)는 `sleep_tool_execution_input`
+    /// live 디스패치(세션의 차례)는 `sleep_tool_execution_input`
     /// 이 이 플래그를 주입한 뒤 `tokio::time::sleep` 으로 먼저 잔다. set 이면
     /// `execute_sleep` 이 동기 `std::thread::sleep` 을 건너뛰어 ① 대기 2배,
     /// ② `block_in_place` 로 인한 spinner/elapsed freeze 를 막는다. 플래그가
-    /// 없는 비-live 경로(테스트·직접 dispatch)에서는 종전대로 동기 슬립한다.
+    /// 없는 경로(도우미의 차례·테스트·직접 dispatch)에서는 동기 슬립한다.
     #[serde(default, rename = "__zo_already_slept")]
     pub already_slept: bool,
 }

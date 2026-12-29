@@ -1355,12 +1355,11 @@ async fn streaming_stop_hook_followup_reinjects_until_bounded() {
     );
 }
 
-/// Sync/headless `run_turn` path: a Fable safety-classifier refusal
+/// A helper's turn (`run_turn`): a Fable safety-classifier refusal
 /// (`stop_reason: "refusal"`, category `cyber`) is retried once on the same
 /// model, then continued on the category's route, the refused partial dropped
-/// from history and the route's answer recorded (t-6747). This mirrors the
-/// streaming-seam coverage for the non-TUI loop (headless `-p` and spawned
-/// sub-agents both drive `run_turn`), where nobody is asked.
+/// from history and the route's answer recorded (t-6747). Nobody is asked
+/// there.
 #[test]
 fn sync_refusal_on_fable_retries_once_then_continues_on_the_route() {
     crate::trace_root::isolate();

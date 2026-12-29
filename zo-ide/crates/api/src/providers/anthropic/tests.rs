@@ -1875,7 +1875,7 @@ fn request_size_preflight_fires_only_against_a_declared_ceiling() {
     assert!(super::request_too_large_preflight("claude-opus-5", at_limit, None).is_none());
 
     // Over the ceiling: a 413 that classifies exactly like the provider's own,
-    // so `recover_provider_context_overflow` picks it up.
+    // so `recover_provider_context_overflow_streaming` picks it up.
     let error = super::request_too_large_preflight("claude-opus-5", at_limit + 1, None)
         .expect("an oversized body must be refused before upload");
     assert_eq!(

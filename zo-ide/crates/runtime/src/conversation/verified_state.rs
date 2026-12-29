@@ -2,8 +2,8 @@
 //! [`crate::verified_state`].
 //!
 //! [`ConversationRuntime::record_verified_state_from_tool`] runs at
-//! `record_tool_finished`, which the sync and streaming loops already share,
-//! folding each settled tool result into the ledger as it happens.
+//! `record_tool_finished`, folding each settled tool result into the ledger as
+//! it happens.
 //! `record_turn_completed` only closes the turn
 //! ([`ConversationRuntime::note_verified_state_turn_boundary`]).
 //!
@@ -91,7 +91,7 @@ where
 {
     /// Fold one settled tool result into the ledger, as it settles.
     ///
-    /// Called from `record_tool_finished`, which BOTH turn loops reach for every
+    /// Called from `record_tool_finished`, which the turn loop reaches for every
     /// tool result on every path, so an edit is on record before anything later
     /// in the turn asks about it. This is the ONLY place facts enter the
     /// ledger: a second writer replaying the turn would put a check after the
@@ -143,8 +143,8 @@ mod tests {
         )
     }
 
-    /// Settle one bash result through the seam BOTH turn loops use, exactly as
-    /// they do: the effective input carries the command, the result carries the
+    /// Settle one bash result through the seam the turn loop uses, exactly as it
+    /// does: the effective input carries the command, the result carries the
     /// exit shape.
     fn settle_bash(runtime: &mut TestRuntime, id: &str, command: &str, output: &str) {
         runtime.record_tool_finished(

@@ -7,17 +7,25 @@
 //! the step governor and the session's check ledger whether a command was a
 //! check and whether it exited zero.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
 
 use tokio::sync::mpsc;
 
 use crate::hooks::HookEvent;
 use crate::message_stream::types::{BlockIdGen, RenderBlock, SystemLevel};
-use crate::permission::PermissionPrompter as AsyncPermissionPrompter;
+use crate::permission::{
+    HeadlessDecision, HeadlessPermissionPrompter, PermissionPrompter as AsyncPermissionPrompter,
+};
 
 use super::{build_turn_end_hook_context, changed_files_snapshot_async};
 
-use super::{ApiClient, ConversationRuntime, StreamingTurnError, ToolExecutor, TurnSummary};
+use super::{
+    ApiClient, ConversationRuntime, RuntimeError, StreamingTurnError, ToolExecutor, TurnSummary,
+    DEFAULT_STREAMING_CHANNEL_CAPACITY,
+};
 
 // Whether a bash command is a check: the marker table and the heredoc rule
 // live in the core since t-11349, where a pane's completion claim is read by
@@ -124,8 +132,8 @@ pub(super) fn bash_command_is_foreground_check(command: &str) -> bool {
 /// (`conversation::verified_state`).
 pub(super) const EXEC_CHECK_COMMAND_BYTES: usize = 240;
 
-/// Spec-literal self-verify gate for the streaming dispatcher's terminal arm,
-/// parity with the sync `run_turn`: an edit this turn's tools made that
+/// Spec-literal self-verify gate for the terminal arm of a session's turn,
+/// parity with a helper's: an edit this turn's tools made that
 /// reproduced a task-specified backticked literal with the wrong case is
 /// patched deterministically (a model repair only fixes the casing ~50% of the
 /// time, measured). Offloaded through `spawn_blocking` because the gate reads
@@ -155,6 +163,36 @@ async fn run_spec_literal_gate(
                 text: super::turn_end::spec_literal_patched_note(&patched),
             })
             .await;
+    }
+}
+
+/// Drive `turn` to its end on this thread, and bring no runtime for it.
+///
+/// A wake raises a flag before it unparks the thread, as in `futures-executor`:
+/// a tool or a hook that parks this thread too may take the unpark for its own.
+/// No budget of steps holds the turn: called inside a runtime, it would never be
+/// given a new one.
+fn on_this_thread<T>(turn: impl Future<Output = T>) -> T {
+    struct ThisThread {
+        thread: std::thread::Thread,
+        woken: AtomicBool,
+    }
+    impl Wake for ThisThread {
+        fn wake(self: Arc<Self>) {
+            self.woken.store(true, Ordering::Release);
+            self.thread.unpark();
+        }
+    }
+    let this = Arc::new(ThisThread { thread: std::thread::current(), woken: AtomicBool::new(false) });
+    let waker = Waker::from(Arc::clone(&this));
+    let mut turn = std::pin::pin!(tokio::task::coop::unconstrained(turn));
+    loop {
+        if let Poll::Ready(ended) = turn.as_mut().poll(&mut Context::from_waker(&waker)) {
+            return ended;
+        }
+        while !this.woken.swap(false, Ordering::Acquire) {
+            std::thread::park();
+        }
     }
 }
 
@@ -188,15 +226,79 @@ where
         }
     }
 
-    /// The streaming entry point for hosts.
+    /// Run a helper's turn to its end, on this thread.
     ///
-    /// Honors the `TurnEnd` (Stop) hook exactly like the synchronous
-    /// [`Self::run_turn`] loop: a hook returning a `followupMessage` (or the
-    /// Claude Code `decision: "block"` shape) re-enters the turn with that
-    /// message as the next user input, bounded by `max_stop_loops`. This used
-    /// to exist only on the sync path, which made Stop-hook gates (e.g. a
-    /// session-goal "keep working until done" check) dead in the interactive
-    /// TUI — the one place users actually run them.
+    /// It is the turn a session runs ([`Self::run_turn_streaming_to_end`]) with
+    /// nobody beside it: its requests go to the [`ApiClient`] (those of the loop to
+    /// the other provider's client, once the turn moved there), a call the policy
+    /// would ask a person about is refused, in the rule's own words, and what the
+    /// turn says of itself goes to stderr.
+    /// It brings no runtime: on a thread that has none, as a helper's, its tools and
+    /// its client find none, and a wait that needs one, such as a timer, panics. With
+    /// a part that waits so, call it inside `sync_bridge::run_blocking` (see there for
+    /// where that may be called): straight in a task it may wait for what only the
+    /// thread it holds would run.
+    /// A panic leaves `self` a helper's: it is not to be used again.
+    /// The summary is the last leg's; its token usage counts every leg a `TurnEnd`
+    /// hook asked for.
+    pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
+        let nobody = Arc::new(HeadlessPermissionPrompter::new(HeadlessDecision::DenyAll));
+        let (render_tx, mut unseen) = mpsc::channel(DEFAULT_STREAMING_CHANNEL_CAPACITY);
+        // The other client and the pushes of a deadline are a session's: neither this
+        // turn nor its folds ask the one, and a helper's time limit is a wall.
+        let session_client = self.async_api_client.take();
+        let session_pushes = self.deadline_extension.take();
+        self.helper_turn = true;
+        // On the heap: a helper's thread has the standard stack.
+        let mut turn = Box::pin(self.run_turn_streaming_to_end(user_input, Vec::new(), render_tx, nobody));
+        let ended = on_this_thread(async {
+            loop {
+                tokio::select! {
+                    // What a screen would show. A full channel holds the turn.
+                    Some(_) = unseen.recv() => {}
+                    ended = &mut turn => break ended,
+                }
+            }
+        });
+        drop(turn);
+        self.helper_turn = false;
+        self.follow_up_leg = false;
+        self.deadline_extension = session_pushes;
+        self.async_api_client = session_client;
+        ended.map_err(|error| match error {
+            StreamingTurnError::Runtime(error) => error,
+            StreamingTurnError::Cancelled => RuntimeError::new("agent cancelled"),
+            StreamingTurnError::Permission(error) => RuntimeError::new(error.to_string()),
+        })
+    }
+
+    /// Say something of the turn itself: that a limit ended it, that another model
+    /// was asked. It stands on the screen, or on stderr in a helper's turn, which
+    /// has none. What only a screen shows, such as a refused call, goes into the
+    /// channel by itself.
+    ///
+    /// `&mut`, though nothing changes: a turn is spawned and has to be `Send`.
+    pub(super) async fn say(
+        &mut self,
+        render_tx: &mpsc::Sender<RenderBlock>,
+        id_gen: &BlockIdGen,
+        level: SystemLevel,
+        text: String,
+    ) {
+        if self.helper_turn {
+            // One notice carries the mark itself.
+            let mark = if text.starts_with("[zo]") { "" } else { "[zo] " };
+            eprintln!("{mark}{text}");
+        } else {
+            let _ = render_tx.send(RenderBlock::System { id: id_gen.next(), level, text }).await;
+        }
+    }
+
+    /// The entry point for hosts.
+    ///
+    /// Honors the `TurnEnd` (Stop) hook: a hook returning a `followupMessage`
+    /// (or the Claude Code `decision: "block"` shape) re-enters the turn with
+    /// that message as the next user input, bounded by `max_stop_loops`.
     ///
     /// # Errors
     /// Propagates any [`StreamingTurnError`] from the underlying turn.
@@ -210,10 +312,10 @@ where
         let mut input: String = user_input.into();
         // Keep the original request verbatim for the spec-literal self-verify
         // gate in the terminal arm — the Stop-loop rewrites `input` with each
-        // followup (mirrors the sync `run_turn`).
+        // followup.
         let original = input.clone();
         // Follow-up rounds are text-only; the original images belong to the
-        // first round (mirrors the sync Stop-loop).
+        // first round.
         let mut images = images;
         let mut loop_count = 0usize;
         // Baseline for the WHOLE turn's output delta across Stop-loop legs — each
@@ -229,8 +331,7 @@ where
             // A leg that repeats the words a decline just stood on (t-57512)
             // runs no hook: the turn below sends nothing for it, by the same
             // rule, and the turn ends with it.
-            let repeat = round_images.is_empty()
-                && self.repeats_a_standing_decline(&input, super::fallback::TurnLoop::Streaming);
+            let repeat = round_images.is_empty() && self.repeats_a_standing_decline(&input);
             let mut summary = match self
                 .run_turn_streaming_with_images(
                     input.clone(),
@@ -243,19 +344,22 @@ where
                 Ok(summary) => summary,
                 Err(error) => break Err(error),
             };
-            // TurnEnd (Stop) hook — same contract and bound as the sync loop
-            // (`run_turn`). Hook commands run synchronously with the shared 5s
-            // timeout, so the render loop only ever pauses when the user opted
-            // into a gate. The `git diff` snapshot exists only to feed such a
-            // hook: with no TurnEnd rules configured it is skipped, as the sync
-            // loop skips it, rather than spawning git on every turn.
+            // TurnEnd (Stop) hook. Hook commands run synchronously with the
+            // shared 5s timeout, so the render loop only ever pauses when the
+            // user opted into a gate. The `git diff` snapshot exists only to
+            // feed such a hook: with no TurnEnd rules configured it is skipped
+            // rather than spawning git on every turn.
             let followup = if repeat {
                 None
             } else {
                 let has_turn_end_hook =
                     self.hook_runner.lifecycle_command_count(HookEvent::TurnEnd) > 0;
                 let files_changed = if has_turn_end_hook {
-                    changed_files_snapshot_async().await
+                    if self.helper_turn {
+                        super::turn_end::changed_files_snapshot()
+                    } else {
+                        changed_files_snapshot_async().await
+                    }
                 } else {
                     Vec::new()
                 };
@@ -272,13 +376,25 @@ where
                 Some(followup) if loop_count < self.max_stop_loops => {
                     loop_count += 1;
                     input = followup;
+                    self.follow_up_leg = self.helper_turn;
                 }
                 _ => {
                     if self.spec_literal_gate_runs() {
                         let root = self.file_tool_root();
                         let live = self.tool_executor.live_permission_mode();
-                        run_spec_literal_gate(&original, self.turn_writes.take(), root, live, &render_tx)
-                            .await;
+                        if self.helper_turn {
+                            // On its own thread, as its hooks run.
+                            let writable = || super::turn_end::still_writes(live.as_deref());
+                            let written = self.turn_writes.take();
+                            let patched =
+                                super::turn_end::spec_literal_autopatch(&original, &written, &root, &writable);
+                            if !patched.is_empty() {
+                                eprintln!("[zo] {}", super::turn_end::spec_literal_patched_note(&patched));
+                            }
+                        } else {
+                            run_spec_literal_gate(&original, self.turn_writes.take(), root, live, &render_tx)
+                                .await;
+                        }
                     }
                     summary.turn_output_tokens = self
                         .usage_tracker
@@ -301,6 +417,61 @@ mod tests {
     use super::*;
     use crate::session::ContentBlock;
     use crate::{PermissionMode, PermissionPolicy};
+
+    /// Runs `drive` on a thread of its own and says whether it came to its end: one
+    /// that waits, or goes round, for good would hold the test.
+    fn ends(drive: impl FnOnce() + Send + 'static) -> bool {
+        let (tells, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drive();
+            let _ = tells.send(());
+        });
+        told.recv_timeout(std::time::Duration::from_secs(10)).is_ok()
+    }
+
+    /// A helper's turn goes on at every wake: at one that came before its thread
+    /// waited, at one from another thread, and at one whose unpark something else
+    /// on its thread took, as a tool that waits there may.
+    #[test]
+    fn no_wake_is_lost_on_a_helpers_thread() {
+        let turn = async {
+            tokio::task::yield_now().await;
+            let (answer, asked) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                answer.send(())
+            });
+            asked.await.expect("an answer from another thread");
+            let mut woken = false;
+            std::future::poll_fn(|context| {
+                if std::mem::replace(&mut woken, true) {
+                    return Poll::Ready(());
+                }
+                let waker = context.waker().clone();
+                std::thread::spawn(move || waker.wake()).join().expect("the wake");
+                std::thread::park();
+                Poll::Pending
+            })
+            .await;
+        };
+        assert!(ends(move || on_this_thread(turn)), "a wake was lost");
+    }
+
+    /// Called through `run_blocking`, a helper's turn still takes all the steps it
+    /// needs. A runtime gives a task a budget of them, and a new one when it polls the
+    /// task again: not before this turn is over.
+    #[test]
+    fn a_helpers_turn_inside_a_runtime_comes_to_its_end() {
+        let turn = async {
+            let (says, mut heard) = mpsc::channel(1);
+            for n in 0..1_000 {
+                says.send(n).await.expect("room for it");
+                assert_eq!(heard.recv().await, Some(n));
+            }
+        };
+        let inside = move || ::api::sync_bridge::run_blocking(async { on_this_thread(turn) });
+        assert!(ends(inside), "the turn went round for good");
+    }
 
     /// The tools a read-only phase's delegation block names.
     const DELEGATION_TOOLS: &[&str] = &["Agent", "SpawnMultiAgent", "Workflow", "SendMessage"];

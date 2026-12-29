@@ -1533,6 +1533,20 @@ mod real_run {
         }
     }
 
+    /// Its whole answer at once, as a helper's client hands it over.
+    impl crate::conversation::ApiClient for OneBashCall {
+        fn stream(
+            &mut self,
+            request: crate::conversation::ApiRequest,
+        ) -> Result<Vec<crate::conversation::AssistantEvent>, crate::conversation::RuntimeError> {
+            use crate::conversation::AsyncApiClient as _;
+            use futures_util::FutureExt as _;
+            let unseen = tokio::sync::mpsc::channel(1).0;
+            let id = crate::message_stream::types::BlockId(0);
+            self.stream_async(request, unseen, id).now_or_never().expect("it answers at once")
+        }
+    }
+
     /// The blocking model the runtime is built with; the turn streams.
     struct Ends;
 
@@ -1630,6 +1644,44 @@ mod real_run {
         assert_eq!(outputs.len(), 1, "{outputs:?}");
         assert!(!outputs[0].contains("refused"), "zo may signal its own child: {}", outputs[0]);
         assert_eq!(reads.len(), 1, "the processes were read {} times for one call", reads.len());
+        assert!(own.alive(), "`kill -CONT` ends nothing");
+    }
+
+    /// A helper's turn hands no reading from its policy to the shell: it has no
+    /// screen that would wait for one, and the processes are read again where
+    /// the command runs, each time it runs. One handed on can be two seconds old
+    /// by then, and one kept for a tool's whole run as old as that run.
+    #[test]
+    fn kill_guard_a_helpers_turn_reads_the_processes_again_where_its_command_runs() {
+        let env = GuardEnv::hold();
+        let window = Bait::start(&env, 76);
+        let mut own = Bait::start(&env, 77);
+        env.window(window.pid());
+        let ps = NotingPs::start(&env, false);
+        // One call that runs its command twice, as a `Workflow` runs its check.
+        let executor = crate::conversation::StaticToolExecutor::new().register("Bash", |input| {
+            let input: serde_json::Value = serde_json::from_str(input).expect("the call's input");
+            let command = input["command"].as_str().expect("a command");
+            for _ in 0..2 {
+                super::super::for_one_command(None, || run(command))
+                    .map_err(|refused| crate::ToolError::new(refused.to_string()))?;
+            }
+            Ok("ran twice".to_string())
+        });
+        let mut runtime = crate::conversation::ConversationRuntime::new(
+            crate::session::Session::new(),
+            OneBashCall(format!("kill -CONT {}", own.pid())),
+            executor,
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+        let summary = runtime.run_turn("go").expect("the turn ends");
+        let (result, reads) = (&summary.tool_results[0].blocks[0], ps.reads());
+        assert!(
+            matches!(result, crate::session::ContentBlock::ToolResult { is_error: false, .. }),
+            "zo may signal its own child: {result:?}"
+        );
+        assert_eq!(reads.len(), 3, "the policy and each of the two runs read for themselves");
         assert!(own.alive(), "`kill -CONT` ends nothing");
     }
 

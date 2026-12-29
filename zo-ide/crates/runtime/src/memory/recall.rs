@@ -2118,8 +2118,8 @@ pub fn collect_recalled_full_entry_slugs(
 /// carries a new contradiction (`⚠ contradicts`) or supersession
 /// (`superseded by [[...]]`) warning. When every entry in a recalled section
 /// was already seen, returns an empty string so no dangling header is emitted.
-/// Runs at the absorb choke point both turn paths share, so the sync and
-/// streaming renders stay byte-identical before absorption.
+/// Runs at the one choke point every request of a turn passes (a fold's request
+/// for a summary does not), so the renders before absorption stay pure.
 ///
 /// Returns the filtered section plus the slugs this call newly marked as seen.
 /// The caller needs that list because marks must be undone when it then decides

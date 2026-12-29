@@ -1,9 +1,8 @@
 //! Runtime configuration, builders, and simple accessors for
 //! [`ConversationRuntime`] — installation setters, permission/session accessors,
-//! compaction thresholds, and the lifecycle/tool hook runners. Split out of
-//! `mod.rs` so the turn loops there read as orchestration. Behaviour-preserving:
-//! these were `ConversationRuntime` methods, now `pub(super)` where the loops in
-//! `mod.rs` (and siblings/tests) still reach the private ones.
+//! compaction thresholds, and the lifecycle/tool hook runners. Apart from the
+//! turn loop (`streaming_turn.rs`) so that it reads as orchestration, and
+//! `pub(super)` where the loop, its siblings or the tests reach the private ones.
 
 use std::sync::Arc;
 
@@ -23,9 +22,8 @@ use super::tool::ToldCall;
 use crate::permissions::PermissionMode;
 use crate::tool_cancel::ToolCancelSignal;
 
-/// Run one blocking hook closure on a `spawn_blocking` worker, so that the
-/// turn's loop goes on while the hook runs. The three async tool-hook twins
-/// share it.
+/// Run one blocking hook closure on a `spawn_blocking` worker, so that a
+/// session's loop goes on while the hook runs. The three tool hooks share it.
 ///
 /// A worker panic (`JoinError`) maps to [`HookRunResult::failed`], not a
 /// silent allow: the pre-hook path then denies the tool, so a crashed hook
@@ -111,8 +109,7 @@ where
     /// * `User` / `Tool` — append the steering as extra `Text` blocks on that
     ///   message. Tool-result messages lower to wire role `user`, so a
     ///   separate user message would be two consecutive user turns; appending
-    ///   keeps one valid turn (the judgement recorded at the sync tool-result
-    ///   boundary in `mod.rs`, mirrored by the streaming boundary).
+    ///   keeps one valid turn.
     /// * anything else — push a fresh user message. `Assistant` is the
     ///   text-only-boundary case. `System` is the persisted reminder message
     ///   [`Self::absorb_wire_reminders_into_session`] leaves as the tail of an
@@ -367,14 +364,6 @@ where
         self.turn_input_token_budget = budget;
     }
 
-    pub(super) fn check_sync_turn_cancelled(&mut self, iteration: usize) -> Result<(), RuntimeError> {
-        if self.hook_abort_signal.is_aborted() {
-            self.record_turn_cancelled(iteration, "turn cancelled by abort signal");
-            return Err(RuntimeError::new("agent cancelled"));
-        }
-        Ok(())
-    }
-
     /// Tag this runtime's hooks with session metadata (`session_id` and
     /// `transcript_path`) so every hook invocation receives standard session
     /// fields.
@@ -417,7 +406,7 @@ where
         self.max_stop_loops = max_stop_loops;
     }
 
-    /// Mark a main session's autonomous turn for the host and the sync loop.
+    /// Mark a main session's autonomous turn for the host and for `run_turn`.
     pub fn set_autonomous_surface(&mut self, autonomous: bool) {
         self.autonomous_surface = autonomous;
     }
@@ -574,53 +563,22 @@ where
         self.concurrent_result_dispatch = Some(dispatch);
     }
 
+    /// Run a hook of a tool call: a session's off its task
+    /// ([`run_hook_off_task`]), a helper's where it stands. A helper's thread is
+    /// its own, and no runtime stands around its turn to take the hook.
+    async fn run_tool_hook(
+        &mut self,
+        run: impl FnOnce() -> HookRunResult + Send + 'static,
+    ) -> HookRunResult {
+        if self.helper_turn {
+            return run();
+        }
+        run_hook_off_task(run).await
+    }
+
     /// The pre-tool hooks of a call, told of the call a wrapper carries when
     /// the model called through it ([`ToldCall`]) — and so are the hooks after
     /// the call, below.
-    pub(super) fn run_pre_tool_use_hook(&mut self, tool_name: &str, input: &str) -> HookRunResult {
-        let told = ToldCall::of(tool_name, input);
-        let result = self.hook_runner.run_pre_tool_use_with_context(
-            &told.name,
-            &told.input,
-            Some(&self.hook_abort_signal),
-        );
-        told.answered(result)
-    }
-
-    pub(super) fn run_post_tool_use_hook(
-        &mut self,
-        tool_name: &str,
-        input: &str,
-        output: &str,
-        is_error: bool,
-    ) -> HookRunResult {
-        let told = ToldCall::of(tool_name, input);
-        self.hook_runner.run_post_tool_use_with_context(
-            &told.name,
-            &told.input,
-            output,
-            is_error,
-            Some(&self.hook_abort_signal),
-        )
-    }
-
-    pub(super) fn run_post_tool_use_failure_hook(
-        &mut self,
-        tool_name: &str,
-        input: &str,
-        output: &str,
-    ) -> HookRunResult {
-        let told = ToldCall::of(tool_name, input);
-        self.hook_runner.run_post_tool_use_failure_with_context(
-            &told.name,
-            &told.input,
-            output,
-            Some(&self.hook_abort_signal),
-        )
-    }
-
-    /// Async twin of [`Self::run_pre_tool_use_hook`]. Blocking hook work runs
-    /// off-task; result semantics match the sync path.
     pub(super) async fn run_pre_tool_use_hook_async(
         &mut self,
         tool_name: &str,
@@ -630,15 +588,15 @@ where
         let abort_signal = self.hook_abort_signal.clone();
         let told = ToldCall::of(tool_name, input);
         let (tool_name, input) = (told.name.to_string(), told.input.to_string());
-        let result = run_hook_off_task(move || {
+        let result = self.run_tool_hook(move || {
             runner.run_pre_tool_use_with_context(&tool_name, &input, Some(&abort_signal))
         })
         .await;
         told.answered(result)
     }
 
-    /// Async twin of [`Self::run_post_tool_use_hook`]; see
-    /// [`Self::run_pre_tool_use_hook_async`] for the offload contract.
+    /// The hooks behind a call that came back; see
+    /// [`Self::run_tool_hook`] for where they run.
     pub(super) async fn run_post_tool_use_hook_async(
         &mut self,
         tool_name: &str,
@@ -651,7 +609,7 @@ where
         let told = ToldCall::of(tool_name, input);
         let (tool_name, input) = (told.name.into_owned(), told.input.into_owned());
         let output = output.to_string();
-        run_hook_off_task(move || {
+        self.run_tool_hook(move || {
             runner.run_post_tool_use_with_context(
                 &tool_name,
                 &input,
@@ -663,8 +621,8 @@ where
         .await
     }
 
-    /// Async twin of [`Self::run_post_tool_use_failure_hook`]; see
-    /// [`Self::run_pre_tool_use_hook_async`] for the offload contract.
+    /// The hooks behind a call that failed; see
+    /// [`Self::run_tool_hook`] for where they run.
     pub(super) async fn run_post_tool_use_failure_hook_async(
         &mut self,
         tool_name: &str,
@@ -676,7 +634,7 @@ where
         let told = ToldCall::of(tool_name, input);
         let (tool_name, input) = (told.name.into_owned(), told.input.into_owned());
         let output = output.to_string();
-        run_hook_off_task(move || {
+        self.run_tool_hook(move || {
             runner.run_post_tool_use_failure_with_context(
                 &tool_name,
                 &input,
@@ -1000,18 +958,12 @@ where
     }
 
     /// Fire `CwdChanged` / `FileChanged` / `TaskCreated` / `TaskCompleted`
-    /// from the one seam both turn loops share.
+    /// from one seam of the turn loop.
     ///
     /// These events exist so something OUTSIDE the process can follow a long
     /// autonomous run by being told, instead of by polling a transcript. That
     /// only works if they fire from a place that sees every batch — which is
     /// why they live here together and not scattered across tools.
-    pub(super) fn fire_post_batch_lifecycle_hooks(&mut self) {
-        for (event, context) in self.collect_post_batch_lifecycle_hooks() {
-            self.fire_lifecycle_hook(event, &context);
-        }
-    }
-
     pub(super) async fn fire_post_batch_lifecycle_hooks_async(&mut self) {
         for (event, context) in self.collect_post_batch_lifecycle_hooks() {
             let _ = self.run_lifecycle_hook_async(event, &context).await;
@@ -1167,6 +1119,10 @@ where
         let command_count = self.hook_runner.lifecycle_command_count(event);
         if command_count == 0 {
             return HookRunResult::empty();
+        }
+        // On its own thread, as `run_tool_hook` says.
+        if self.helper_turn {
+            return self.run_lifecycle_hook(event, context);
         }
         self.record_lifecycle_hook_audit("lifecycle_hook_started", event, command_count, None);
         let runner = self.hook_runner.clone();

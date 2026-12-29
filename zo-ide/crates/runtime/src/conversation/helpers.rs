@@ -33,9 +33,9 @@ pub(super) fn trace_attrs(value: Value) -> Map<String, Value> {
     }
 }
 
-/// Cheap chars/4 token estimate for the system prompt sections, used by
-/// `build_request`'s overflow guard so the message-budget calculation
-/// accounts for the system text alongside the session messages.
+/// Cheap chars/4 token estimate for the system prompt sections, so the
+/// message-budget calculation accounts for the system text alongside the
+/// session messages.
 #[must_use]
 pub(super) fn estimate_system_prompt_tokens(sections: &[String]) -> u64 {
     sections

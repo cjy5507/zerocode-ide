@@ -440,7 +440,8 @@ fn before_a_command_never_stops_it() {
                 vec!["system".to_string()],
             );
             turns.set_tool_guard_seat(Some(Arc::new(ToolGuardJudge::at(cwd)) as Arc<dyn ToolGuardSeat>));
-            turns.run_turn("clean the build folder").expect("the turn");
+            // The judge asks for a runtime, and a helper's turn brings none.
+            run_blocking(async { turns.run_turn("clean the build folder") }).expect("the turn");
             let ran = shell_log.lock().expect("the shell's log").clone();
             assert_eq!(ran.len(), 1, "{mode:?} {answer}: the command ran once");
             let input: Value = serde_json::from_str(&ran[0]).expect("the shell's input");

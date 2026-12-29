@@ -3,8 +3,8 @@
 //! Two traits and three value types make up the seam between the runtime
 //! and any upstream model provider (Anthropic, OpenAI-compat, mock, …):
 //!
-//! - [`ApiClient`] — synchronous streaming contract used by the legacy
-//!   `run_turn` path.
+//! - [`ApiClient`] — synchronous contract: a whole answer at once. A helper's
+//!   turn asks through it.
 //! - [`AsyncApiClient`] — async/streaming contract used by
 //!   [`ConversationRuntime::run_turn_streaming`]; emits live
 //!   [`RenderBlock`] deltas while still producing the accumulated event

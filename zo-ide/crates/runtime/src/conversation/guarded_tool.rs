@@ -2,12 +2,11 @@
 //! right before it runs, and each text a tool hands back handed to the text
 //! guard before the model reads it.
 //!
-//! Both loops pass here — the streaming one from where a tool is dispatched
-//! and from the one place every result is finalized, the synchronous one from
-//! its own — and both hand in the tool's own output, taken before any hook
-//! merged text into it. What comes back joins the model-facing copy only: a
-//! guard that does not act leaves the result a runtime with no seat hands
-//! back, to the byte.
+//! The turn loop passes here from where a tool is dispatched and from the one
+//! place every result is finalized, and hands in the tool's own output, taken
+//! before any hook merged text into it. What comes back joins the model-facing
+//! copy only: a guard that does not act leaves the result a runtime with no
+//! seat hands back, to the byte.
 
 use std::sync::Arc;
 
@@ -106,21 +105,5 @@ impl<C, T> ConversationRuntime<C, T> {
             output = with_note(output, seat.command_ran(ran).await);
         }
         output
-    }
-
-    /// [`Self::guarded_result`] for the synchronous road; a runtime with no
-    /// seat pays nothing here.
-    pub(super) fn guarded_result_blocking(
-        &mut self,
-        tool_use_id: &str,
-        tool_name: &str,
-        text: Option<(TextAsk, String)>,
-        output: String,
-        is_error: bool,
-    ) -> String {
-        if self.tool_guard_seat.is_none() {
-            return output;
-        }
-        ::api::sync_bridge::run_blocking(self.guarded_result(tool_use_id, tool_name, text, output, is_error))
     }
 }

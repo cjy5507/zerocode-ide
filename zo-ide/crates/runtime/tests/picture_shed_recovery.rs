@@ -14,9 +14,8 @@
 //! request's picture cap) and refuses a body over its own limit, so what it
 //! sees is what a real provider would be sent.
 //!
-//! Covered paths: the synchronous turn, the streaming turn on a synchronous
-//! client, and the streaming turn on an async client — three loops that each
-//! answer a refusal.
+//! Covered paths: a helper's turn, a session's turn on a synchronous client,
+//! and a session's turn on an async client.
 
 // Every test opens with the trace-root call, ahead of the test's own local items.
 #![allow(clippy::items_after_statements)]

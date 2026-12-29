@@ -199,9 +199,22 @@ fn streaming_session_with_promise_check(
     runtime.session().clone()
 }
 
-/// The sync loop on an autonomous surface takes the whole gate.
+/// `run_turn` on an autonomous surface takes the whole gate.
 fn autonomous_turn(replies: &[&'static str]) -> Seen {
     seen(&autonomous_session(replies, &[]))
+}
+
+/// A helper's turn, whose caller reads its last words whatever they are.
+fn helper_turn(replies: &[&'static str]) -> Seen {
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        Replies::new(replies, &[]),
+        fixture_tools(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    runtime.run_turn("평가해 줘").expect("turn runs");
+    seen(runtime.session())
 }
 
 /// The streaming loop of an attended session — the surface in the picture.
@@ -235,6 +248,35 @@ fn a_default_autonomous_turn_can_end_on_a_question() {
     assert_eq!(autonomous_turn(&[QUESTION_ENDING]), Seen { reprompts: Vec::new(), replies: 1 });
 }
 
+/// Where a person has questions checked, an answer that ends on one is asked to go on.
+/// A helper's question is its caller's to answer.
+#[test]
+fn a_helpers_turn_can_end_on_a_question() {
+    const LEVEL: &str = "ZO_TURN_END_GATE";
+    // Every turn reads the level of its process where it ends, the turns of the tests
+    // beside this one too: the turns below run in a process of their own.
+    if std::env::var(LEVEL).as_deref() != Ok("2") {
+        let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
+        let output = {
+            let _guard = crate::test_env_lock();
+            std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .arg(format!("{module}::a_helpers_turn_can_end_on_a_question"))
+                .args(["--exact", "--nocapture", "--test-threads=1"])
+                .env(LEVEL, "2")
+                .output()
+                .expect("run the test alone")
+        };
+        let (stdout, stderr) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success() && stdout.contains(" 1 passed;"), "run alone:\n{stdout}\n{stderr}");
+        return;
+    }
+    let ending = [QUESTION_ENDING];
+    assert_eq!(helper_turn(&ending), Seen { reprompts: Vec::new(), replies: 1 });
+    for asked in [autonomous_turn(&ending), streaming_turn(&ending)] {
+        assert_eq!(asked, Seen { reprompts: vec![TurnEndingIssue::Question; 2], replies: 3 });
+    }
+}
+
 /// Textual tool calls still share the correction limit on both paths.
 #[test]
 fn a_repeated_textual_tool_call_stops_at_the_gate_limit() {
@@ -252,6 +294,12 @@ fn an_unfulfilled_promise_is_retried_once_in_both_loops() {
     let expected = Seen { reprompts: vec![TurnEndingIssue::UnfulfilledPromise], replies: 2 };
     assert_eq!(streaming_turn(&[IMMEDIATE_PROMISE]), expected);
     assert_eq!(autonomous_turn(&[IMMEDIATE_PROMISE]), expected);
+}
+
+/// A helper that only promised is not asked to act: its promise is its report.
+#[test]
+fn a_helpers_promise_is_its_report() {
+    assert_eq!(helper_turn(&[IMMEDIATE_PROMISE]), Seen { reprompts: Vec::new(), replies: 1 });
 }
 
 #[test]

@@ -47,7 +47,8 @@ fn run(streaming: bool, names: Vec<&'static str>, dispatch: ConcurrentDispatchFn
         PermissionPolicy::new(PermissionMode::DangerFullAccess), vec!["system".into()]);
     runtime.set_concurrent_dispatch(dispatch);
     runtime.set_tool_cancel_signal(cancel);
-    if !streaming { return runtime.run_turn("inspect files").unwrap(); }
+    // A dispatcher asks for a runtime, and a helper's turn brings none.
+    if !streaming { return ::api::sync_bridge::run_blocking(async { runtime.run_turn("inspect files") }).unwrap(); }
     runtime.set_async_api_client(Arc::new(api));
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);

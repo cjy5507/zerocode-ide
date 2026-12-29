@@ -155,9 +155,8 @@ fn preview_tool_input(input: &str) -> String {
 ///   `ToolSearch` — gating it would deadlock the very tools the command
 ///   scoped itself to.
 /// - `AskUserQuestion`: user interaction is not a capability the scope
-///   restricts (the streaming loop answers it inline without ever reaching
-///   this gate; exempting it keeps the sync path consistent instead of
-///   asymmetric).
+///   restricts (the turn loop answers a session's inline without ever reaching
+///   this gate).
 pub(crate) fn check_turn_allowed_tools(
     slot: &SharedTurnAllowedTools,
     tool_name: &str,

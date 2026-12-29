@@ -1,8 +1,6 @@
-//! The streaming turn loop for [`ConversationRuntime`] — the `RenderBlock`-emitting
-//! counterpart to the synchronous `run_turn` path in `mod.rs`. Split out verbatim
-//! so `mod.rs` reads as the sync orchestrator; behaviour-preserving. The three
-//! empty-stream helpers here are `pub(super)` because the sync loop in `mod.rs`
-//! shares them.
+//! The turn loop of [`ConversationRuntime`]: a session's turns and its helpers'
+//! run here. What happens in a turn goes out as [`RenderBlock`]s. `say` tells what
+//! becomes of the turn itself: on the screen or, in a helper's turn, on stderr.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -112,10 +110,6 @@ fn tool_error_body(tool_name: &str, output: String, kind: ToolTextKind) -> ToolR
     }
 }
 
-// Rough token estimate for the system prompt sections.
-//
-// Uses the same heuristic as `estimate_message_tokens` (chars / 4) so
-// that `build_request`'s overflow guard accounts for the system prompt
 // ============================================================================
 // Streaming variant — L7a
 // ============================================================================
@@ -662,13 +656,11 @@ where
     C: ApiClient,
     T: ToolExecutor,
 {
-    /// Streaming variant of [`ConversationRuntime::run_turn`].
+    /// Run one turn.
     ///
     /// Emits [`RenderBlock`] values into `render_tx` as the agent loop
     /// progresses (text deltas, tool-call cards, tool results, system
-    /// notices) and returns a [`TurnSummary`] on completion — matching
-    /// the logical sequence the synchronous `run_turn` path produces
-    /// for identical inputs.
+    /// notices) and returns a [`TurnSummary`] on completion.
     ///
     /// # Permission model
     ///
@@ -694,23 +686,6 @@ where
     /// If the TUI cannot keep up, `send().await` suspends the loop
     /// until the consumer drains the channel, giving honest end-to-end
     /// backpressure per code-rules R8.
-    ///
-    /// # Relationship to sync `run_turn`
-    ///
-    /// This remains an additive, parallel implementation: the synchronous
-    /// [`ConversationRuntime::run_turn`] and this streaming loop stay as
-    /// separate orchestration paths so the non-TTY `-p` CLI path and the
-    /// `RenderBlock` emission boundary do not get semantically merged. Small
-    /// phase helpers are shared only where the two paths are byte-identical or
-    /// trivially parameterized (empty-response cleanup/retry state, truncation
-    /// continuation gating, pre-hook denial mapping, concurrency-safe batch
-    /// selection, and final tool-result message construction). Streaming-only
-    /// rendering, async permission prompts, request assembly, cancellation, and
-    /// steering remain local to this loop. See
-    /// `.zo/tasks/L7a-runtime-streaming.handoff.md` for the original
-    /// rationale behind the "duplicate the loop body" decision.
-    // cohesive async streaming turn; loop body intentionally parallel to the
-    // sync path with only identical/parameterized phase helpers shared
     pub async fn run_turn_streaming(
         &mut self,
         user_input: impl Into<String>,
@@ -725,12 +700,10 @@ where
     ///
     /// Each image is a `(media_type, base64_data)` pair prepended to the
     /// user message before the text block.
-    // cohesive async streaming turn (image-carrying variant); see the sibling
-    // run_turn_streaming note on the intentional loop-body duplication
     #[allow(clippy::too_many_lines)]
     /// Clear the transient "empty stream retry" system reminder if one was set
     /// this turn. No-op when `empty_retries == 0`; shared by the many early-exit
-    /// paths of both turn loops so the cleanup lives in one place.
+    /// paths of the turn loop so the cleanup lives in one place.
     pub(super) fn clear_empty_retry_reminder(&mut self, empty_retries: usize) {
         if empty_retries > 0 {
             self.empty_retry_effort_cap = None;
@@ -855,16 +828,17 @@ where
     /// message index (for rollback on an early failure), push the user input
     /// (text-only or image-carrying), and reset the per-turn transient state.
     ///
-    /// Returns `(turn_start_output_tokens, message_count_before)`. The streaming
-    /// loop differs from the sync [`Self::begin_turn_once`] in that it must also
-    /// expose `message_count_before` so a first-iteration stream failure can
-    /// truncate the orphaned user message back off the session.
+    /// Returns `(turn_start_output_tokens, message_count_before)`: with the
+    /// second a first-iteration stream failure can truncate the orphaned user
+    /// message back off the session.
     pub(super) fn begin_streaming_turn(
         &mut self,
         user_input: String,
         images: Vec<(String, String)>,
     ) -> Result<(u32, usize), StreamingTurnError> {
-        self.tool_executor.begin_user_turn();
+        if !self.follow_up_leg {
+            self.tool_executor.begin_user_turn();
+        }
         self.run_user_prompt_submit_for_streaming_user_entry(&user_input)?;
         // Before the user message is pushed — see `begin_attempt`.
         self.begin_attempt();
@@ -889,18 +863,24 @@ where
         self.read_file_ranges_by_path.clear();
         self.read_file_redundant_advised_paths.clear();
         self.mode_denials_told.clear();
-        self.fold_finished_refusal_turn();
-        self.refusal_compaction = None;
+        if !self.follow_up_leg {
+            self.fold_finished_refusal_turn();
+            self.refusal_compaction = None;
+        }
         // Reset the per-leg refusal override before deciding whether the
         // session cooldown should re-arm it below.
         self.refusal_fallback_model = None;
-        // The same-model retry is a per-turn budget, exactly like the sync
-        // entry point: without this reset a streaming session would spend its
-        // one retry on the first refusal ever and surface every later one.
+        // The same-model retry is a per-turn budget: without this reset a
+        // session would spend its one retry on the first refusal ever and
+        // surface every later one.
         self.refusal_same_model_retry_used = false;
         self.refusal_context_clean_used = false;
         self.refusal_switch_consented_for_turn = false;
         self.refusal_switch_refused_for_turn = false;
+        // A helper's turn does not tell of a switch the last one could not ask about.
+        if self.helper_turn {
+            self.refusal_switch_unasked_to = None;
+        }
         self.refusal_images_asked_for_turn = false;
         self.refusal_compaction_used = false;
         // Reset the per-turn quota fallback, pre-arming onto it when the session
@@ -909,16 +889,33 @@ where
         self.begin_turn_quota_fallback();
         // The step governor's move ended with its turn. See
         // [`Self::begin_turn_escalation`].
-        self.begin_turn_escalation(false);
+        self.begin_turn_escalation(self.follow_up_leg);
         // Refusal-dry sees the would-be wire model only after the ordinary
         // refusal reset and quota/escalation state have settled.
         self.begin_turn_refusal_fallback();
         // Behind them all: the turn's first step is read on the model it runs on.
-        self.begin_step_effort_turn(false);
+        self.begin_step_effort_turn(self.follow_up_leg);
         // NOTE: `consecutive_microcompacts` is intentionally NOT reset here — it
-        // is a cross-turn thrash signal that must survive turn boundaries — see
-        // `begin_turn_once`.
+        // is a cross-turn thrash signal that must survive turn boundaries.
         Ok((turn_start_output_tokens, message_count_before))
+    }
+
+    /// Tell once, before the first request, that this turn pre-armed onto a
+    /// fallback from the session cooldown, so the user knows why the model differs
+    /// without re-spending the main model's retry budget. Consumed here so it
+    /// fires exactly once per turn.
+    async fn tell_prearmed_model(&mut self, render_tx: &mpsc::Sender<RenderBlock>, id_gen: &BlockIdGen) {
+        if self.quota_prearm_notice_pending {
+            self.quota_prearm_notice_pending = false;
+            if let Some((_, model)) = self.quota_fallback_client.clone() {
+                let text = self.quota_prearm_notice_text(&model);
+                self.say(render_tx, id_gen, SystemLevel::Info, text).await;
+            }
+        }
+        if self.refusal_prearm_notice_pending {
+            self.refusal_prearm_notice_pending = false;
+            self.say(render_tx, id_gen, SystemLevel::Warn, self.refusal_prearm_notice_text()).await;
+        }
     }
 
     fn rollback_session_messages(&mut self, message_count_before: usize) {
@@ -961,7 +958,10 @@ where
     /// The unwinding *error* paths that are not user/host cancellation
     /// ([`Self::cancel_streaming_turn`]) still roll back, unchanged.
     fn settle_streaming_abort(&mut self, iteration: usize, reason: &str) -> StreamingTurnError {
-        if !self.hook_abort_signal.is_handled() {
+        if self.helper_turn {
+            // A helper is stopped, also where the host ended the turn it ends with.
+            self.record_turn_cancelled(iteration, "turn cancelled by abort signal");
+        } else if !self.hook_abort_signal.is_handled() {
             match self.hook_abort_signal.origin() {
                 Some(crate::HookAbortOrigin::User) => {
                     self.record_turn_cancelled(iteration, reason);
@@ -1037,6 +1037,12 @@ where
         render_tx: &mpsc::Sender<RenderBlock>,
         id_gen: &BlockIdGen,
     ) {
+        if self.helper_turn {
+            // Nobody sends a helper's words again, and its next turn runs on a
+            // runtime that does not know what this one had to tell: both stay for
+            // whoever asks it on.
+            return;
+        }
         let warning = self
             .withdraw_undispatched_reminders_persisted(keep)
             .err()
@@ -1146,7 +1152,10 @@ where
         let result = self
             .run_turn_streaming_with_images_inner(user_input, images, render_tx, prompter)
             .await;
-        self.finish_skill_suggestion_turn();
+        // A helper's turn ends behind its last leg.
+        if !self.helper_turn {
+            self.finish_skill_suggestion_turn();
+        }
         result
     }
 
@@ -1163,16 +1172,9 @@ where
         // The words a decline just stood on, again (t-57512): there is nothing
         // to ask, so the turn sends nothing, records nothing and runs no hook,
         // and says why in one line. Pictures make another request.
-        if images.is_empty()
-            && self.repeats_a_standing_decline(&user_input, super::fallback::TurnLoop::Streaming)
-        {
-            let _ = render_tx
-                .send(RenderBlock::System {
-                    id: id_gen.next(),
-                    level: SystemLevel::Warn,
-                    text: core_types::retry_signal::REFUSAL_STANDING_REPEAT_NOTICE.to_string(),
-                })
-                .await;
+        if images.is_empty() && self.repeats_a_standing_decline(&user_input) {
+            let text = core_types::retry_signal::REFUSAL_STANDING_REPEAT_NOTICE.to_string();
+            self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
             return Ok(self.standing_repeat_summary());
         }
         // Baseline token count + pre-turn message index for rollback (see
@@ -1244,9 +1246,9 @@ where
 
         'outer: loop {
             if super::going_round::goes_round(&rounds) {
-                // Mirrors the sync loop: a turn that goes round is a real
-                // non-convergent stop, so it carries a marker, a closer, and a
-                // visible notice instead of ending silently.
+                // A turn that goes round is a real non-convergent stop, so it
+                // carries a marker, a closer, and a visible notice instead of
+                // ending silently.
                 let error = RuntimeError::new(super::WENT_ROUND);
                 self.clear_empty_retry_reminder(empty_retries);
                 self.record_turn_failed(iterations, &error);
@@ -1257,19 +1259,22 @@ where
                     &mut assistant_messages,
                 )
                 .map_err(StreamingTurnError::runtime)?;
-                let _ = render_tx
-                    .send(RenderBlock::System {
-                        id: id_gen.next(),
-                        level: SystemLevel::Warn,
-                        text: budget_exhausted_notice(
-                            BudgetExhausted::ToolRepetition,
-                            iterations,
-                        ),
-                    })
-                    .await;
+                let text = budget_exhausted_notice(BudgetExhausted::ToolRepetition, iterations);
+                self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                 break 'outer;
             }
             iterations += 1;
+            // A helper's stop is asked in front of every budget: one that falls on
+            // the edge of a budget is told as the stop it is.
+            if self.helper_turn {
+                if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
+                    iterations,
+                    "turn cancelled before request preparation",
+                ) {
+                    self.clear_empty_retry_reminder(empty_retries);
+                    return Err(cancelled);
+                }
+            }
             if iterations > self.max_iterations || self.invocation_iterations_remaining == Some(0) {
                 let error = RuntimeError::new(
                     "conversation loop exceeded the maximum number of iterations",
@@ -1289,16 +1294,8 @@ where
                     &mut assistant_messages,
                 )
                 .map_err(StreamingTurnError::runtime)?;
-                // Streaming notice (sync path uses `eprintln`). Inlined — not a
-                // `&self` helper — so the send future never holds `&self` across
-                // the await, which the spawned turn's `Send` bound forbids.
-                let _ = render_tx
-                    .send(RenderBlock::System {
-                        id: id_gen.next(),
-                        level: SystemLevel::Warn,
-                        text: budget_exhausted_notice(BudgetExhausted::Iterations, iterations),
-                    })
-                    .await;
+                let text = budget_exhausted_notice(BudgetExhausted::Iterations, iterations);
+                self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                 break 'outer;
             }
             // The last iterations ask for the report; the final one forbids
@@ -1365,16 +1362,18 @@ where
                     let error = RuntimeError::new("agent exceeded its time budget");
                     self.clear_empty_retry_reminder(empty_retries);
                     self.record_turn_failed(iterations, &error);
-                    budget_exhausted = Some(BudgetExhausted::Deadline);
-                    self.push_deadline_closer(iterations, rule, &mut assistant_messages)
-                        .map_err(StreamingTurnError::runtime)?;
-                    let _ = render_tx
-                        .send(RenderBlock::System {
-                            id: id_gen.next(),
-                            level: SystemLevel::Warn,
-                            text: deadline_notice(iterations, rule),
-                        })
-                        .await;
+                    let kind = BudgetExhausted::Deadline;
+                    budget_exhausted = Some(kind);
+                    let text = if self.helper_turn {
+                        self.push_budget_exhausted_closer(kind, iterations, &mut assistant_messages)
+                            .map_err(StreamingTurnError::runtime)?;
+                        budget_exhausted_notice(kind, iterations)
+                    } else {
+                        self.push_deadline_closer(iterations, rule, &mut assistant_messages)
+                            .map_err(StreamingTurnError::runtime)?;
+                        deadline_notice(iterations, rule)
+                    };
+                    self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                     break 'outer;
                 }
             }
@@ -1403,13 +1402,8 @@ where
                     &mut assistant_messages,
                 )
                 .map_err(StreamingTurnError::runtime)?;
-                let _ = render_tx
-                    .send(RenderBlock::System {
-                        id: id_gen.next(),
-                        level: SystemLevel::Warn,
-                        text: budget_exhausted_notice(BudgetExhausted::OutputTokens, iterations),
-                    })
-                    .await;
+                let text = budget_exhausted_notice(BudgetExhausted::OutputTokens, iterations);
+                self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                 break 'outer;
             }
 
@@ -1436,13 +1430,8 @@ where
                     &mut assistant_messages,
                 )
                 .map_err(StreamingTurnError::runtime)?;
-                let _ = render_tx
-                    .send(RenderBlock::System {
-                        id: id_gen.next(),
-                        level: SystemLevel::Warn,
-                        text: budget_exhausted_notice(BudgetExhausted::InputTokens, iterations),
-                    })
-                    .await;
+                let text = budget_exhausted_notice(BudgetExhausted::InputTokens, iterations);
+                self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                 break 'outer;
             }
 
@@ -1454,40 +1443,17 @@ where
                     message_count_before,
                 ));
             }
-            if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
-                iterations,
-                "turn cancelled before request preparation",
-            ) {
-                self.clear_empty_retry_reminder(empty_retries);
-                return Err(cancelled);
-            }
-
-            // This turn pre-armed onto the quota fallback from the session
-            // cooldown: announce it once, before the first request, so the user
-            // knows why the model differs without re-spending the main model's
-            // retry budget. Consumed here so it fires exactly once per turn.
-            if self.quota_prearm_notice_pending {
-                self.quota_prearm_notice_pending = false;
-                if let Some((_, model)) = self.quota_fallback_client.clone() {
-                    let text = self.quota_prearm_notice_text(&model);
-                    let _ = render_tx
-                        .send(RenderBlock::System {
-                            id: id_gen.next(),
-                            level: SystemLevel::Info,
-                            text,
-                        })
-                        .await;
+            // A helper's stop was asked in front of its budgets. On which model its turn
+            // begins, it says behind the compactions below.
+            if !self.helper_turn {
+                if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
+                    iterations,
+                    "turn cancelled before request preparation",
+                ) {
+                    self.clear_empty_retry_reminder(empty_retries);
+                    return Err(cancelled);
                 }
-            }
-            if self.refusal_prearm_notice_pending {
-                self.refusal_prearm_notice_pending = false;
-                let _ = render_tx
-                    .send(RenderBlock::System {
-                        id: id_gen.next(),
-                        level: SystemLevel::Warn,
-                        text: self.refusal_prearm_notice_text(),
-                    })
-                    .await;
+                self.tell_prearmed_model(&render_tx, &id_gen).await;
             }
 
             // What the last request's answer and its tools did, handed to the
@@ -1547,19 +1513,18 @@ where
             // compaction may have just rewritten it: what it hears next begins
             // here.
             recall_heard_from = self.session.messages.len();
+            if self.helper_turn {
+                self.tell_prearmed_model(&render_tx, &id_gen).await;
+            }
 
-            // Assemble the request without re-running the synchronous overflow
-            // guard: the async preflight/iteration compaction just above already
-            // shrank the session to fit (it owns the same emergency
-            // context-window seam), so calling the guard here would at best
-            // duplicate that work and at worst make a *second* blocking LLM
-            // summary round-trip on this very `select!` thread — freezing the
-            // spinner/stream for the whole summary (the reported first-turn
-            // freeze). `assemble_request` is pure (Arc clones only), so it is
-            // safe to run every iteration on the render thread.
             let __req_t = std::time::Instant::now();
             let mut stream_stamps =
                 crate::request_timings::StreamStamps::in_turn(__req_t, &mut self.turn_clock, preflight);
+            // A stop ends a session's turn at every wait from here to its client. A
+            // helper's goes on to its client, which hears the stop by itself: so what
+            // this request has to tell, such as of the fold above, stands in the
+            // conversation for whoever asks the helper on.
+            let request_abort = (!self.helper_turn).then(|| self.hook_abort_signal.clone());
             // Recall runs in `spawn_blocking` (FREEZE-1), not on this `select!`
             // task, so it cannot starve render_tick. The recall inputs are cloned
             // out of `&self` here, BEFORE the await, so the spawned turn future
@@ -1567,7 +1532,6 @@ where
             // not `Sync`).
             // The seat is asked once per reading of the turn, not per request
             // (`SettledOnce`). `assemble_request` itself is pure (Arc clones only).
-            let recall_abort = self.hook_abort_signal.clone();
             let recall_future = Self::recall_reminder_section(
                 self.memory_retriever.clone(),
                 self.recall_query().into_owned(),
@@ -1576,9 +1540,11 @@ where
                 self.attempt().to_string(),
                 self.user_preference_source.clone(),
             );
-            let Some(recall_section) =
-                until_answered_or_aborted(recall_future, &recall_abort).await
-            else {
+            let recalled = match &request_abort {
+                Some(stop) => until_answered_or_aborted(recall_future, stop).await,
+                None => Some(recall_future.await),
+            };
+            let Some(recall_section) = recalled else {
                 self.clear_empty_retry_reminder(empty_retries);
                 return Err(self.settle_streaming_abort(
                     iterations,
@@ -1601,7 +1567,10 @@ where
             // withdraws this turn's initial user input along with any absorbed
             // reminders; otherwise it preserves settled work and withdraws only
             // trailing undispatched reminders.
-            if steering_pending(&self.steering) {
+            //
+            // A helper's queue is read behind its calls and at the end of its answer
+            // only. What is taken counts as read, and this request may never leave.
+            if !self.helper_turn && steering_pending(&self.steering) {
                 let steers = self.drain_steering();
                 for steer in &steers {
                     let _ = render_tx
@@ -1628,18 +1597,15 @@ where
                 model: model.to_string(),
                 source,
             });
-            let wire_model_permit = if wire_model.is_some() {
-                let wire_abort = self.hook_abort_signal.clone();
-                until_answered_or_aborted(render_tx.reserve(), &wire_abort)
-                    .await
-                    .and_then(Result::ok)
-            } else {
-                None
+            let wire_model_permit = match (&wire_model, &request_abort) {
+                (None, _) => None,
+                (Some(_), Some(stop)) => {
+                    until_answered_or_aborted(render_tx.reserve(), stop).await.and_then(Result::ok)
+                }
+                (Some(_), None) => render_tx.reserve().await.ok(),
             };
-            if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
-                iterations,
-                "turn cancelled before provider request",
-            ) {
+            if request_abort.as_ref().is_some_and(crate::HookAbortSignal::is_aborted) {
+                let cancelled = self.settle_streaming_abort(iterations, "turn cancelled before provider request");
                 self.clear_empty_retry_reminder(empty_retries);
                 return Err(cancelled);
             }
@@ -1655,7 +1621,14 @@ where
             self.absorb_wire_reminders_into_session(&wire_reminders);
             let notice = self.window_notices.snapshot();
             let notice_text = notice.as_ref().map(|text| format!("[Window notice]\n{text}"));
-            if let Err(error) = self.ensure_request_context_budget(notice_text.as_slice()) {
+            // Nobody types `/compact` to a helper: its request over the budget is
+            // folded before it is refused.
+            let fits = if self.helper_turn {
+                self.enforce_request_overflow_guard(notice_text.as_slice())
+            } else {
+                self.ensure_request_context_budget(notice_text.as_slice())
+            };
+            if let Err(error) = fits {
                 drop(wire_model_permit);
                 self.clear_empty_retry_reminder(empty_retries);
                 self.record_turn_failed(iterations, &error);
@@ -1680,10 +1653,8 @@ where
                     __req_t.elapsed().as_millis()
                 );
             }
-            if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
-                iterations,
-                "turn cancelled before provider request",
-            ) {
+            if request_abort.as_ref().is_some_and(crate::HookAbortSignal::is_aborted) {
+                let cancelled = self.settle_streaming_abort(iterations, "turn cancelled before provider request");
                 drop(wire_model_permit);
                 self.clear_empty_retry_reminder(empty_retries);
                 self.withdraw_undispatched_reminders_with_feedback(
@@ -1711,12 +1682,16 @@ where
                     rollback_boundary.rollback_index(),
                 ));
             }
-            self.sent_to = self.request_destination(super::fallback::TurnLoop::Streaming);
+            self.sent_to = self.request_destination();
             self.note_sent_request(&request);
             // Drop the one-shot compaction/resume status reminder only once
             // this request crosses the actual dispatch boundary so pre-send
-            // cancellations keep it for the next real request.
-            self.drop_compaction_status_reminder();
+            // cancellations keep it for the next real request. A helper's stays: its
+            // guard may have folded behind the laid-in reminders, and the next
+            // request tells that.
+            if !self.helper_turn {
+                self.drop_compaction_status_reminder();
+            }
             self.consume_invocation_iteration();
             let mut usage_recorded = false;
             // A sync client answers in one piece: its text is shown further down.
@@ -2003,7 +1978,10 @@ where
                     events
                 }
                 Err(error) => {
-                    if !self.hook_abort_signal.is_aborted() {
+                    // A stop can come together with the error. A session's person is
+                    // told what the provider said. A helper takes the way out all the
+                    // same, and hears the stop where the loop begins again.
+                    if self.helper_turn || !self.hook_abort_signal.is_aborted() {
                         if error.provider_error_class()
                             == Some(crate::ProviderErrorClass::ContextOverflow)
                         {
@@ -2012,13 +1990,8 @@ where
                                 // mostly pictures, which a summary does not
                                 // shrink: cut the oldest ones first.
                                 OverflowStep::LeaveOutPictures { keep } => {
-                                    let _ = render_tx
-                                        .send(RenderBlock::System {
-                                            id: id_gen.next(),
-                                            level: SystemLevel::Warn,
-                                            text: picture_overflow_notice(keep),
-                                        })
-                                        .await;
+                                    let text = picture_overflow_notice(keep);
+                                    self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                                     continue 'outer;
                                 }
                                 OverflowStep::Compact => {
@@ -2063,24 +2036,14 @@ where
                         match self.decide_quota_escape(&error) {
                             QuotaEscape::Wait(wait) => {
                                 let model = self.context_model.clone().unwrap_or_default();
-                                let _ = render_tx
-                                    .send(RenderBlock::System {
-                                        id: id_gen.next(),
-                                        level: SystemLevel::Warn,
-                                        text: quota_wait_hold_warn(&model, wait),
-                                    })
-                                    .await;
+                                let text = quota_wait_hold_warn(&model, wait);
+                                self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                                 tokio::time::sleep(wait).await;
                                 continue 'outer;
                             }
                             QuotaEscape::Fallback(model) => {
-                                let _ = render_tx
-                                    .send(RenderBlock::System {
-                                        id: id_gen.next(),
-                                        level: SystemLevel::Warn,
-                                        text: quota_fallback_swap_warn(&model),
-                                    })
-                                    .await;
+                                let text = quota_fallback_swap_warn(&model);
+                                self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                                 continue 'outer;
                             }
                             // The provider shed this tier: re-request the same
@@ -2092,13 +2055,8 @@ where
                                     .context_model
                                     .clone()
                                     .unwrap_or_else(|| "the main model".to_string());
-                                let _ = render_tx
-                                    .send(RenderBlock::System {
-                                        id: id_gen.next(),
-                                        level: SystemLevel::Warn,
-                                        text: demotion_warn(&error, &shed, &model),
-                                    })
-                                    .await;
+                                let text = demotion_warn(&error, &shed, &model);
+                                self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                                 continue 'outer;
                             }
                             QuotaEscape::None => {}
@@ -2124,10 +2082,11 @@ where
                         // reaches is asked once more, for the link may have
                         // come back during the probe. One that fails again — a
                         // local provider that is not running refuses — has
-                        // failed by itself: that is its error.
+                        // failed by itself: that is its error. A helper's client
+                        // has waited by itself.
                         if let Some((host, port)) =
                             core_types::retry_signal::network_outage_address(&error.to_string())
-                                .filter(|_| !network_wait_is_off())
+                                .filter(|_| !self.helper_turn && !network_wait_is_off())
                         {
                             let ask_again = if !host.is_empty() && network_reaches(&host, port).await {
                                 !std::mem::replace(&mut asked_reached_host_again, true)
@@ -2160,7 +2119,20 @@ where
                     return Err(StreamingTurnError::from(error));
                 }
             };
-            if replay_text {
+            // A stop can come together with a helper's answer, which is then not
+            // taken up.
+            if self.helper_turn {
+                if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
+                    iterations,
+                    "turn cancelled while the provider answered",
+                ) {
+                    self.clear_empty_retry_reminder(empty_retries);
+                    return Err(cancelled);
+                }
+            }
+            // Nobody reads a helper's words as they come: its answer is whole, and no
+            // stop can cut it off here.
+            if replay_text && !self.helper_turn {
                 if let Some(usage) = response_usage(&events_for_build) {
                     self.usage_tracker.record(usage);
                     usage_recorded = true;
@@ -2376,20 +2348,24 @@ where
                                 }
                             }
                         }
+                        // Nothing to say but on a screen.
+                        RefusalDecision::RetrySameModel => {
+                            let _ = render_tx
+                                .send(RenderBlock::System {
+                                    id: id_gen.next(),
+                                    level: SystemLevel::Warn,
+                                    text: super::fallback::REFUSAL_SAME_MODEL_RETRY_WARN.to_string(),
+                                })
+                                .await;
+                            continue 'outer;
+                        }
                         // The last rung (t-10956): fold the conversation and ask
                         // the same model once more, the person's last words as
                         // they wrote them. Said on screen before it runs; the
                         // compaction's own lines say what it folded.
                         RefusalDecision::RetryCompacted(config) => {
-                            let _ = render_tx
-                                .send(RenderBlock::System {
-                                    id: id_gen.next(),
-                                    level: SystemLevel::Warn,
-                                    text: core_types::retry_signal::refusal_compaction_notice(
-                                        &from_model,
-                                    ),
-                                })
-                                .await;
+                            let text = core_types::retry_signal::refusal_compaction_notice(&from_model);
+                            self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                             let len_before_compaction = self.session.messages.len();
                             if let Some(event) = self
                                 .apply_auto_compaction_streaming(config, &render_tx, &id_gen)
@@ -2422,10 +2398,6 @@ where
                             category,
                         ),
                     )),
-                    RefusalDecision::RetrySameModel => Some((
-                        SystemLevel::Warn,
-                        super::fallback::REFUSAL_SAME_MODEL_RETRY_WARN.to_string(),
-                    )),
                     RefusalDecision::CrossProvider => Some((
                         SystemLevel::Warn,
                         super::fallback::refusal_cross_provider_warn(
@@ -2445,13 +2417,12 @@ where
                     RefusalDecision::Surface
                     | RefusalDecision::Standing
                     | RefusalDecision::Proceed
+                    | RefusalDecision::RetrySameModel
                     | RefusalDecision::Ask { .. }
                     | RefusalDecision::RetryCompacted(_) => None,
                 };
                 if let Some((level, text)) = retry_notice {
-                    let _ = render_tx
-                        .send(RenderBlock::System { id: id_gen.next(), level, text })
-                        .await;
+                    self.say(&render_tx, &id_gen, level, text).await;
                     continue 'outer;
                 }
                 let standing = matches!(decision, RefusalDecision::Standing);
@@ -2474,40 +2445,24 @@ where
                         // that was declined too, and the pictures from earlier
                         // in the conversation that ride every request.
                         for text in self.settle_surfaced_refusal(category) {
-                            let _ = render_tx
-                                .send(RenderBlock::System {
-                                    id: id_gen.next(),
-                                    level: SystemLevel::Info,
-                                    text,
-                                })
-                                .await;
+                            self.say(&render_tx, &id_gen, SystemLevel::Info, text).await;
                         }
                         // A route nobody could be asked about is said so
                         // (t-7153): `ask` with nobody at the keyboard.
                         if let Some(to) = self.refusal_switch_unasked_to.take() {
-                            let _ = render_tx
-                                .send(RenderBlock::System {
-                                    id: id_gen.next(),
-                                    level: SystemLevel::Info,
-                                    text: core_types::retry_signal::refusal_switch_unasked_notice(
-                                        &from_model,
-                                        &to,
-                                    ),
-                                })
-                                .await;
+                            let text = core_types::retry_signal::refusal_switch_unasked_notice(
+                                &from_model,
+                                &to,
+                            );
+                            self.say(&render_tx, &id_gen, SystemLevel::Info, text).await;
                         }
                         // A category the provider routes nowhere is said so:
                         // the refusal stands, and nothing walked around it.
                         if let Some(word) = category.filter(|_| {
                             api::refusal_route_candidates(&from_model, category).is_empty()
                         }) {
-                            let _ = render_tx
-                                .send(RenderBlock::System {
-                                    id: id_gen.next(),
-                                    level: SystemLevel::Info,
-                                    text: core_types::retry_signal::refusal_stands_notice(word),
-                                })
-                                .await;
+                            let text = core_types::retry_signal::refusal_stands_notice(word);
+                            self.say(&render_tx, &id_gen, SystemLevel::Info, text).await;
                         }
                         let assistant_message = refusal_surfaced_message(standing);
                         self.record_assistant_iteration(iterations, &assistant_message, 0);
@@ -2566,12 +2521,14 @@ where
                                     self.wire_model().map(|(model, _)| model),
                                     stop_reason.as_deref(),
                                 );
-                                eprintln!(
-                                    "[zo:empty-answer] model={} attempt={attempt}/{of} stop_reason={} effort_cap={:?}",
-                                    self.wire_model().map_or("unknown", |(m, _)| m),
-                                    stop_reason.as_deref().unwrap_or("eof"),
-                                    self.empty_retry_effort_cap
-                                );
+                                if !self.helper_turn {
+                                    eprintln!(
+                                        "[zo:empty-answer] model={} attempt={attempt}/{of} stop_reason={} effort_cap={:?}",
+                                        self.wire_model().map_or("unknown", |(m, _)| m),
+                                        stop_reason.as_deref().unwrap_or("eof"),
+                                        self.empty_retry_effort_cap
+                                    );
+                                }
                                 let _ = render_tx
                                     .send(RenderBlock::System {
                                         id: id_gen.next(),
@@ -2582,23 +2539,20 @@ where
                                 continue 'outer;
                             }
                             EmptyAssistantAction::HandOver { from, to, home, attempts } => {
-                                eprintln!(
-                                    "[zo:empty-answer] model={from} handover={to} attempts={attempts} stop_reason={}",
-                                    stop_reason.as_deref().unwrap_or("eof")
+                                if !self.helper_turn {
+                                    eprintln!(
+                                        "[zo:empty-answer] model={from} handover={to} attempts={attempts} stop_reason={}",
+                                        stop_reason.as_deref().unwrap_or("eof")
+                                    );
+                                }
+                                let text = no_answer_handover_warn(
+                                    &from,
+                                    &to,
+                                    &home,
+                                    attempts,
+                                    stop_reason.as_deref(),
                                 );
-                                let _ = render_tx
-                                    .send(RenderBlock::System {
-                                        id: id_gen.next(),
-                                        level: SystemLevel::Warn,
-                                        text: no_answer_handover_warn(
-                                            &from,
-                                            &to,
-                                            &home,
-                                            attempts,
-                                            stop_reason.as_deref(),
-                                        ),
-                                    })
-                                    .await;
+                                self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                                 continue 'outer;
                             }
                             EmptyAssistantAction::Exhausted { attempts } => attempts,
@@ -2756,22 +2710,24 @@ where
                         steering_reissued = false;
                         continue;
                     }
-                    // Only check a natural end, after steering and truncation.
+                    // Only check a natural end, after steering and truncation. A
+                    // helper's last words are its report, whatever they ask or
+                    // promise: its caller reads them. On an autonomous surface
+                    // nobody does.
+                    let (questions, promises) = if self.helper_turn {
+                        (self.autonomous_surface, self.autonomous_surface)
+                    } else {
+                        (true, self.streaming_promise_check_enabled)
+                    };
                     if let Some(issue) = super::turn_end_gate::take_turn_end_gate_issue(
                         &final_visible_text,
                         &mut turn_end_gate_reprompts,
-                        true,
-                        self.streaming_promise_check_enabled,
+                        questions,
+                        promises,
                         tool_calls,
                     ) {
-                        let _ = render_tx
-                            .send(RenderBlock::System {
-                                id: id_gen.next(),
-                                level: SystemLevel::Info,
-                                text: super::turn_end_gate::turn_end_gate_banner(issue)
-                                    .to_string(),
-                            })
-                            .await;
+                        let text = super::turn_end_gate::turn_end_gate_banner(issue).to_string();
+                        self.say(&render_tx, &id_gen, SystemLevel::Info, text).await;
                         self.session
                             .push_user_text(super::turn_end_gate::turn_end_gate_reminder(issue))
                             .map_err(|error| StreamingTurnError::runtime(error.to_string()))?;
@@ -2781,13 +2737,7 @@ where
                     // The receipt: this turn edited, then a check ran green
                     // after the last edit. The harness's own record, one line.
                     if let Some(receipt) = self.completion_receipt_line() {
-                        let _ = render_tx
-                            .send(RenderBlock::System {
-                                id: id_gen.next(),
-                                level: SystemLevel::Info,
-                                text: receipt,
-                            })
-                            .await;
+                        self.say(&render_tx, &id_gen, SystemLevel::Info, receipt).await;
                     }
                     break 'outer;
                 }
@@ -2832,16 +2782,21 @@ where
                     &mut assistant_messages,
                 )
                 .map_err(StreamingTurnError::runtime)?;
-                let _ = render_tx
-                    .send(RenderBlock::System {
-                        id: id_gen.next(),
-                        level: SystemLevel::Warn,
-                        text: budget_exhausted_notice(BudgetExhausted::ToolCalls, iterations),
-                    })
-                    .await;
+                let text = budget_exhausted_notice(BudgetExhausted::ToolCalls, iterations);
+                self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                 break 'outer;
             }
             tool_calls += pending_tool_use_count;
+            // A helper's calls are taken up only where nobody has stopped it since
+            // its answer came. A session keeps the answer its person saw.
+            if self.helper_turn {
+                if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
+                    iterations,
+                    "turn cancelled before the calls of an answer",
+                ) {
+                    return Err(cancelled);
+                }
+            }
 
             let tool_uses = collect_pending_tool_uses(&assistant_message);
 
@@ -2863,10 +2818,10 @@ where
                 let tool_name = &tool_use.name;
                 let input = &tool_use.input;
                 let __hook_t = std::time::Instant::now();
-                // Async seam: the blocking hook subprocess runs on a
-                // `spawn_blocking` worker (see `run_pre_tool_use_hook_async`), so
-                // this streaming task keeps servicing render/progress/cancel
-                // polling while the hook runs instead of starving the render tick.
+                // Async seam: a session's blocking hook subprocess runs on a
+                // `spawn_blocking` worker (see `run_tool_hook`), so this streaming
+                // task keeps servicing render/progress/cancel polling while the
+                // hook runs instead of starving the render tick.
                 let pre_hook_result = self.run_pre_tool_use_hook_async(tool_name, input).await;
                 if __hook_t.elapsed().as_millis() >= 50 && crate::turn_profiling_enabled() {
                     eprintln!(
@@ -2903,7 +2858,9 @@ where
                     // Esc meanwhile. The policy and the call's dispatch then
                     // use this one reading.
                     // A shell command the wrapper carries is read here as one
-                    // called by name, as the policy judges it.
+                    // called by name, as the policy judges it. A helper's turn
+                    // draws nothing: its policy and its tool each read for
+                    // themselves, right before they act on it.
                     let carried = crate::permissions::carried_call(tool_name, &effective_input);
                     let (judged_tool, judged_input) = carried.as_ref().map_or(
                         (tool_name.as_str(), effective_input.as_str()),
@@ -2911,7 +2868,9 @@ where
                     );
                     if let Some((shell, command)) =
                         crate::permissions::shell_command(judged_tool, judged_input)
-                            .filter(|(shell, command)| crate::kill_guard::reads_the_table(*shell, command))
+                            .filter(|(shell, command)| {
+                                !self.helper_turn && crate::kill_guard::reads_the_table(*shell, command)
+                            })
                     {
                         kill_judgment = tokio::task::spawn_blocking(move || {
                             crate::kill_guard::Judgment::of(shell, &command)
@@ -2925,7 +2884,9 @@ where
                             tool_name,
                             &effective_input,
                             &permission_context,
-                            Some(&mut capture),
+                            // Nobody is at a helper's prompt: what the policy
+                            // would ask is refused in the rule's own words.
+                            if self.helper_turn { None } else { Some(&mut capture) },
                         )
                     });
 
@@ -3151,15 +3112,13 @@ where
                 // What has not run yet begins only in a turn nobody has
                 // stopped. A stop that falls behind a call, into a hook of the
                 // person's or between two calls, cancels no tool.
-                if matches!(p.permission_outcome, PermissionOutcome::Allow) && !precomputed.contains_key(&idx) {
-                    if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
-                        iterations,
-                        "turn cancelled before a tool call",
-                    ) {
-                        return Err(cancelled);
-                    }
+                let stopped = matches!(p.permission_outcome, PermissionOutcome::Allow)
+                    && !precomputed.contains_key(&idx)
+                    && self.hook_abort_signal.is_aborted();
+                if stopped && !self.helper_turn {
+                    return Err(self.settle_streaming_abort(iterations, "turn cancelled before a tool call"));
                 }
-                if waves.peek().is_some_and(|wave| wave[0] == idx) {
+                if !stopped && waves.peek().is_some_and(|wave| wave[0] == idx) {
                     let wave = waves.next().unwrap_or_default();
                     if let Some(dispatch) = self.result_dispatch() {
                         self.run_streaming_wave(
@@ -3175,7 +3134,25 @@ where
                         .await?;
                     }
                 }
-                let mut result_message = if let Some(precomputed_result) = precomputed.remove(&idx) {
+                let mut result_message = if stopped {
+                    // The helper's page, and whoever asks it on, are told that this
+                    // call did not run. The next look ends the turn.
+                    tool_result_message(
+                        &p.tool_use_id,
+                        &p.tool_name,
+                        merge_hook_context(
+                            p.pre_hook_result.additional_context_messages(),
+                            merge_hook_feedback(
+                                p.pre_hook_result.messages(),
+                                "the turn stopped before this call ran".to_string(),
+                                true,
+                            ),
+                        ),
+                        true,
+                        Vec::new(),
+                        ToolTextKind::NotRun,
+                    )
+                } else if let Some(precomputed_result) = precomputed.remove(&idx) {
                     if precomputed_result.cancelled {
                         tool_runs.stopped(idx);
                     } else {
@@ -3205,7 +3182,21 @@ where
                             // is recorded as stopped, not as run.
                             let mut tool_was_cancelled = false;
 
-                            let (output, kind) = if p.tool_name == "AskUserQuestion" {
+                            let (output, kind) = if self.helper_turn {
+                                // A helper's call goes to its tool as it was asked.
+                                // A question is the tool's to put: there is no
+                                // screen. A wait is the tool's own: the helper's
+                                // page names the tool meanwhile, and one that may
+                                // not wait is refused at once. No id ties a command
+                                // to a row on the screen, for some providers number
+                                // the calls of every conversation alike. And a tool
+                                // that runs a command more than once has it judged
+                                // each time.
+                                match self.tool_executor.execute_result(&p.tool_name, &p.effective_input) {
+                                    Ok(output) => (output, ToolTextKind::Answer),
+                                    Err(error) => (error.to_string().into(), error.kind()),
+                                }
+                            } else if p.tool_name == "AskUserQuestion" {
                                 // AskUserQuestion must be handled async:
                                 // `unblock_tool_execute` uses `block_in_place`
                                 // which blocks the current task, deadlocking
@@ -3459,13 +3450,22 @@ where
                 }
             }
             self.note_round(&mut rounds, tools_began);
-            // Re-anchor the live plan after this tool batch (mirrors the sync
-            // turn loop) so the next streamed request keeps the plan in view.
+            // Re-anchor the live plan after this tool batch so the next request
+            // keeps the plan in view.
             self.nudge_serial_reads_after_batch();
             self.govern_step_after_batch();
             self.tell_skill_effort(skill_effort);
             self.reinject_todo_progress_reminder();
             self.fire_post_batch_lifecycle_hooks_async().await;
+        }
+
+        // 8c hard guarantee: a schema phase forces a captured `StructuredOutput`
+        // call of its helper. See [`Self::force_structured_output_call`]. Skipped on
+        // a budget-exhausted turn: it would spend another provider round-trip past
+        // the budget and append a second consecutive assistant message right
+        // after the closer, breaking user/assistant alternation.
+        if self.helper_turn && budget_exhausted.is_none() {
+            self.force_structured_output_call(&mut assistant_messages);
         }
 
         // The turn ended on its own terms: the recall seat hears the last of
@@ -3526,8 +3526,12 @@ where
             handles.push(self.start_streaming_wave_tool(idx, &prepared[idx], iterations, Arc::clone(&dispatch), epoch, watch.clone()));
         }
         while let Some(completion) = handles.next().await {
-            if let Some(idx) = queued.next() {
-                handles.push(self.start_streaming_wave_tool(idx, &prepared[idx], iterations, Arc::clone(&dispatch), epoch, watch.clone()));
+            // Pass 3 answers the calls a helper's stop kept back.
+            let kept_back = self.helper_turn && self.hook_abort_signal.is_aborted();
+            if !kept_back {
+                if let Some(idx) = queued.next() {
+                    handles.push(self.start_streaming_wave_tool(idx, &prepared[idx], iterations, Arc::clone(&dispatch), epoch, watch.clone()));
+                }
             }
             let StreamingWaveCompletion { idx, tool_start, finished, outcome } = completion;
             let (output, kind, cancelled) = outcome;
@@ -3785,9 +3789,9 @@ where
             .then(|| output.clone());
         output = merge_hook_feedback(p.pre_hook_result.messages(), output, false);
 
-        // Async seam (same off-task offload as the pre-hook): the blocking
-        // post-hook subprocess runs on a `spawn_blocking` worker so this
-        // streaming task stays responsive while the hook runs.
+        // Async seam (as for the pre-hook): a session's blocking post-hook
+        // subprocess runs on a `spawn_blocking` worker so this streaming task
+        // stays responsive while the hook runs.
         let post_hook_result = if is_error {
             self.run_post_tool_use_failure_hook_async(&p.tool_name, &p.effective_input, &output)
                 .await
