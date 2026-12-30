@@ -396,15 +396,21 @@ final class ReadingRefusalSourceTests: XCTestCase {
         XCTAssertEqual(source.components(separatedBy: "askAhead(").count - 1, 4)
     }
 
-    /// A control may be asked about for a while before it is said to be on top: that
+    /// A control may be asked about for a while before it is said to be on top: what is
+    /// written on it by then is read after that, as before a press of its own, and that
     /// its window is still behind the person is the last thing read before a button
     /// goes down in it.
     func testAWindowClickLooksLastWhetherItsWindowIsBehind() throws {
         let press = try body(of: "try Input.windowClick(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot) {", in: try helperSource())
         let window = "try self.requireBackgroundWindow(snapshot, at: point)"
         XCTAssertEqual(press.components(separatedBy: window).count - 1, 2, String(press))
-        let last = try XCTUnwrap(press.range(of: window, options: .backwards)), onTop = try XCTUnwrap(press.range(of: "try self.requireOnTop("))
-        XCTAssertLessThan(onTop.lowerBound, last.lowerBound)
+        let steps = [press.range(of: "try self.requireOnTop("), press.range(of: "let now = pressWords(record.element, shown: faceLabel(record.element))"),
+                     press.range(of: "try PressCertainty.requireWords(now, read: read, guards: RequestContext.current.guards)"),
+                     // Each press of a double click comes by here, and a yes was given to both.
+                     press.range(of: "if RequestContext.current.guards == nil { RequestContext.current.pressedWords = nil }"),
+                     press.range(of: window, options: .backwards)].compactMap { $0?.lowerBound }
+        XCTAssertEqual(steps.count, 5, String(press))
+        XCTAssertEqual(steps, steps.sorted())
     }
 
     func testTheElementsThatShowTheWordsOnlyInTheirTextAreTheCoresChoice() throws {
