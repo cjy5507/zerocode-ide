@@ -2813,6 +2813,13 @@ final class Provider {
                 if let record {
                     try self.requireOnTop(record, in: snapshot, background: true, at: point)
                     try self.requireClosedCommand("AXPress", on: record.element, role: record.role, app: snapshot.app.name, index: record.index)
+                    // What it says may have changed since the person was, or was not, asked about it.
+                    if let read = RequestContext.current.pressedWords {
+                        let now = pressWords(record.element, shown: faceLabel(record.element))
+                        do { try PressCertainty.requireWords(now, read: read, guards: RequestContext.current.guards) } catch { throw self.pressRefusal(.targetChanged) }
+                        // A yes is good for the whole click, whatever its first press changes.
+                        if RequestContext.current.guards == nil { RequestContext.current.pressedWords = nil }
+                    }
                     // The page may have been asked again for a while.
                     try self.requireBackgroundWindow(snapshot, at: point)
                 }
