@@ -142,6 +142,29 @@ pub(crate) fn stay_awake(pane: PaneFacts<'_>) -> Option<StayAwake> {
     }
 }
 
+/// `PROC_SETPC_NONE` of `libproc.h`: nothing is done to the program when the
+/// swap space runs out.
+#[cfg(target_os = "macos")]
+const PROC_SETPC_NONE: libc::c_int = 0;
+
+/// Keeps macOS from pausing the window when the swap space runs out. macOS
+/// marks every app of the Dock for that as its `NSApplication` is made, and a
+/// paused one stands still, its ledger and every pane with it, until the person
+/// lets it go in the "out of application memory" panel. The mark is set once,
+/// so this is called once, after the application is there.
+#[cfg(target_os = "macos")]
+pub(crate) fn never_pause() -> std::io::Result<()> {
+    unsafe extern "C" {
+        fn proc_setpcontrol(control: libc::c_int) -> libc::c_int;
+    }
+    // SAFETY: the call takes a number and changes only this process's own mark.
+    if unsafe { proc_setpcontrol(PROC_SETPC_NONE) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// The machine's physical memory in bytes, when the platform says.
 #[cfg(unix)]
 #[must_use]
@@ -266,6 +289,39 @@ mod tests {
             Some(StayAwake::Unknown),
             "a table that cannot tell helpers from commands cuts nothing"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_window_marked_to_be_paused_is_so_no_longer() {
+        unsafe extern "C" {
+            fn proc_setpcontrol(control: libc::c_int) -> libc::c_int;
+        }
+        const PROC_SETPC_SUSPEND: libc::c_int = 2;
+        const PROC_FLAG_PC_SUSP: u32 = 0x400;
+        const PROC_FLAG_PC_MASK: u32 = 0x600;
+        fn mark() -> u32 {
+            let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap();
+            // SAFETY: an all-zero `proc_bsdinfo` is a valid value of a plain C struct.
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            // SAFETY: the buffer is `size` bytes of the struct the flavour fills.
+            let filled = unsafe {
+                libc::proc_pidinfo(
+                    libc::getpid(),
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&raw mut info).cast(),
+                    size,
+                )
+            };
+            assert_eq!(filled, size);
+            info.pbi_flags & PROC_FLAG_PC_MASK
+        }
+        // SAFETY: the call takes a number and changes only this process's own mark.
+        assert_eq!(unsafe { proc_setpcontrol(PROC_SETPC_SUSPEND) }, 0);
+        assert_eq!(mark(), PROC_FLAG_PC_SUSP);
+        never_pause().expect("a program may take its own mark away");
+        assert_eq!(mark(), 0);
     }
 
     #[test]

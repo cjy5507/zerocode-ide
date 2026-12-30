@@ -4145,6 +4145,9 @@ fn main() -> ExitCode {
     };
     #[cfg(target_os = "macos")]
     {
+        if let Err(error) = low_memory::never_pause() {
+            eprintln!("zerocode-shell: macOS may pause this window when memory runs out: {error}");
+        }
         let handle = app.handle().clone();
         if let Err(error) = macos_quit::install(move || {
             handle.try_state::<AppState>().is_none() || cmd::appearance::quit_asks_first(&handle)
