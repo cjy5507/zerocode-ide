@@ -351,10 +351,9 @@ final class ReadingRefusalSourceTests: XCTestCase {
         XCTAssertEqual(found, found.sorted())
     }
 
-    /// t-122111 Q2: the window's name is read for the refusal's words alone —
-    /// the decision before it, that the control is on top at its centre, is
-    /// the one it always was. What an act of the control's own may do behind
-    /// an ordinary window is `CoveredPressTests`'.
+    /// t-122111 Q2: the window's name is read for the refusal's words alone, once
+    /// it is decided that the control is not on top at its centre. What an act of
+    /// the control's own may do behind an ordinary window is `CoveredPressTests`'.
     func testACoveredControlIsDecidedAsBeforeAndOnlyItsWordsNameTheWindow() throws {
         let source = try helperSource()
         let onTop = try body(of: "private func requireOnTop(_ record: ElementRecord, in snapshot: Snapshot, background: Bool = false, at requestedPoint: CGPoint? = nil, reach: MarkPin.Reach = .press, ownAct: Bool = false) throws {", in: source)
@@ -362,6 +361,12 @@ final class ReadingRefusalSourceTests: XCTestCase {
         let decided = try XCTUnwrap(onTop.range(of: "if MarkPin.onTop(hit: hit"))
         let worded = try XCTUnwrap(onTop.range(of: "ReadingRefusal.covered(index: record.index, by: covering, otherWindow: coveringWindow(hit, in: snapshot))"))
         XCTAssertLessThan(decided.lowerBound, worded.lowerBound)
+        // A page's first answer that calls it covered is asked for again before it is believed.
+        let again = try XCTUnwrap(onTop.range(of: "} else if showsAPage(snapshot), requestedPoint != nil || scrollAreaHiding(record, in: snapshot) == nil {\n            let later = try MarkPin.askedAgain(\n                hit, takes: { MarkPin.onTop(hit: $0,"))
+        let taken = try XCTUnwrap(onTop.range(of: "if later.takes { return }\n            hit = later.hit\n"))
+        XCTAssertLessThan(decided.lowerBound, again.lowerBound)
+        XCTAssertLessThan(again.lowerBound, taken.lowerBound)
+        XCTAssertLessThan(taken.lowerBound, worded.lowerBound)
         let owner = try body(of: "private func coveringWindow(_ hit: AXUIElement, in snapshot: Snapshot) -> ReadingRefusal.OtherWindow? {", in: source)
         XCTAssertTrue(owner.contains("owner == snapshot.app.pid"), String(owner))
         XCTAssertTrue(owner.contains("number != snapshot.windowId"), String(owner))
@@ -370,6 +375,36 @@ final class ReadingRefusalSourceTests: XCTestCase {
         XCTAssertTrue(owner.contains(linked), String(owner))
         let point = try body(of: "private func unreadablePoint(_ point: CGPoint?, in snapshot: Snapshot) -> ReadingRefusal.Unreadable {", in: source)
         XCTAssertTrue(point.contains(linked), String(point))
+    }
+
+    /// A press that goes to a place of a page goes to what stands there, and a page's
+    /// first answer about it may be another thing: it has looked before it is read,
+    /// once an act. A control's own press by its number waits for nothing.
+    func testAPlaceOfAPageIsAskedAboutBeforeItIsRead() throws {
+        let source = try helperSource()
+        let ahead = try body(of: "private func askAhead(_ point: CGPoint, in snapshot: Snapshot) throws {", in: source)
+        let steps = ["guard showsAPage(snapshot) else { return }", "_ = elementAtPoint(point, in: snapshot.app.pid)", "try OperatorHandHost.sleep(nanoseconds: MarkPin.lookedMs * 1_000_000)"].map { ahead.range(of: $0)?.lowerBound }
+        XCTAssertEqual(steps.compactMap { $0 }.count, steps.count, String(ahead))
+        XCTAssertEqual(steps.compactMap { $0 }, steps.compactMap { $0 }.sorted())
+        for road in [
+            "try askAhead(point, in: snapshot)\n                return try label(backgroundClickRecord(at: point, in: snapshot), in: snapshot, at: point)",
+            "if let requestedPoint, RequestContext.current.checkedPress == nil { try askAhead(requestedPoint, in: snapshot) }",
+            "if record != nil, requestedPoint == nil { try askAhead(point, in: snapshot) }\n            let shown = try travel(to: point, in: snapshot)\n            try Input.windowClick(",
+        ] { XCTAssertTrue(source.contains(road), road) }
+        let first = try XCTUnwrap(source.range(of: "try askAhead(requestedPoint, in: snapshot)")), chosen = try XCTUnwrap(source.range(of: "?? requestedPoint.flatMap { backgroundClickRecord(at: $0, in: snapshot) })"))
+        XCTAssertLessThan(first.lowerBound, chosen.lowerBound)
+        XCTAssertEqual(source.components(separatedBy: "askAhead(").count - 1, 4)
+    }
+
+    /// A control may be asked about for a while before it is said to be on top: that
+    /// its window is still behind the person is the last thing read before a button
+    /// goes down in it.
+    func testAWindowClickLooksLastWhetherItsWindowIsBehind() throws {
+        let press = try body(of: "try Input.windowClick(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot) {", in: try helperSource())
+        let window = "try self.requireBackgroundWindow(snapshot, at: point)"
+        XCTAssertEqual(press.components(separatedBy: window).count - 1, 2, String(press))
+        let last = try XCTUnwrap(press.range(of: window, options: .backwards)), onTop = try XCTUnwrap(press.range(of: "try self.requireOnTop("))
+        XCTAssertLessThan(onTop.lowerBound, last.lowerBound)
     }
 
     func testTheElementsThatShowTheWordsOnlyInTheirTextAreTheCoresChoice() throws {

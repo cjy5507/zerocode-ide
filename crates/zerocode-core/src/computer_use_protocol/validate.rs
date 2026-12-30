@@ -145,7 +145,7 @@ impl FocusFailure {
                 "keyboard input requires the target {app_name} window to be focused; retry with --restore-window or use set-value for editable elements"
             ),
             Self::TargetNotFocusedAfterRestore => format!(
-                "keyboard input requires the target {app_name} window to be focused; --restore-window was requested but the target is still not focused; bring it forward manually or check Accessibility permissions"
+                "keyboard input requires the target {app_name} window to be focused; the window was brought up and is still not focused; bring it forward manually or check Accessibility permissions"
             ),
         }
     }
@@ -239,7 +239,7 @@ pub fn secure_input_sentence(message: &str) -> Option<String> {
 }
 
 /// What a refusal for the person's pointer tells the model to do.
-const PERSON_POINTING_SENTENCE: &str = "the person is using the pointer, and this act needs it; nothing was done. Try again shortly, and work elsewhere meanwhile";
+const PERSON_POINTING_SENTENCE: &str = "the person is using the pointer, and this act needs it or the front of the screen; nothing was done. Try again shortly, and work elsewhere meanwhile";
 /// The helper's words for an act refused in the app the person has in front
 /// (`DesktopBorrow.refusalWords`): that act needed no pointer of theirs.
 const IN_THEIR_APP: &str = "with this act's app in front of them";
@@ -250,7 +250,7 @@ const IN_THEIR_APP: &str = "with this act's app in front of them";
 /// such press, and the sentence does not offer one. On 11-20 a
 /// model refused in the background turned to the pointer, which the person
 /// was using in another window, and was refused again (t-121372).
-const BACKGROUND_NEEDS_NO_POINTER: &str = ". A press on a control the app's own tree shows, sent to its background (--app with --window-id and --background), needs no pointer while that app is not the one in front of them: send it that way, or hand the step to them";
+const BACKGROUND_NEEDS_NO_POINTER: &str = ". A press on a control the app's own tree shows, sent to its background (--app with --window-id and --background), needs no pointer while that app is not the one in front of them: send a press that way, or hand the step to them";
 
 /// A helper's terse refusal as the model reads it: a password field's
 /// (`secure_input`), the person's pointer (`person_pointing`) and a line break
@@ -404,10 +404,12 @@ mod tests {
     fn a_refused_borrow_names_the_background_road_and_a_refusal_in_their_app_does_not() {
         let borrow = refusal_sentence(
             error_code::PERSON_POINTING,
-            "the person is using the mouse, and this act needs the keyboard or the pointer; nothing was done. Try again shortly",
+            "the person is using the mouse, and this act needs the keyboard, the pointer or the front of the screen; nothing was done. Try again shortly",
         )
         .expect("a sentence");
         assert!(borrow.starts_with(PERSON_POINTING_SENTENCE), "{borrow}");
+        // An app or a window that was to come up needed no pointer.
+        assert!(borrow.contains("or the front of the screen"), "{borrow}");
         assert!(
             borrow.contains(
                 "a control the app's own tree shows, sent to its background (--app with --window-id and --background), needs no pointer"
@@ -626,7 +628,7 @@ mod tests {
         assert!(
             FocusFailure::TargetNotFocusedAfterRestore
                 .message("Notes")
-                .contains("still not focused")
+                .contains("the window was brought up and is still not focused")
         );
     }
 }

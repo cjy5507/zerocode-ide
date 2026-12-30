@@ -777,6 +777,13 @@ final class Provider {
         "setValue", "performSecondaryAction",
     ]
 
+    /// The verbs that only bring an app or a window up: they post nothing, and
+    /// still take what the person has in front of them.
+    static func takesTheFront(method: String, params: [String: JSONValue]) -> Bool {
+        method == "activateApp"
+            || method == "windowAction" && params["action"]?.string == DesktopWindowAction.focus.rawValue
+    }
+
     /// The lane a request runs in: the app it names, so one app's slow answer
     /// holds up nobody else; a press borrowed for one app's window, that app's;
     /// whatever else names no app, the one desktop lane; and the reads that
@@ -871,7 +878,20 @@ final class Provider {
             // the agent borrow the pointer and the keyboard, so it does, and
             // gives them back when it is done.
             return try borrowingDesktop(method: method, params: foregroundParams(params))
+        } catch let error as ProviderError where !background && !RequestContext.current.sent
+            && Self.bringsItsWindowUp(method: method, params: params, refusal: error.code, guarded: hasGuardedKeyParams(params)) {
+            return try act(method: method, params: foregroundParams(params), scoped: false)
         }
+    }
+
+    /// Keys sent in front whose window is behind go once more with it brought up:
+    /// what the refusal tells an agent to ask for next. The whole act runs again,
+    /// so the window, the field and what is the person's to press are read anew.
+    /// Not a key held to the field it was read in, nor a window named by its place
+    /// in the list: bringing one up changes the places.
+    static func bringsItsWindowUp(method: String, params: [String: JSONValue], refusal: String, guarded: Bool) -> Bool {
+        refusal == "window_not_focused" && keyboardMethods.contains(method)
+            && params["restoreWindow"]?.bool != true && params["windowIndex"] == nil && !guarded
     }
 
     /// One hand (realtime v1 §5.4): an acting request holds its part of it from
@@ -884,6 +904,7 @@ final class Provider {
         return try OperatorHandHost.whileHeld(scoped: scoped) {
             try OperatorGuardHost.admit()
             guard shared else {
+                if Self.takesTheFront(method: method, params: params) { try DesktopBorrowHost.waitForThePerson() }
                 // What repaints from here on may be this act's doing (§7.1 eye).
                 ScreenEye.markAct()
                 defer { ScreenEye.finishAct() }
@@ -1405,6 +1426,8 @@ final class Provider {
 
     private func lookAfterAct(params: [String: JSONValue], afterAct: String?, before: Snapshot?, action: [String: Any]) throws -> Snapshot {
         var quiet = params
+        // The act is over: the look at what it did brings nothing to the front.
+        quiet["restoreWindow"] = nil
         if afterAct == AfterAct.changes { quiet["noScreenshot"] = .bool(true) }
         let after = try observe(params: quiet)
         guard afterAct == AfterAct.changes, let before, Self.changes(from: before, to: after).isEmpty,
@@ -1590,7 +1613,10 @@ final class Provider {
             if let windowId, DesktopWindows.ownerPid(windowId: windowId) != owner.pid {
                 throw ProviderError.coded("window_not_found", "the requested window cannot be verified for this app")
             }
-            try recoverWindow(app)
+            // An act goes to the window it names, so that one comes up: the app
+            // alone brings back the one it had last.
+            let named = acting ? windowId : nil
+            try recoverWindow(app, windowId: named, windowBounds: named.flatMap { DesktopWindows.bounds(windowId: $0, ownerPid: owner.pid) }, orItsOwn: true)
         }
         let namespace = snapshotNamespace(params)
         let shape = try LookShape(params)
@@ -2709,6 +2735,8 @@ final class Provider {
             let index = try optionalInteger(params, "elementIndex")
                 ?? (query.isEmpty ? nil : chosenIndex(query, in: snapshot, guardWords: confirmGuardWords(params["confirmGuard"])))
             let requestedPoint = try index == nil ? coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot) : nil
+            // Where the press was checked, its place was read a moment ago.
+            if let requestedPoint, RequestContext.current.checkedPress == nil { try askAhead(requestedPoint, in: snapshot) }
             // A web view offers a press some seconds after its tree is switched on,
             // and ignores a window event while it is not key: before that offer the
             // press would answer success and do nothing.
@@ -2778,12 +2806,15 @@ final class Provider {
             } else {
                 point = try coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot)
             }
+            if record != nil, requestedPoint == nil { try askAhead(point, in: snapshot) }
             let shown = try travel(to: point, in: snapshot)
             try Input.windowClick(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot) {
                 try self.requireBackgroundWindow(snapshot, at: point)
                 if let record {
                     try self.requireOnTop(record, in: snapshot, background: true, at: point)
                     try self.requireClosedCommand("AXPress", on: record.element, role: record.role, app: snapshot.app.name, index: record.index)
+                    // The page may have been asked again for a while.
+                    try self.requireBackgroundWindow(snapshot, at: point)
                 }
             }
             BackgroundPointerOverlay.pressed(shown, agent: RequestContext.current.agent)
@@ -2973,9 +3004,10 @@ final class Provider {
     /// The control can be pressed by its accessibility action: it is on top where
     /// it stands, or only scrolled out of its list with nothing over the list. A
     /// person would scroll to it; its own action needs no pointer, so it asks the
-    /// list to bring it into view and presses it either way. A control under a
-    /// dialog or a menu is refused, as it would be for a person; under an
-    /// ordinary window of its app it is where it was (`CoveredPress`).
+    /// list to bring it into view and presses it either way. A control that the
+    /// app's answer puts under a dialog or a menu is refused, as it would be for
+    /// a person; under an ordinary window of its app it is where it was
+    /// (`CoveredPress`).
     private func requireReachable(
         _ record: ElementRecord, in snapshot: Snapshot, at requestedPoint: CGPoint? = nil,
         beforeScroll: (() throws -> Void)? = nil
@@ -3096,6 +3128,14 @@ final class Provider {
         if ownAct, let own = topmostInItsWindow(at: point, in: snapshot) {
             if reaches(own, record.element) { return }
             hit = own
+        } else if showsAPage(snapshot), requestedPoint != nil || scrollAreaHiding(record, in: snapshot) == nil {
+            let later = try MarkPin.askedAgain(
+                hit, takes: { MarkPin.onTop(hit: $0, target: record.element, reach: reach, parent: { copyElement($0, kAXParentAttribute as String) }, same: { CFEqual($0, $1) }) },
+                ask: { elementAtPoint(point, in: background ? snapshot.app.pid : nil) },
+                wait: { try OperatorHandHost.sleep(nanoseconds: $0 * 1_000_000) }
+            )
+            if later.takes { return }
+            hit = later.hit
         }
         let covering = [stringAttribute(hit, kAXRoleAttribute as String), stringAttribute(hit, kAXTitleAttribute as String) ?? stringAttribute(hit, kAXDescriptionAttribute as String)]
             .compactMap { $0 }
@@ -3104,6 +3144,17 @@ final class Provider {
             "element_not_found",
             ReadingRefusal.covered(index: record.index, by: covering, otherWindow: coveringWindow(hit, in: snapshot))
         )
+    }
+
+    private func showsAPage(_ snapshot: Snapshot) -> Bool { snapshot.elements.values.contains { $0.role == "AXWebArea" } }
+
+    /// Has a page look at a place before it is read what stands there: its first
+    /// answer may be wrong (`MarkPin.askedAgain`), and a press that goes to the place
+    /// goes to whatever does. One the control takes itself reaches it all the same.
+    private func askAhead(_ point: CGPoint, in snapshot: Snapshot) throws {
+        guard showsAPage(snapshot) else { return }
+        _ = elementAtPoint(point, in: snapshot.app.pid)
+        try OperatorHandHost.sleep(nanoseconds: MarkPin.lookedMs * 1_000_000)
     }
 
     /// What stands at `point` in the look's own window, when ordinary windows
@@ -4235,6 +4286,7 @@ final class Provider {
         if params["background"]?.bool == true {
             return try backgroundKey(key, snapshot: snapshot, params: params)
         }
+        try refuseAPasteElsewhere(key, pid: snapshot.app.pid)
         let writes = KeyboardInputSafety.chordWrites(key)
         _ = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
@@ -4271,6 +4323,7 @@ final class Provider {
             }
             return try backgroundKey(key, snapshot: snapshot, params: params)
         }
+        try refuseAPasteElsewhere(key, pid: snapshot.app.pid)
         let writes = KeyboardInputSafety.chordWrites(key)
         _ = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
         if isSelectAllHotkey(key), let focused = focusedRecord(snapshot) {
@@ -4320,6 +4373,7 @@ final class Provider {
                 deadline: try optionalKeyboardDeadline(params)
             )
         }
+        try refuseAPasteElsewhere("cmd+v", pid: snapshot.app.pid)
         let wantProof = params["requestGuardedKeyProof"]?.bool == true
         let deadline = try optionalKeyboardDeadline(params)
         let config = keyboardGuardConfig(params)
@@ -4390,12 +4444,20 @@ final class Provider {
     private func gateDesktopChord(_ key: String) throws -> SecureInputState {
         let writes = KeyboardInputSafety.chordWrites(key)
         let focused = systemWideFocusedElement()
+        let receiver = focused.flatMap(pidAttribute) ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        try refuseAPasteElsewhere(key, pid: receiver)
         return try gateSecretEntry(
             writesText: writes == .character,
             pastes: writes == .clipboard,
             focused: [focused].compactMap { $0 },
-            receiver: focused.flatMap(pidAttribute) ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+            receiver: receiver
         )
+    }
+
+    /// No paste goes to another computer's screen (`RemoteScreen.pastes`).
+    private func refuseAPasteElsewhere(_ chord: String, pid: pid_t?) throws {
+        guard RemoteScreen.pastes(chord), typesOnAnotherComputer(pid) else { return }
+        throw ProviderError.coded("unsupported_capability", RemoteScreen.pasteWords)
     }
 
     /// Keys typed as synthetic input by the shared plan (`text_entry_plan`):
@@ -4431,6 +4493,10 @@ final class Provider {
         case let .failure(refusal):
             throw ProviderError.coded("invalid_argument", "\(refusal.rawValue): \(focusedAppName(focus))")
         }
+        // Another computer's screen takes keys: all of the text, or none of it.
+        let keys = background == nil && typesOnAnotherComputer(receiver ?? focus.flatMap(pidAttribute) ?? frontPidNow())
+            ? try RemoteScreen.strokes(text).mapError { ProviderError.coded("invalid_argument", $0.words) }.get()
+            : nil
         guard pieces.count <= 1 || config != nil else {
             throw ProviderError.coded("invalid_argument", "text that moves the focus is typed by the window's keyboard table, which this request does not carry")
         }
@@ -4468,6 +4534,8 @@ final class Provider {
                     }
                     _ = try self.gateSecretEntry(writesText: true, pastes: false, focused: [current], receiver: pid)
                 }
+            } else if let keys {
+                try Input.typeKeys(keys, pid: pid)
             } else {
                 try Input.typeText(piece, pid: pid)
             }
@@ -4572,7 +4640,7 @@ final class Provider {
     }
 
     private func backgroundTargetInUse() -> ProviderError {
-        .coded("requires_foreground", "background input pauses while the person is using the target app or the foreground app is unknown")
+        .coded("requires_foreground", BackgroundInput.inFrontWords)
     }
 
     /// Whether a background act's app is the one the person has in front, read
@@ -4582,7 +4650,7 @@ final class Provider {
         switch BackgroundInput.admission(target: snapshot.app.pid, foreground: frontPidNow()) {
         case .behind: return false
         case .inFront: return true
-        case nil: throw backgroundTargetInUse()
+        case nil: throw ProviderError.coded("requires_foreground", BackgroundInput.unknownFrontWords)
         }
     }
 
@@ -4656,10 +4724,14 @@ final class Provider {
 
     private func backgroundTypeText(_ text: String, snapshot: Snapshot, config: KeyboardGuardConfig?, pasting: Bool = false, requestProof: Bool = false, deadline: SetValueDeadline? = nil, guardWords: [String: [String]]? = nil) throws -> [String: Any] {
         try requireBackgroundWindow(snapshot)
+        guard !typesOnAnotherComputer(snapshot.app.pid) else {
+            throw ProviderError.coded("requires_foreground", RemoteScreen.behindWords)
+        }
         let focus = backgroundFocusedElement(snapshot)
         try requireBackgroundFocus(focus, in: snapshot)
-        guard let focus, MarkPin.textEntryRoles.contains(rawStringAttribute(focus, kAXRoleAttribute as String) ?? "") else {
-            throw ProviderError.coded("focus_changed", "background text requires a readable text field in its target window")
+        let role = focus.flatMap { rawStringAttribute($0, kAXRoleAttribute as String) }
+        guard let focus, let role, MarkPin.textEntryRoles.contains(role) else {
+            throw ProviderError.coded("focus_changed", "text goes behind the person only into a text field, and that window's keyboard is on \(role ?? "nothing it names"): nothing was typed. Click the field first, or give it its text with set-value; an app that draws its own field takes text only in front (--foreground)")
         }
         try requireBackgroundField(focus, in: snapshot)
         if pasting || isMultiLineText(focus) || !KeyboardInputSafety.movesTheFocus(text), isSettable(focus, kAXValueAttribute as String) {
@@ -4740,6 +4812,9 @@ final class Provider {
             throw ProviderError.coded("requires_foreground", BackgroundInput.clipboardWords)
         }
         try requireBackgroundWindow(snapshot)
+        guard !RemoteScreen.holdsAModifier(key) || !typesOnAnotherComputer(snapshot.app.pid) else {
+            throw ProviderError.coded("requires_foreground", RemoteScreen.behindWords)
+        }
         let isGuardedKey = hasGuardedKeyParams(params)
         let writes = KeyboardInputSafety.chordWrites(key)
         var state = SecureInputState.now()
@@ -5764,7 +5839,7 @@ private func requireTargetWindowFocused(_ snapshot: Snapshot, restoreWindowReque
     case .targetNotFocused:
         throw ProviderError.coded("window_not_focused", "keyboard input requires the target \(snapshot.app.name) window to be focused; retry with --restore-window or use set-value for editable elements")
     case .targetNotFocusedAfterRestore:
-        throw ProviderError.coded("window_not_focused", "keyboard input requires the target \(snapshot.app.name) window to be focused; --restore-window was requested but the target is still not focused; bring it forward manually or check Accessibility permissions")
+        throw ProviderError.coded("window_not_focused", "keyboard input requires the target \(snapshot.app.name) window to be focused; the window was brought up and is still not focused; bring it forward manually or check Accessibility permissions")
     }
 }
 
@@ -5824,10 +5899,13 @@ private func matchingWindow(appElement: AXUIElement, capture: WindowCapture, foc
     return called.count == 1 ? called[0] : focused
 }
 
+/// `orItsOwn`: a sheet or a panel of the window that has the keyboard keeps it. Keys
+/// may go there; a click into the window needs the window itself.
 private func recoverWindow(
     _ app: AppDescriptor,
     windowId: CGWindowID? = nil,
-    windowBounds: CGRect? = nil
+    windowBounds: CGRect? = nil,
+    orItsOwn: Bool = false
 ) throws {
     // Use the same fresh focus proof as synthetic delivery. Some apps omit
     // AXWindowNumber; the existing fallback accepts only a unique exact-frame
@@ -5878,10 +5956,15 @@ private func recoverWindow(
         let exactWindow = windowId.flatMap { targetId in
             windows().first { windowNumber($0) == targetId } ?? windows().first { WindowServerNumber.of($0) == targetId }
         }
-        targetWindow = exactWindow ?? windowBounds.flatMap { targetBounds in
+        let named = exactWindow ?? windowBounds.flatMap { targetBounds in
             windows().first { window in
                 absoluteFrame(window).map { windowFramesMatch($0, targetBounds) } == true
             }
+        }
+        if orItsOwn, let focusedWindow, let named, belongs(focusedWindow, to: named) {
+            targetWindow = focusedWindow
+        } else {
+            targetWindow = named
         }
     }
     if let window = targetWindow ?? focusedWindow ?? windows().first {
@@ -5902,6 +5985,14 @@ private func frontPidNow() -> pid_t? {
         live: { copyElement(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as String).flatMap(pidAttribute) },
         workspace: { NSWorkspace.shared.frontmostApplication?.processIdentifier }
     )
+}
+
+/// Whether this app's keys go to another computer now (`RemoteScreen`).
+private func typesOnAnotherComputer(_ pid: pid_t?) -> Bool {
+    guard let pid else { return false }
+    return RemoteScreen.takesTheKeys(of: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) {
+        appFocusedElement(pid).map { (rawStringAttribute($0, kAXRoleAttribute as String), isSettable($0, kAXValueAttribute as String)) }
+    }
 }
 
 /// Whether `pid` came to the front within `timeout`, looking as often as it is cheap to.
@@ -7624,6 +7715,36 @@ private enum Input {
             // go of it at once.
             try OperatorHandHost.post(HandEvent(.unicode(stroke, down: true), route: route))
             try OperatorHandHost.post(HandEvent(.unicode(stroke, down: false), route: route))
+        }
+    }
+
+    /// Text as keys (`RemoteScreen`), a person's typing gap apart. That takes long
+    /// enough to meet the person, and what is left would land in whatever they turn
+    /// to: each key asks first (`RemoteScreen.keepsTyping`). Of their own keys only
+    /// a held modifier can be told from ours, a gap apart. Nor does it go on in
+    /// another window of the app's, where a space may press a dialog's button.
+    static func typeKeys(_ strokes: [KeyChordStroke], pid: pid_t) throws {
+        let route = keyRoute(pid: pid)
+        let app = pid > 0 ? pid : frontPidNow()
+        func window() -> AXUIElement? {
+            app.flatMap { copyElement(AXUIElementCreateApplication($0), kAXFocusedWindowAttribute as String) }
+        }
+        try RequestContext.current.askThePersonIfFirst()
+        let first = window()
+        for (typed, stroke) in strokes.enumerated() {
+            if typed > 0 { try OperatorHandHost.sleep(nanoseconds: MirroredPhoneHand.keyGapNanoseconds) }
+            guard RemoteScreen.keepsTyping(
+                into: app, front: frontPidNow(),
+                busy: DesktopBorrow.busy(DesktopBorrowHost.reading()), held: CGEventSource.flagsState(.hidSystemState)
+            ), window() == first else {
+                throw ProviderError.coded("focus_changed", "typed \(typed) of \(strokes.count): another window or app came to the front, or the person took the pointer or a shortcut key, and the rest was not typed. Look before going on")
+            }
+            let ups = stroke.ups(route: route)
+            defer {
+                for modifier in ups.dropFirst() { try? OperatorHandHost.post(modifier) }
+            }
+            for press in stroke.downs(route: route) { try OperatorHandHost.post(press) }
+            try OperatorHandHost.post(ups[0])
         }
     }
 
@@ -10258,7 +10379,18 @@ struct CGEventHandPoster: HandPoster {
         return SmoothPointerPath.Point(x: location.x, y: location.y)
     }
 
-    private func make(_ event: HandEvent) throws -> CGEvent {
+    /// The flags with which of a modifier's two keys is held, as a keyboard sends
+    /// them: the left one, whose code goes down. A remote desktop client drops a
+    /// modifier that does not say (Deskflow 3b05a82ffc).
+    private static func asAKeyboardSays(_ flags: CGEventFlags) -> CGEventFlags {
+        let left: [(CGEventFlags, Int32)] = [
+            (.maskShift, NX_DEVICELSHIFTKEYMASK), (.maskControl, NX_DEVICELCTLKEYMASK),
+            (.maskAlternate, NX_DEVICELALTKEYMASK), (.maskCommand, NX_DEVICELCMDKEYMASK),
+        ]
+        return left.reduce(flags) { $1.0.isSubset(of: flags) ? $0.union(CGEventFlags(rawValue: UInt64($1.1))) : $0 }
+    }
+
+    func make(_ event: HandEvent) throws -> CGEvent {
         var source: CGEventSource?
         if event.source == .session {
             guard let session = CGEventSource(stateID: .combinedSessionState) else {
@@ -10267,7 +10399,7 @@ struct CGEventHandPoster: HandPoster {
             source = session
         }
         let point = CGPoint(x: event.x, y: event.y)
-        let flags = CGEventFlags(rawValue: event.flags)
+        let flags = Self.asAKeyboardSays(CGEventFlags(rawValue: event.flags))
         switch event.kind {
         case .pointerMove:
             return try mouse(.mouseMoved, source, point, .left, flags, clickState: 0)
@@ -10288,6 +10420,9 @@ struct CGEventHandPoster: HandPoster {
                 throw ProviderError.coded("accessibility_error", "failed to create key event")
             }
             made.flags = flags
+            if let units = event.letter.map({ Array($0.utf16) }) {
+                made.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            }
             return made
         case let .unicode(text, down):
             guard let made = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down) else {
@@ -10680,11 +10815,15 @@ private enum DesktopWindows {
         guard ownerPid(windowId: windowId) == pid, pidAttribute(element) == pid else {
             throw ProviderError.coded("window_stale", "the window changed owners. Look again before acting")
         }
+        var inFront: Bool?
         switch action {
         case .focus:
             frontEpoch.advance()
             NSRunningApplication(processIdentifier: pid)?.activate(options: [])
             try perform(element, kAXRaiseAction as String)
+            // Keys that name no app may come next, and go to whatever is in front.
+            inFront = raiseSettled(pid, timeout: DesktopApps.settleTimeoutSeconds)
+            if inFront == true { DesktopBorrowHost.namedTheFront(agent: RequestContext.current.agent) }
         case .move:
             var point = CGPoint(x: try requiredNumber(params, "x"), y: try requiredNumber(params, "y"))
             guard let value = AXValueCreate(.cgPoint, &point) else { throw ProviderError.coded("accessibility_error", "no point value") }
@@ -10701,13 +10840,15 @@ private enum DesktopWindows {
             try press(element, kAXCloseButtonAttribute as String)
         }
         let frame = absoluteFrame(element)
-        return [
+        var answer: [String: Any] = [
             "windowId": Int(windowId),
             // Whose window it is: what the act's evidence holds the number to.
             "pid": Int(pid),
             "action": action.rawValue,
             "frame": frame.map { ["x": $0.minX, "y": $0.minY, "width": $0.width, "height": $0.height] } ?? NSNull(),
         ]
+        answer["active"] = inFront
+        return answer
     }
 
     private static func perform(_ element: AXUIElement, _ action: String) throws {
@@ -11704,6 +11845,7 @@ extension Provider {
             // on "Place order" is the person's last step too.
             let point = try coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot)
             if params["background"]?.bool == true {
+                try askAhead(point, in: snapshot)
                 return try label(backgroundClickRecord(at: point, in: snapshot), in: snapshot, at: point)
             }
             return pointed(point, in: snapshot)

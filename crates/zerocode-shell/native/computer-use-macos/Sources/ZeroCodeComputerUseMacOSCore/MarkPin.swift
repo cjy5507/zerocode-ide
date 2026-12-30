@@ -55,6 +55,31 @@ public enum MarkPin {
             || reaches(target, hit, within: hitDepth, parent: parent, same: same)
     }
 
+    /// What stands at a place whose app first called the control there covered, and
+    /// whether it takes the press after all. Chromium answers at once by what it found
+    /// there for the question before, or by frames alone, and looks only then
+    /// (`CachingAsyncHitTest`): of 646 controls on 15 public pages 67 were covered by
+    /// the first answer, and 17 of those still by one 16 ms later (Chrome 159,
+    /// 2026-12-30). A busy page looks later still. An app that stops answering is
+    /// asked no more.
+    public static func askedAgain<Node>(
+        _ first: Node, takes: (Node) -> Bool, ask: () -> Node?, wait: (UInt64) throws -> Void
+    ) rethrows -> (hit: Node, takes: Bool) {
+        var hit = first
+        for pause in pausesMs {
+            try wait(pause)
+            guard let next = ask() else { break }
+            hit = next
+            if takes(hit) { return (hit, true) }
+        }
+        return (hit, false)
+    }
+
+    /// How long a page takes to look at a place it was asked about.
+    public static let lookedMs: UInt64 = 16
+    /// How long after each answer the next question comes.
+    static let pausesMs: [UInt64] = [lookedMs, 16, 32, 64]
+
     /// A frame cut by a clip; a frame cut off whole keeps its corner and no
     /// size (the core's `render::clipped`).
     public static func clipped(_ frame: CGRect, by clip: CGRect?) -> CGRect {

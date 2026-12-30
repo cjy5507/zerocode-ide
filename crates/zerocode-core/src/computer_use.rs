@@ -2134,7 +2134,7 @@ pub fn walked_result_unfinished(method: ComputerMethod, result: &Value) -> Optio
         ComputerMethod::Quit if says("terminated", false) => {
             Some("the app did not quit — a sheet may be asking the person".into())
         }
-        ComputerMethod::Activate if says("active", false) => {
+        ComputerMethod::Activate | ComputerMethod::WindowFocus if says("active", false) => {
             Some("the app did not come to the front".into())
         }
         ComputerMethod::TypeText => {
@@ -11240,6 +11240,8 @@ mod tests {
             ("launch", json!({ "ready": false }), true),
             ("quit", json!({ "terminated": false }), true),
             ("activate", json!({ "active": true }), false),
+            ("window-focus", json!({ "active": true }), false),
+            ("window-focus", json!({ "active": false }), true),
             ("mouse-click", json!({}), false),
         ] {
             let method = verb_method(verb).unwrap();
