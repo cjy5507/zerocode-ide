@@ -145,6 +145,26 @@ impl Drop for Var<'_> {
     }
 }
 
+/// Claude signed in with a made-up key at `base_url`, and none of the machine's
+/// own logins: a pane of the window names the folder of its Claude account, and
+/// that login would be read, renewed and sent.
+pub(crate) fn signed_in_with_a_key<'held>(
+    env: &'held std::sync::MutexGuard<'held, ()>,
+    home: &ConfigHome<'held>,
+    base_url: &str,
+) -> Vec<Var<'held>> {
+    vec![
+        Var::set(env, "HOME", home.path()),
+        Var::set(env, core_types::paths::ZO_HOME_ENV, home.path()),
+        Var::set(env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
+        Var::set(env, api::managed_account::CLAUDE_CONFIG_DIR_ENV, home.path()),
+        Var::unset(env, api::managed_account::CLAUDE_SECURE_STORAGE_DIR_ENV),
+        Var::set(env, "ANTHROPIC_API_KEY", "test-key"),
+        Var::unset(env, "ANTHROPIC_AUTH_TOKEN"),
+        Var::set(env, "ANTHROPIC_BASE_URL", base_url),
+    ]
+}
+
 /// The person's own providers as the test found them, put back on drop. They
 /// are the process's, so the [`env_lock`] guard it is given is held for as
 /// long as it lives.

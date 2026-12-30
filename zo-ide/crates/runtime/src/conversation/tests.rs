@@ -16132,6 +16132,118 @@ fn a_stopped_turn_begins_no_further_call_of_its_answer() {
     }
 }
 
+/// Answers a request with these calls, in this order.
+struct Asks(Vec<&'static str>);
+
+impl ApiClient for Asks {
+    fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+        let mut answer: Vec<AssistantEvent> = Vec::new();
+        for (i, name) in self.0.iter().enumerate() {
+            answer.push(AssistantEvent::ToolUse {
+                id: format!("call-{i}"),
+                name: (*name).to_string(),
+                input: format!(r#"{{"path":"f{i}.rs"}}"#),
+            });
+        }
+        answer.push(AssistantEvent::MessageStop);
+        Ok(answer)
+    }
+}
+
+/// A turn that is stopped between two calls takes nothing more of what waits
+/// for it: the words a person typed while the first call ran and a notice for
+/// the model stay where they wait. The screen takes both from there. A
+/// headless run has nobody who does, so the conversation it leaves behind does
+/// not hold the notice.
+#[test]
+fn what_waits_for_a_turn_stopped_between_two_calls_stays_where_it_waits() {
+    let stop = crate::hooks::HookAbortSignal::new();
+    let steering: super::SteeringQueue = Arc::new(Mutex::new(Vec::new()));
+    let inbox_slot = Arc::new(Mutex::new(None));
+    let mut typed_into = a_tool_the_person_types_into(Arc::clone(&steering), Arc::clone(&inbox_slot));
+    let raised = stop.clone();
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        Asks(vec!["wait", "wait"]),
+        StaticToolExecutor::new().register("wait", move |input| {
+            raised.abort();
+            typed_into.execute("wait", input)
+        }),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    )
+    .with_steering_queue(Arc::clone(&steering))
+    .with_hook_abort_signal(stop);
+    let inbox = runtime.agent_notification_inbox();
+    *inbox_slot.lock().expect("inbox slot") = Some(Arc::clone(&inbox));
+
+    run_streaming_test_turn(&mut runtime, "go").expect_err("the turn was stopped");
+
+    let told = |words| where_the_words_are(runtime.session(), words);
+    assert_eq!((told(MID_TURN_STEER), told(MID_TURN_NOTICE)), (vec![], vec![]), "the messages that hold them");
+    assert_eq!(*steering.lock().expect("steering queue"), [MID_TURN_STEER]);
+    let notices: Vec<String> = inbox.lock().expect("inbox").iter().map(|notice| notice.text.clone()).collect();
+    assert_eq!(notices, [MID_TURN_NOTICE]);
+}
+
+/// A turn that is stopped behind a call of an answer begins no other call of
+/// it: not the next one, and no wave of reads. What has run keeps its result,
+/// each call of a wave that ran too. Nothing cancelled a tool here, only the
+/// turn's stop was raised.
+#[test]
+fn a_stop_behind_a_call_is_heard_before_the_next_one_begins() {
+    for (calls, at_once) in [
+        (vec!["deploy", "deploy"], 1),
+        (vec!["deploy", "read_file", "read_file"], 1),
+        (vec!["read_file", "read_file"], 2),
+    ] {
+        for dispatched in [false, true] {
+            let begun = if dispatched { at_once } else { 1 };
+            let case = format!("{calls:?}, dispatched: {dispatched}");
+            let stop = crate::hooks::HookAbortSignal::new();
+            let ran = Arc::new(AtomicUsize::new(0));
+            let run = {
+                let (stop, ran) = (stop.clone(), Arc::clone(&ran));
+                move || {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    stop.abort();
+                    Ok::<_, ToolError>("done".to_string())
+                }
+            };
+            let (deploy, read) = (run.clone(), run.clone());
+            let mut runtime = ConversationRuntime::new(
+                Session::new(),
+                Asks(calls.clone()),
+                StaticToolExecutor::new()
+                    .register("deploy", move |_| deploy())
+                    .register("read_file", move |_| read()),
+                PermissionPolicy::new(PermissionMode::DangerFullAccess),
+                vec!["system".to_string()],
+            )
+            .with_hook_abort_signal(stop);
+            if dispatched {
+                runtime.set_concurrent_dispatch(Arc::new(move |_, _| run()));
+            }
+
+            let error = run_streaming_test_turn(&mut runtime, "ship it").expect_err("the turn was stopped");
+
+            assert!(matches!(error, super::StreamingTurnError::Cancelled), "{case}: {error}");
+            assert_eq!(ran.load(Ordering::SeqCst), begun, "{case}");
+            let results: Vec<&str> = runtime
+                .session()
+                .messages
+                .iter()
+                .flat_map(|message| &message.blocks)
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult { output, .. } => Some(output.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(results, vec!["done"; begun], "{case}");
+        }
+    }
+}
+
 #[test]
 fn run_turn_preserves_work_when_max_tool_calls_is_exceeded() {
     // The tool-call budget stops the turn before the over-budget batch is

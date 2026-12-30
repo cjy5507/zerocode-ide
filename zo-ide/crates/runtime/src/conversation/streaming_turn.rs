@@ -3148,6 +3148,17 @@ where
             let batch_results_from = tool_results.len();
             let skill_effort = self.skill_effort_step();
             for (idx, p) in prepared.iter().enumerate() {
+                // What has not run yet begins only in a turn nobody has
+                // stopped. A stop that falls behind a call, into a hook of the
+                // person's or between two calls, cancels no tool.
+                if matches!(p.permission_outcome, PermissionOutcome::Allow) && !precomputed.contains_key(&idx) {
+                    if let Some(cancelled) = self.cancel_streaming_turn_if_aborted(
+                        iterations,
+                        "turn cancelled before a tool call",
+                    ) {
+                        return Err(cancelled);
+                    }
+                }
                 if waves.peek().is_some_and(|wave| wave[0] == idx) {
                     let wave = waves.next().unwrap_or_default();
                     if let Some(dispatch) = self.result_dispatch() {

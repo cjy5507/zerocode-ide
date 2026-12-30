@@ -3407,13 +3407,8 @@ fn a_stopped_turn_is_not_held_by_the_helpers_it_waits_for() {
     let home = crate::tests::ConfigHome::empty(&env);
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
     let base_url = format!("http://{}", silent.local_addr().expect("its address"));
+    let _login = crate::tests::signed_in_with_a_key(&env, &home, &base_url);
     let _isolated = [
-        Var::set(&env, "HOME", home.path()),
-        Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
-        Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
-        Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
-        Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
-        Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
         Var::set(&env, runtime::subagent_panes::MODE_ENV, "inline"),
     ];
     let fan_out = |slots: usize| {
@@ -3501,13 +3496,8 @@ fn a_background_agent_call_waits_where_no_host_brings_its_result_back() {
     let home = crate::tests::ConfigHome::empty(&env);
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
     let base_url = format!("http://{}", silent.local_addr().expect("its address"));
+    let _login = crate::tests::signed_in_with_a_key(&env, &home, &base_url);
     let _isolated = [
-        Var::set(&env, "HOME", home.path()),
-        Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
-        Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
-        Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
-        Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
-        Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
         Var::set(&env, runtime::subagent_panes::MODE_ENV, "inline"),
         Var::set(&env, "ZO_AGENT_STORE", home.path().join("agents")),
     ];
@@ -3557,13 +3547,8 @@ fn a_model_the_person_named_runs_a_fan_out_and_a_workflow() {
     let home = crate::tests::ConfigHome::empty(&env);
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
     let base_url = format!("http://{}", silent.local_addr().expect("its address"));
+    let _login = crate::tests::signed_in_with_a_key(&env, &home, &base_url);
     let _isolated = [
-        Var::set(&env, "HOME", home.path()),
-        Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
-        Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
-        Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
-        Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
-        Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
         Var::set(&env, runtime::subagent_panes::MODE_ENV, "inline"),
         Var::set(&env, "ZO_WORKFLOW_STORE", home.path().join("workflows")),
         Var::unset(&env, super::agent_tools::AGENT_MODEL_ENV),
@@ -3627,13 +3612,8 @@ fn every_road_to_a_helper_hands_on_what_the_session_does() {
     let home = crate::tests::ConfigHome::empty(&env);
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
     let base_url = format!("http://{}", silent.local_addr().expect("its address"));
+    let _login = crate::tests::signed_in_with_a_key(&env, &home, &base_url);
     let _isolated = [
-        Var::set(&env, "HOME", home.path()),
-        Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
-        Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
-        Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
-        Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
-        Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
         Var::set(&env, runtime::subagent_panes::MODE_ENV, "inline"),
         Var::set(&env, "ZO_WORKFLOW_STORE", home.path().join("workflows")),
     ];
@@ -3687,13 +3667,8 @@ fn a_helper_the_person_writes_to_goes_on_under_the_persons_hooks() {
     let home = crate::tests::ConfigHome::empty(&env);
     let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
     let base_url = format!("http://{}", silent.local_addr().expect("its address"));
+    let _login = crate::tests::signed_in_with_a_key(&env, &home, &base_url);
     let _isolated = [
-        Var::set(&env, "HOME", home.path()),
-        Var::set(&env, core_types::paths::ZO_HOME_ENV, home.path()),
-        Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
-        Var::set(&env, "ANTHROPIC_API_KEY", "test-key"),
-        Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
-        Var::set(&env, "ANTHROPIC_BASE_URL", base_url),
         Var::set(&env, runtime::subagent_panes::MODE_ENV, "inline"),
     ];
     let store = home.path().join("agents");
