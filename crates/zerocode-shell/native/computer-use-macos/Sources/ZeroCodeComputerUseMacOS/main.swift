@@ -2735,6 +2735,8 @@ final class Provider {
             let index = try optionalInteger(params, "elementIndex")
                 ?? (query.isEmpty ? nil : chosenIndex(query, in: snapshot, guardWords: confirmGuardWords(params["confirmGuard"])))
             let requestedPoint = try index == nil ? coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot) : nil
+            // Where the press was checked, its place was read a moment ago.
+            if let requestedPoint, RequestContext.current.checkedPress == nil { try askAhead(requestedPoint, in: snapshot) }
             // A web view offers a press some seconds after its tree is switched on,
             // and ignores a window event while it is not key: before that offer the
             // press would answer success and do nothing.
@@ -2804,12 +2806,15 @@ final class Provider {
             } else {
                 point = try coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot)
             }
+            if record != nil, requestedPoint == nil { try askAhead(point, in: snapshot) }
             let shown = try travel(to: point, in: snapshot)
             try Input.windowClick(at: point, button: button, count: count, modifiers: modifiers, snapshot: snapshot) {
                 try self.requireBackgroundWindow(snapshot, at: point)
                 if let record {
                     try self.requireOnTop(record, in: snapshot, background: true, at: point)
                     try self.requireClosedCommand("AXPress", on: record.element, role: record.role, app: snapshot.app.name, index: record.index)
+                    // The page may have been asked again for a while.
+                    try self.requireBackgroundWindow(snapshot, at: point)
                 }
             }
             BackgroundPointerOverlay.pressed(shown, agent: RequestContext.current.agent)
@@ -2999,9 +3004,10 @@ final class Provider {
     /// The control can be pressed by its accessibility action: it is on top where
     /// it stands, or only scrolled out of its list with nothing over the list. A
     /// person would scroll to it; its own action needs no pointer, so it asks the
-    /// list to bring it into view and presses it either way. A control under a
-    /// dialog or a menu is refused, as it would be for a person; under an
-    /// ordinary window of its app it is where it was (`CoveredPress`).
+    /// list to bring it into view and presses it either way. A control that the
+    /// app's answer puts under a dialog or a menu is refused, as it would be for
+    /// a person; under an ordinary window of its app it is where it was
+    /// (`CoveredPress`).
     private func requireReachable(
         _ record: ElementRecord, in snapshot: Snapshot, at requestedPoint: CGPoint? = nil,
         beforeScroll: (() throws -> Void)? = nil
@@ -3122,6 +3128,14 @@ final class Provider {
         if ownAct, let own = topmostInItsWindow(at: point, in: snapshot) {
             if reaches(own, record.element) { return }
             hit = own
+        } else if showsAPage(snapshot), requestedPoint != nil || scrollAreaHiding(record, in: snapshot) == nil {
+            let later = try MarkPin.askedAgain(
+                hit, takes: { MarkPin.onTop(hit: $0, target: record.element, reach: reach, parent: { copyElement($0, kAXParentAttribute as String) }, same: { CFEqual($0, $1) }) },
+                ask: { elementAtPoint(point, in: background ? snapshot.app.pid : nil) },
+                wait: { try OperatorHandHost.sleep(nanoseconds: $0 * 1_000_000) }
+            )
+            if later.takes { return }
+            hit = later.hit
         }
         let covering = [stringAttribute(hit, kAXRoleAttribute as String), stringAttribute(hit, kAXTitleAttribute as String) ?? stringAttribute(hit, kAXDescriptionAttribute as String)]
             .compactMap { $0 }
@@ -3130,6 +3144,17 @@ final class Provider {
             "element_not_found",
             ReadingRefusal.covered(index: record.index, by: covering, otherWindow: coveringWindow(hit, in: snapshot))
         )
+    }
+
+    private func showsAPage(_ snapshot: Snapshot) -> Bool { snapshot.elements.values.contains { $0.role == "AXWebArea" } }
+
+    /// Has a page look at a place before it is read what stands there: its first
+    /// answer may be wrong (`MarkPin.askedAgain`), and a press that goes to the place
+    /// goes to whatever does. One the control takes itself reaches it all the same.
+    private func askAhead(_ point: CGPoint, in snapshot: Snapshot) throws {
+        guard showsAPage(snapshot) else { return }
+        _ = elementAtPoint(point, in: snapshot.app.pid)
+        try OperatorHandHost.sleep(nanoseconds: MarkPin.lookedMs * 1_000_000)
     }
 
     /// What stands at `point` in the look's own window, when ordinary windows
@@ -11820,6 +11845,7 @@ extension Provider {
             // on "Place order" is the person's last step too.
             let point = try coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot)
             if params["background"]?.bool == true {
+                try askAhead(point, in: snapshot)
                 return try label(backgroundClickRecord(at: point, in: snapshot), in: snapshot, at: point)
             }
             return pointed(point, in: snapshot)

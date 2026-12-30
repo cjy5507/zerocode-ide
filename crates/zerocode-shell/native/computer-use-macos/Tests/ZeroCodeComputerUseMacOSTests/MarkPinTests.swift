@@ -49,6 +49,27 @@ final class MarkPinTests: XCTestCase {
         XCTAssertFalse(holds(signature, rowName, inbox, nil))
     }
 
+    /// A browser names what it knew of a place, or the last box over it, and looks
+    /// only then: what it says is covered is asked about again before it is refused.
+    func testAControlThatTheFirstAnswerCallsCoveredIsAskedAboutAgain() throws {
+        struct Stopped: Error {}
+        // How long after the first question the app says what is there, whether it is the
+        // control, and how long that may take in all.
+        for (looksMs, there, waited) in [(5, "Save", 16), (16, "Save", 16), (40, "Save", 64), (100, "Save", 128), (nil, "Save", 128), (5, "Dialog", 128)] as [(UInt64?, String, UInt64)] {
+            var nowMs: UInt64 = 0
+            let told = { looksMs.map { nowMs >= $0 } == true ? there : "Overlay" }
+            let later = try MarkPin.askedAgain(told(), takes: { $0 == "Save" }, ask: { told() }, wait: { nowMs += $0 })
+            XCTAssertEqual(later.hit, told(), "\(String(describing: looksMs)) \(there)")
+            XCTAssertEqual(later.takes, told() == "Save", "\(String(describing: looksMs)) \(there)")
+            XCTAssertEqual(nowMs, waited, "\(String(describing: looksMs)) \(there)")
+        }
+        // An app that does not answer again leaves the answer it gave, and a stop ends the waiting.
+        let silent = MarkPin.askedAgain("Overlay", takes: { $0 == "Save" }, ask: { nil }, wait: { _ in })
+        XCTAssertEqual(silent.hit, "Overlay")
+        XCTAssertFalse(silent.takes)
+        XCTAssertThrowsError(try MarkPin.askedAgain("Overlay", takes: { $0 == "Save" }, ask: { "Save" }, wait: { _ in throw Stopped() }))
+    }
+
     func testNoWordsAndNoContextAreTheEmptyWord() {
         XCTAssertTrue(MarkPin.holds(
             expectedSignature: signature, expectedName: "", expectedContext: "", expectedFrame: frame,
