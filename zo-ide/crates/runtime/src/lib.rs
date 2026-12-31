@@ -84,12 +84,11 @@ pub mod trust_resolver;
 pub mod verified_state;
 
 // Re-export modules from core-types so that `crate::json`, `crate::session`,
-// `crate::usage`, `crate::lane_events`, and `crate::sse` still resolve for
-// internal consumers within this crate.
+// `crate::usage`, and `crate::lane_events` still resolve for internal
+// consumers within this crate.
 pub use core_types::json;
 pub use core_types::lane_events;
 pub use core_types::session;
-pub use core_types::sse;
 pub use core_types::usage;
 
 pub use bash::{
@@ -207,10 +206,10 @@ pub use picture_budget::{
     PictureBudget, PictureShedPlan, KEEP_NEWEST_PICTURES, SHED_START_PERCENT, SHED_STEP_PERCENT,
 };
 pub use core_types::{
-    ContentBlock, ConversationMessage, IncrementalSseParser, JsonError, JsonValue,
+    ContentBlock, ConversationMessage, JsonError, JsonValue,
     LaneEvent, LaneEventName, LaneEventStatus, LaneFailureClass, MemoryEntry,
     MemoryHit, MemoryRetriever, MessageRole, OutputTokensDetails, Session,
-    SessionCompaction, SessionError, SessionFork, SseEvent, TokenUsage, UsageTracker,
+    SessionCompaction, SessionError, SessionFork, TokenUsage, UsageTracker,
 };
 pub use file_ops::{
     edit_file, glob_search, grep_search, process_alive, read_file, replace_file_atomic, write_file,

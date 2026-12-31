@@ -17,7 +17,6 @@ pub mod paths;
 pub mod permissions;
 pub mod retry_signal;
 pub mod session;
-pub mod sse;
 pub mod text;
 pub mod tool_input;
 pub mod tool_names;
@@ -45,7 +44,6 @@ pub use retry_signal::{
     QuietWords, QUIET_REASONING_LABEL,
     QUOTA_FALLBACK_ACTIVE_NOTICE_PREFIX, QUOTA_HOLD_NOTICE_PREFIX, REFUSAL_CONTEXT_CLEANED_WARN,
 };
-pub use sse::{IncrementalSseParser, SseEvent};
 pub use usage::{
     OutputTokensDetails, RateLimitSnapshot, RateLimitWindow, RateLimitWindowKind,
     TokenUsage, UsageCostEstimate, UsageTracker, format_usd,
