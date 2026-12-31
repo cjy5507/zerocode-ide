@@ -424,20 +424,19 @@ fn empty_stream_exhausted_message() -> ConversationMessage {
 /// the next tool call. On 2026-09-27 a person's "현재 상황" reached a turn
 /// that said "I'll check quickly" and went on calling tools for six minutes.
 ///
-/// The absorption clause is the orchestrator policy: a steer that adds a NEW,
-/// separable requirement must not stall the work already in flight — it is
-/// delegated to a background agent and the current lane keeps running, which
-/// is what makes typing mid-turn cheap for the user instead of a context
-/// switch that serializes everything behind it.
+/// The last clause keeps the work in flight, as Codex's does: a new request adds
+/// to it, and words that change or cancel it are followed as they are. Until
+/// 1.1.254 it ordered a background `Agent` for every separable request; whether
+/// work goes to a helper is judged as for any other work.
 ///
 /// Every clause in as few words as it holds: the preamble rides each steer
 /// and stays in the history every later request reads again. Over 14 days to
 /// 2026-11-05 this machine's conversations carried 9,476 steers, 7.8M
-/// characters with their words; the previous wording alone was 740 characters
-/// a steer, this one 409. The phrases the tests pin are the rules themselves;
+/// characters with their words; the wording alone was 740 characters a steer
+/// then, this one is 279. The phrases the tests pin are the rules themselves;
 /// a stored steer keeps the wording it was sent with, so the change breaks no
 /// cached prefix.
-const STEERING_PREAMBLE: &str = "[User steering — sent mid-turn; it outranks conflicting earlier guidance. If it asks something, even where the work stands, answer it in words at the start of your next reply, before any further tool call. A NEW requirement separable from your current work: launch a background `Agent` for it immediately and keep working on your current task; fold it in only when it modifies the very thing you are editing.]";
+const STEERING_PREAMBLE: &str = "[User steering — sent mid-turn; it outranks conflicting earlier guidance. If it asks something, even where the work stands, answer it in words at the start of your next reply, before any further tool call. A new request adds to your current work unless it changes or cancels it.]";
 
 /// Transcript echo prefix stamped when a mid-turn steering message is folded
 /// into the live turn. The TUI matches on this exact prefix to clear that

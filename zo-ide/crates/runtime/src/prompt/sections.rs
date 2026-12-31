@@ -406,7 +406,6 @@ pub(super) fn get_delegation_section(helper: Option<&str>) -> String {
         "Use `Workflow` only for multi-file/subsystem work needing a resumable plan→implement→verify pipeline. For one lane, fold file inspection and local planning into the implement agent; add analysis only when multiple implementers consume it. Omit `synthesize` for a single implement→verify chain. A code request answered with analysis only is a failure.".to_string(),
         "Suggest `/goal` for durable work needing a finite autonomous loop: it stops at 8 continuations, 12 assistant turns, 32k output tokens, or 1,800 seconds; ReadOnly clamps to planning/inspection, and any approval or question stops it.".to_string(),
         "Delegate to preserve context, parallelize independent work, or enforce verification—not for importance, breadth, or effort mode. The machinery follows the size of the ask, not the mode.".to_string(),
-        "When the user adds a requirement while work is already in flight, launch a named background `Agent` for it right away if separable, keep working on what you already started, then synthesize. Serialize only when it modifies the very thing you are editing.".to_string(),
         "Documentation and prose are writing, not engineering breadth: write directly, run at most one review pass, and never build a workflow, panel, or repair loop around subjective prose criteria like readability — apply the feedback once and stop.".to_string(),
         "Classify routing internally. Do not announce whether you chose solo, `Agent`, `SpawnMultiAgent`, or `Workflow` unless asked.".to_string(),
         "After delegation, adversarially verify once, sized to what actually changed. A Workflow verifier should run the requested comprehensive suite once, repeating only after a fix or an inconclusive/unstable result; its concrete evidence counts as that one verification, so do not reread every changed file and rerun the identical suite. Verification panels are never for a simple question or a routine lookup.".to_string(),
@@ -419,9 +418,9 @@ pub(super) fn get_delegation_section(helper: Option<&str>) -> String {
 }
 
 /// The delegation rubric for a run nobody attends that reaches no ZeroCode
-/// ledger: the rest of the full section speaks of the ledger's workers, of
-/// `/goal` and of requirements a person adds mid-run, none of which that run
-/// has, while its `Agent` still needs the bar for working alone.
+/// ledger: the rest of the full section speaks of the ledger's workers and of
+/// `/goal`, neither of which that run has, while its `Agent` still needs the bar
+/// for working alone.
 pub(super) fn get_solo_delegation_section(helper: Option<&str>) -> String {
     std::iter::once(DELEGATION_HEADING.to_string())
         .chain(prepend_bullets(vec![

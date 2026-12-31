@@ -618,8 +618,8 @@ fn a_headless_core_run_sends_the_request_the_light_surface_arm_measured() {
 /// tool only a person answers (its question would come back dismissed) nor
 /// the section that teaches it, and — reaching no ZeroCode ledger — the two
 /// lines of the delegation rubric its `Agent` still needs instead of the
-/// rubric's ledger workers, `/goal` and mid-run requirements. `Agent`, the
-/// skill tool and the deferred doors stay (t-120813).
+/// rubric's ledger workers and `/goal`. `Agent`, the skill tool and the
+/// deferred doors stay (t-120813).
 #[test]
 fn a_run_nobody_attends_is_sent_only_what_it_can_use() {
     let server = ChatServer::new();
@@ -638,7 +638,7 @@ fn a_run_nobody_attends_is_sent_only_what_it_can_use() {
         .find(|section| section.starts_with("# Delegation and workflow routing"))
         .unwrap_or_else(|| panic!("Agent is reached, so a rubric is sent:\n{text}"));
     assert!(rubric.contains("Work SOLO for common renames"), "the bar for working alone stays:\n{rubric}");
-    for gone in ["zerocode-orc", "`/goal`", "adds a requirement while work is already in flight"] {
+    for gone in ["zerocode-orc", "`/goal`"] {
         assert!(!rubric.contains(gone), "a run without the ledger or a person is not told of {gone:?}:\n{rubric}");
     }
 }

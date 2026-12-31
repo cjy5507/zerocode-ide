@@ -2891,17 +2891,12 @@ fn sync_run_turn_folds_steering_into_the_tool_result_boundary() {
             _ => None,
         })
         .expect("steer must be folded into the tool-result boundary");
-    // Orchestrator policy: a separable new requirement is absorbed by a
-    // background agent instead of stalling the work already in flight.
+    // The work in flight stays, and the words start no helper by themselves.
     assert!(
-        folded.contains("launch a background `Agent` for it immediately")
-            && folded.contains("keep working on your current task"),
-        "the steering preamble must carry the background-delegation policy: {folded:?}"
+        folded.contains("A new request adds to your current work unless it changes or cancels it."),
+        "a new request must not end the work in flight: {folded:?}"
     );
-    assert!(
-        folded.contains("only when it modifies the very thing you are editing"),
-        "the fold-instead exception must stay scoped to the current edit: {folded:?}"
-    );
+    assert!(!folded.contains("Agent"), "typed words must not order a helper: {folded:?}");
     assert!(
         steering.lock().expect("steering queue").is_empty(),
         "the queue is drained, not copied"
@@ -2923,11 +2918,7 @@ fn a_steer_that_asks_something_is_answered_in_words_before_the_next_tool_call() 
         folded.contains("answer it in words") && folded.contains("before any further tool call"),
         "the preamble must ask for the answer in words first: {folded}"
     );
-    assert!(
-        folded.contains("launch a background `Agent` for it immediately")
-            && folded.contains("only when it modifies the very thing you are editing"),
-        "the course-correction policy stays: {folded}"
-    );
+    assert!(folded.contains("A new request adds to your current work unless it changes or cancels it."), "{folded}");
 }
 
 /// The agent-notification inbox is drained at the tool-result boundary of a
@@ -23819,12 +23810,11 @@ fn wire_model_backpressure_select_drop_preserves_compaction_notice_without_dupli
 }
 
 /// The preamble rides every steer into the history that each later request
-/// reads again, so it keeps its rules in few words: 409 characters, against
-/// 740 for the wording before 2026-11-05.
+/// reads again, so it keeps its rules in few words: 279 characters.
 #[test]
 fn the_steering_preamble_keeps_its_rules_in_few_words() {
     let length = super::STEERING_PREAMBLE.chars().count();
-    assert!(length <= 450, "the steering preamble grew to {length} characters");
+    assert!(length <= 300, "the steering preamble grew to {length} characters");
 }
 
 /// Each request a conversation sends must open with the prefix the request

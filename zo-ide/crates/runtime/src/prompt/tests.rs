@@ -515,25 +515,15 @@ fn build_includes_delegation_section_before_boundary() {
         section.contains("Do not announce whether you chose solo"),
         "rubric must suppress solo/delegation prefaces unless the user asks"
     );
-    // Orchestrator posture for mid-conversation requirements: absorb by
-    // delegating in parallel, never stall the lane already running.
-    assert!(
-        section.contains("adds a requirement while work is already in flight")
-            && section.contains("launch a named background `Agent` for it right away")
-            && section.contains("keep working on what you already started"),
-        "rubric must tell the model to absorb new requirements via background agents"
-    );
-    assert!(
-        section.contains("only when it modifies the very thing you are editing"),
-        "rubric must keep the serialize-instead exception scoped to the current edit"
-    );
+    // Words typed during a turn order no helper: the bar above holds for them.
+    assert!(!section.contains("already in flight"), "{section}");
 }
 
 /// A run nobody attends that reaches no ZeroCode ledger keeps only the two
 /// lines of the delegation rubric its `Agent` still needs — the bar for working
-/// alone and what one `Agent` is for. The rest speaks of ledger workers, of
-/// `/goal` and of requirements a person adds mid-run, none of which that run
-/// has. Every other session is sent the full rubric, word for word (t-120813).
+/// alone and what one `Agent` is for. The rest speaks of ledger workers and of
+/// `/goal`, neither of which that run has. Every other session is sent the full
+/// rubric, word for word (t-120813).
 #[test]
 fn a_run_nobody_attends_without_the_ledger_keeps_only_the_solo_delegation_lines() {
     let rubric = |mode, ledger| {
@@ -554,7 +544,7 @@ fn a_run_nobody_attends_without_the_ledger_keeps_only_the_solo_delegation_lines(
     for kept in ["Work SOLO for common renames", "Use `Agent` for one bounded specialist investigation"] {
         assert!(solo.contains(kept) && full.contains(kept), "both keep {kept:?}:\n{solo}");
     }
-    for gone in ["zerocode-orc", "`/goal`", "adds a requirement while work is already in flight"] {
+    for gone in ["zerocode-orc", "`/goal`"] {
         assert!(full.contains(gone) && !solo.contains(gone), "only the full rubric speaks of {gone:?}:\n{solo}");
     }
 }

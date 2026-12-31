@@ -24885,6 +24885,7 @@ mod tests {
         let second = "시험은\n두 줄로";
         let third = "끝나면 알려줘";
         let older = "그건 됐어";
+        let old = "그리고 표도 하나";
         // The preamble as it read until it learned to answer a question.
         let earlier = "[User steering — the user sent this mid-turn to correct course. Treat \
                        it as a higher-priority instruction that supersedes any conflicting \
@@ -24895,6 +24896,8 @@ mod tests {
                        task — you will be notified when that agent completes. Fold it into \
                        your current work instead only when it modifies the very thing you are \
                        editing.]";
+        // And as it read until words typed during a turn stopped ordering a helper.
+        let last = "[User steering — sent mid-turn; it outranks conflicting earlier guidance. If it asks something, even where the work stands, answer it in words at the start of your next reply, before any further tool call. A NEW requirement separable from your current work: launch a background `Agent` for it immediately and keep working on your current task; fold it in only when it modifies the very thing you are editing.]";
         let peer = runtime::peer_message_frame(Some("reviewer"), "look at src/lib.rs");
         let task = format!(
             "{}\n\n{}two\n{}",
@@ -24905,7 +24908,7 @@ mod tests {
 
         let mut live = test_ui();
         let ids = BlockIdGen::default();
-        for steer in [first, second, third, older, peer.as_str()] {
+        for steer in [first, second, third, older, old, peer.as_str()] {
             live.block(RenderBlock::System {
                 id: ids.next(),
                 level: SystemLevel::Info,
@@ -24943,6 +24946,7 @@ mod tests {
                  nobody is present to answer it mid-run.</system-reminder>",
             ),
             ConversationMessage::user_text(format!("{earlier}\n{older}")),
+            ConversationMessage::user_text(format!("{last}\n{old}")),
             later,
         ];
         let mut resumed = test_ui();
