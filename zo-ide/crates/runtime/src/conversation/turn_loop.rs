@@ -238,6 +238,10 @@ where
     /// a part that waits so, call it inside `sync_bridge::run_blocking` (see there for
     /// where that may be called): straight in a task it may wait for what only the
     /// thread it holds would run.
+    /// A helper of zo gets few of the parts a runtime can have. The others, such as a
+    /// dispatcher, the tools' cancel, another provider's client, a judge or recalled
+    /// memory, work here as in a session's turn; only the session's async client and
+    /// the pushes of its deadline are set aside.
     /// A panic leaves `self` a helper's: it is not to be used again.
     /// The summary is the last leg's; its token usage counts every leg a `TurnEnd`
     /// hook asked for.
