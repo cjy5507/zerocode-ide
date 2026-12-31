@@ -2806,7 +2806,6 @@ fn runs_user_to_tool_to_result_loop_end_to_end_and_tracks_usage() {
             project_root: Some(PathBuf::from("/tmp/project")),
             current_date: "2026-03-31".to_string(),
             git_status: None,
-            git_diff: None,
             instruction_files: Vec::new(),
             memory_indexes: Vec::new(),
             skills_index: Vec::new(),

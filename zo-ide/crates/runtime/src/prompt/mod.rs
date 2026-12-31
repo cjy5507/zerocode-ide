@@ -264,7 +264,6 @@ pub struct ProjectContext {
     pub project_root: Option<PathBuf>,
     pub current_date: String,
     pub git_status: Option<String>,
-    pub git_diff: Option<String>,
     pub instruction_files: Vec<ContextFile>,
     /// The memory indexes of `cwd`'s project that hold anything, in the order
     /// they are read ([`crate::memory::paths::memory_index_candidates`]). The
@@ -306,7 +305,6 @@ impl ProjectContext {
             project_root: None,
             current_date: current_date.into(),
             git_status: None,
-            git_diff: None,
             instruction_files,
             memory_indexes,
             skills_index,
@@ -1641,7 +1639,7 @@ fn render_project_context(project_context: &ProjectContext) -> String {
     }
     // The full working-tree diff is intentionally absent from the prompt — it
     // burns input tokens every turn (the model runs `git diff` on demand), so
-    // `discover_with_git` no longer even gathers it (`git_diff` stays `None`).
+    // `discover_with_git` does not gather it either.
     lines.join("\n")
 }
 

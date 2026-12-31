@@ -1587,7 +1587,6 @@ fn build_injects_skills_index_after_dynamic_boundary() {
         project_root: None,
         current_date: "2026-05-31".to_string(),
         git_status: None,
-        git_diff: None,
         instruction_files: Vec::new(),
         memory_indexes: Vec::new(),
         skills_index: vec![SkillIndexEntry::new(
@@ -2145,13 +2144,12 @@ fn discover_with_git_includes_status_snapshot() {
     assert!(status.contains("## No commits yet on") || status.contains("## "));
     assert!(status.contains("?? context.md"));
     assert!(status.contains("?? tracked.txt"));
-    assert!(context.git_diff.is_none());
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
 
 #[test]
-fn discover_with_git_gathers_status_but_not_diff_for_tracked_changes() {
+fn discover_with_git_gathers_status_for_tracked_changes() {
     let _guard = env_lock();
     ensure_valid_cwd();
     let root = temp_dir();
@@ -2190,13 +2188,6 @@ fn discover_with_git_gathers_status_but_not_diff_for_tracked_changes() {
     // The status snapshot (which the prompt renders) must reflect the change.
     let status = context.git_status.expect("git status should be present");
     assert!(status.contains("tracked.txt"));
-    // The working-tree diff is deliberately never gathered at startup — it is
-    // not rendered into the prompt, so spawning it would be pure startup tax.
-    assert!(
-        context.git_diff.is_none(),
-        "startup must not spawn the discarded diff: {:?}",
-        context.git_diff
-    );
 
     fs::remove_dir_all(root).expect("cleanup temp dir");
 }
