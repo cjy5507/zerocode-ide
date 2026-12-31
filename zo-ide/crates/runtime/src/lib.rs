@@ -93,7 +93,7 @@ pub use core_types::sse;
 pub use core_types::usage;
 
 pub use bash::{
-    dedicated_read_note, execute_bash, execute_bash_with_tasks, interrupt_foreground_bash,
+    dedicated_read_note, default_bash_timeout_ms, execute_bash, execute_bash_with_tasks, interrupt_foreground_bash,
     split_dedicated_read, timeout_stderr, timeout_stderr_with_background_advice, BashCommandInput,
     BashCommandOutput, CommandEnding,
 };

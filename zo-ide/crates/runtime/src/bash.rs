@@ -310,7 +310,8 @@ const BASH_REAP_LOOK_EVERY: Duration = Duration::from_millis(10);
 /// Resolve the default bash timeout, honoring a `ZO_BASH_TIMEOUT_MS`
 /// override. A malformed or non-positive value falls back to the compiled
 /// default rather than degrading to an instant timeout on every command.
-fn default_bash_timeout_ms() -> u64 {
+#[must_use]
+pub fn default_bash_timeout_ms() -> u64 {
     env::var("ZO_BASH_TIMEOUT_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())

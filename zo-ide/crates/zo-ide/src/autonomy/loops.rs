@@ -469,7 +469,7 @@ impl LoopRegistry {
         let turn = LoopTurn {
             id: spec.id.clone(),
             kind,
-            prompt: prompt_for(spec, kind),
+            prompt: prompt_for(spec, kind, &self.limits),
             allow_writes: spec.allow_writes,
             dynamic: matches!(spec.trigger, Trigger::Immediate | Trigger::ModelWakeup { .. }),
         };
@@ -1058,7 +1058,7 @@ fn clamp_wakeup_delay(record: &WakeupRecord, limits: &AutonomyLimits) -> u64 {
         .clamp(limits.min_model_wakeup_secs, limits.max_model_wakeup_secs)
 }
 
-fn prompt_for(spec: &LoopSpec, kind: LoopTurnKind) -> String {
+fn prompt_for(spec: &LoopSpec, kind: LoopTurnKind, limits: &AutonomyLimits) -> String {
     match kind {
         LoopTurnKind::Iteration if spec.source == LoopSource::Wakeup => format!(
             "[zo:wakeup id={}]\n{}\n\nThis is the turn you scheduled with ScheduleWakeup. Call ScheduleWakeup again to continue (stop: true to end); a turn that schedules nothing ends the loop. Do not ask the absent user a question.",
@@ -1073,8 +1073,9 @@ fn prompt_for(spec: &LoopSpec, kind: LoopTurnKind) -> String {
             spec.id, spec.prompt
         ),
         LoopTurnKind::Gate | LoopTurnKind::RepairedGate => format!(
-            "[zo:loop-gate id={}]\nRun this exact command once with the Bash tool and do not edit files:\n\n{}",
+            "[zo:loop-gate id={}]\nRun this exact command once with the Bash tool, with `timeout` {}, and do not edit files:\n\n{}",
             spec.id,
+            crate::goal::gate_timeout_ms(limits.max_wall_clock_secs),
             spec.check.as_deref().unwrap_or_default()
         ),
         LoopTurnKind::Repair => format!(
@@ -1375,6 +1376,23 @@ mod tests {
             assert!(!turn.prompt.contains("--allow-writes"), "{input}");
             assert_eq!(turn.writes(), writes, "{input}");
         }
+    }
+
+    /// A loop's check has as much time in front as a goal's: the whole run's.
+    #[test]
+    fn a_loops_check_may_stay_in_front_as_long_as_the_run() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let limits = AutonomyLimits::default();
+        let asked = format!("with `timeout` {},", limits.max_wall_clock_secs * 1_000);
+        let mut loops = LoopRegistry::load(&temp.path().join("s.jsonl"), false, limits);
+        loops
+            .apply(command("/loop 2 --check \"cargo test\" tidy up"), 1_000, temp.path())
+            .expect("start");
+        let turn = loops.dispatch_due(1_000, temp.path()).expect("dispatch").expect("due");
+        loops.record_turn(&turn, receipt(), 1_000).expect("record");
+        let check = loops.dispatch_due(1_000, temp.path()).expect("dispatch").expect("the check");
+        assert!(check.prompt.contains(&asked), "{}", check.prompt);
+        assert_eq!(check.prompt.split("\n\n").nth(1), Some("cargo test"));
     }
 
     #[test]

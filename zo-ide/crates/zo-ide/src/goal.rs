@@ -1197,6 +1197,14 @@ fn stopped_line(state: &GoalState, reason: &str) -> String {
     )
 }
 
+/// How long a gate's command may stay in front: as long as the whole run, and
+/// never less than the Bash tool gives a command by itself. A command that
+/// outlasts its time moves to the background, and a gate that is not over has
+/// not passed.
+pub(crate) fn gate_timeout_ms(max_wall_clock_secs: u64) -> u64 {
+    max_wall_clock_secs.saturating_mul(1_000).max(runtime::default_bash_timeout_ms())
+}
+
 fn prompt_for(state: &GoalState, kind: &GoalTurnKind) -> String {
     match *kind {
         GoalTurnKind::Plan => format!(
@@ -1226,8 +1234,8 @@ fn prompt_for(state: &GoalState, kind: &GoalTurnKind) -> String {
         GoalTurnKind::Gate { index } => {
             let check = &state.checks[index];
             format!(
-                "[zo:goal-gate]\nPersistent goal: {}\n\nRun this exact command once with the Bash tool and do not edit files in this turn:\n\n{}\n\nReport its real output. Do not replace it with another command and do not claim success without the tool result.",
-                state.objective, check
+                "[zo:goal-gate]\nPersistent goal: {}\n\nRun this exact command once with the Bash tool, with `timeout` {}, and do not edit files in this turn:\n\n{}\n\nReport its real output. Do not replace it with another command and do not claim success without the tool result.",
+                state.objective, gate_timeout_ms(state.max_wall_clock_secs), check
             )
         }
         GoalTurnKind::Repair { index } => {
@@ -1242,8 +1250,9 @@ fn prompt_for(state: &GoalState, kind: &GoalTurnKind) -> String {
             )
         }
         GoalTurnKind::Condition => format!(
-            "[zo:goal-condition]\nPersistent goal: {}\n\nRun this exact completion condition once with the Bash tool and do not edit files:\n\n{}",
+            "[zo:goal-condition]\nPersistent goal: {}\n\nRun this exact completion condition once with the Bash tool, with `timeout` {}, and do not edit files:\n\n{}",
             state.objective,
+            gate_timeout_ms(state.max_wall_clock_secs),
             state.until.as_deref().unwrap_or_default()
         ),
     }
@@ -2083,6 +2092,28 @@ mod tests {
             .expect("condition");
 
         assert!(controller.status_report().contains("completed"));
+    }
+
+    /// In front the Bash tool waits two minutes by itself. A check that ran longer
+    /// moved to the background, which read as a gate that had not passed.
+    #[test]
+    fn a_checks_command_may_stay_in_front_as_long_as_the_run() {
+        for (words, kind) in [
+            ("start ship it --check \"cargo test\" --no-plan", GoalTurnKind::Gate { index: 0 }),
+            ("start ship it --until \"cargo test\" --no-plan", GoalTurnKind::Condition),
+        ] {
+            let (_temp, mut controller) = controller();
+            controller.apply(words, None).expect("start");
+            let action = controller.dispatch_next().expect("dispatch").expect("action");
+            controller.record_turn(&action, turn_report("a", "b")).expect("record");
+            let check = controller.dispatch_next().expect("dispatch").expect("check");
+            assert_eq!(check.kind, kind);
+            let asked = format!("with `timeout` {},", controller.limits.max_wall_clock_secs * 1_000);
+            assert!(check.prompt.contains(&asked), "{}", check.prompt);
+            assert_eq!(check.prompt.split("\n\n").nth(2), Some("cargo test"), "the command is a paragraph of its own");
+        }
+        // A run bounded more tightly than one command leaves the command its time.
+        assert_eq!(super::gate_timeout_ms(1), runtime::default_bash_timeout_ms());
     }
 
     #[test]
