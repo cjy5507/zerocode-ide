@@ -944,13 +944,16 @@ impl Session {
     }
 
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, SessionError> {
-        Self::load_from_path_from_turn(path, None)
+        let path = path.as_ref();
+        let contents = fs::read_to_string(path)?;
+        Ok(Self::load_from_contents(&contents)?
+            .with_persistence_path(path.to_path_buf()))
     }
 
     pub fn load_from_secure_path(path: impl AsRef<Path>) -> Result<Self, SessionError> {
         let path = path.as_ref();
         let contents = read_secure_regular_file(path)?;
-        Ok(Self::load_from_contents(&contents, None)?
+        Ok(Self::load_from_contents(&contents)?
             .with_secure_persistence_path(path.to_path_buf()))
     }
 
@@ -958,34 +961,19 @@ impl Session {
     /// reader that reads in steps to report progress (zo's `/resume`) parses
     /// here instead of reading the file a second time.
     pub fn load_from_text(contents: &str, path: impl AsRef<Path>) -> Result<Self, SessionError> {
-        Ok(Self::load_from_contents(contents, None)?.with_persistence_path(path.as_ref().to_path_buf()))
+        Ok(Self::load_from_contents(contents)?.with_persistence_path(path.as_ref().to_path_buf()))
     }
 
-    pub fn load_from_path_from_turn(
-        path: impl AsRef<Path>,
-        from_turn: Option<u32>,
-    ) -> Result<Self, SessionError> {
-        let path = path.as_ref();
-        let contents = fs::read_to_string(path)?;
-        Ok(Self::load_from_contents(&contents, from_turn)?
-            .with_persistence_path(path.to_path_buf()))
-    }
-
-    fn load_from_contents(contents: &str, from_turn: Option<u32>) -> Result<Self, SessionError> {
+    fn load_from_contents(contents: &str) -> Result<Self, SessionError> {
         match JsonValue::parse(contents) {
             Ok(value)
                 if value
                     .as_object()
                     .is_some_and(|object| object.contains_key("messages")) =>
             {
-                if from_turn.is_some() {
-                    return Err(SessionError::Format(
-                        "--from-turn requires JSONL session records with turn_index".to_string(),
-                    ));
-                }
                 Self::from_json(&value)
             }
-            Err(_) | Ok(_) => Self::from_jsonl(contents, from_turn),
+            Err(_) | Ok(_) => Self::from_jsonl(contents),
         }
     }
 
@@ -1578,7 +1566,7 @@ impl Session {
     // record stream, then assembling `Self`. Splitting it would thread that
     // mutable state through helpers for no readability gain.
     #[allow(clippy::too_many_lines)]
-    fn from_jsonl(contents: &str, from_turn: Option<u32>) -> Result<Self, SessionError> {
+    fn from_jsonl(contents: &str) -> Result<Self, SessionError> {
         let mut version = SESSION_VERSION;
         let mut session_id = None;
         let mut name = None;
@@ -1591,8 +1579,6 @@ impl Session {
         let mut fired_hooks = BTreeSet::new();
         let mut first_message_index = None;
         let mut turn_base = None;
-        // User messages a `--from-turn` read leaves out: turns all the same.
-        let mut skipped_user_messages = 0u32;
 
         // A crash/OOM/power-loss between an incremental append's write and its
         // newline can leave the final record torn; persistence is append-only,
@@ -1650,7 +1636,6 @@ impl Session {
                     turn_index,
                     record_updated_at_ms,
                     message,
-                    line_number,
                 } => {
                     // The latest of the header's time and every record's, not
                     // the last record's: a compaction or a rewind touches the
@@ -1658,19 +1643,6 @@ impl Session {
                     // the last of them back as the session's time would run it
                     // backwards.
                     updated_at_ms = updated_at_ms.max(record_updated_at_ms);
-                    if let Some(from_turn) = from_turn {
-                        let Some(turn_index) = turn_index else {
-                            return Err(SessionError::Format(format!(
-                                "JSONL record at line {line_number} missing turn_index required by --from-turn"
-                            )));
-                        };
-                        if turn_index < from_turn {
-                            if message.role == MessageRole::User {
-                                skipped_user_messages = skipped_user_messages.saturating_add(1);
-                            }
-                            continue;
-                        }
-                    }
                     if first_message_index.is_none() {
                         first_message_index = turn_index;
                     }
@@ -1678,26 +1650,6 @@ impl Session {
                 }
                 SessionJsonlRecord::Compaction(record) => compaction = Some(record),
             }
-        }
-
-        if let (Some(from_turn), Some(compaction)) = (from_turn, compaction.as_ref()) {
-            if let Some(first_kept) = compaction.first_kept_message_index {
-                if from_turn < first_kept {
-                    return Err(SessionError::Format(format!(
-                        "--from-turn {from_turn} predates compacted history; first kept turn is {first_kept}"
-                    )));
-                }
-            }
-        }
-        if from_turn.is_some()
-            && messages
-                .first()
-                .is_some_and(message_starts_with_tool_result)
-        {
-            return Err(SessionError::Format(
-                "--from-turn would start at an orphaned tool_result; choose an earlier turn boundary"
-                    .to_string(),
-            ));
         }
 
         let now = current_time_millis();
@@ -1712,8 +1664,7 @@ impl Session {
             .as_ref()
             .and_then(|value| value.first_kept_message_index)
             .unwrap_or(0);
-        let turn_mark = loaded_turn_mark(turn_base, evicted_messages, &messages)
-            .saturating_add(skipped_user_messages);
+        let turn_mark = loaded_turn_mark(turn_base, evicted_messages, &messages);
         Ok(Self {
             version,
             session_id: session_id.unwrap_or_else(generate_session_id),
@@ -2267,7 +2218,6 @@ pub(super) enum SessionJsonlRecord {
         turn_index: Option<u32>,
         record_updated_at_ms: Option<u64>,
         message: ConversationMessage,
-        line_number: usize,
     },
     Compaction(SessionCompaction),
 }
@@ -2423,7 +2373,6 @@ pub(super) fn parse_jsonl_record(
                 turn_index,
                 record_updated_at_ms,
                 message,
-                line_number,
             }
         }
         "compaction" => SessionJsonlRecord::Compaction(SessionCompaction::from_json(
@@ -2628,13 +2577,6 @@ fn parse_vault_line(line: &str) -> Option<(u32, ConversationMessage)> {
         }
     }
     Some((seq, message))
-}
-
-fn message_starts_with_tool_result(message: &ConversationMessage) -> bool {
-    message
-        .blocks
-        .first()
-        .is_some_and(|block| matches!(block, ContentBlock::ToolResult { .. }))
 }
 
 fn normalize_optional_string(value: Option<String>) -> Option<String> {

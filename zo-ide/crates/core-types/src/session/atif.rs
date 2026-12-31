@@ -55,7 +55,7 @@ impl Session {
         if FileFingerprint::of_bytes(contents.as_bytes()) != expected {
             return Err(SessionError::Conflict("session changed before ATIF publication".to_string()));
         }
-        let snapshot = Self::load_from_contents(&contents, None)?;
+        let snapshot = Self::load_from_contents(&contents)?;
         drop(contents);
         let vault = match read_secure_regular_file(&vault_path_for(path)) {
             Ok(text) => parse_vault_records(&text),

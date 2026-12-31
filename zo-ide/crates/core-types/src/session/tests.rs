@@ -242,41 +242,6 @@ fn wholly_corrupt_file_is_rejected_not_recovered_as_empty() {
 }
 
 #[test]
-fn jsonl_partial_load_from_turn_keeps_boundary_safe_suffix() {
-    let mut session = Session::new();
-    session.push_user_text("turn 0").expect("user append");
-    session
-        .push_message(ConversationMessage::assistant(vec![ContentBlock::Text {
-            text: "turn 1".to_string(),
-        }]))
-        .expect("assistant append");
-    session.push_user_text("turn 2").expect("user append");
-
-    let path = temp_session_path("from-turn-jsonl");
-    session.save_to_path(&path).expect("session should save");
-    let restored = Session::load_from_path_from_turn(&path, Some(2)).expect("partial load");
-    fs::remove_file(&path).expect("temp file should be removable");
-
-    assert_eq!(restored.messages.len(), 1);
-    assert_eq!(restored.messages[0].role, MessageRole::User);
-}
-
-#[test]
-fn jsonl_partial_load_refuses_compacted_prefix() {
-    let mut session = Session::new();
-    session.push_user_text("old").expect("append");
-    session.push_user_text("kept").expect("append");
-    session.record_compaction("summary", 1);
-
-    let path = temp_session_path("from-turn-compacted-jsonl");
-    session.save_to_path(&path).expect("session should save");
-    let error = Session::load_from_path_from_turn(&path, Some(0)).expect_err("must refuse");
-    fs::remove_file(&path).expect("temp file should be removable");
-
-    assert!(error.to_string().contains("predates compacted history"));
-}
-
-#[test]
 fn compacted_jsonl_snapshot_writes_absolute_turn_indexes() {
     let mut session = Session::new();
     session.push_user_text("old 0").expect("append");
@@ -285,7 +250,7 @@ fn compacted_jsonl_snapshot_writes_absolute_turn_indexes() {
     session.messages = std::sync::Arc::new(vec![kept]);
     session.record_compaction("summary", 2);
 
-    let path = temp_session_path("from-turn-absolute-compacted-jsonl");
+    let path = temp_session_path("absolute-compacted-jsonl");
     session.save_to_path(&path).expect("session should save");
     let snapshot = fs::read_to_string(&path).expect("snapshot");
     assert!(
@@ -293,32 +258,12 @@ fn compacted_jsonl_snapshot_writes_absolute_turn_indexes() {
         "compacted snapshots must preserve absolute turn indexes: {snapshot}"
     );
 
-    let restored = Session::load_from_path_from_turn(&path, Some(2)).expect("partial load");
+    let restored = Session::load_from_path(&path).expect("the session loads");
     fs::remove_file(&path).expect("temp file should be removable");
 
+    assert_eq!(restored.first_message_index(), 2, "the message read back keeps its place");
     assert_eq!(restored.messages.len(), 1);
     assert_eq!(restored.messages[0].role, MessageRole::User);
-}
-
-#[test]
-fn jsonl_partial_load_refuses_orphan_tool_result_start() {
-    let mut session = Session::new();
-    session.push_user_text("use tool").expect("append");
-    session
-        .push_message(assistant_tool_use("tool-1", "bash"))
-        .expect("assistant append");
-    session
-        .push_message(ConversationMessage::tool_result(
-            "tool-1", "bash", "ok", false,
-        ))
-        .expect("tool result append");
-
-    let path = temp_session_path("from-turn-tool-result-jsonl");
-    session.save_to_path(&path).expect("session should save");
-    let error = Session::load_from_path_from_turn(&path, Some(2)).expect_err("must refuse");
-    fs::remove_file(&path).expect("temp file should be removable");
-
-    assert!(error.to_string().contains("orphaned tool_result"));
 }
 
 fn assistant_tool_use(id: &str, name: &str) -> ConversationMessage {
@@ -4787,20 +4732,6 @@ fn a_turn_base_no_count_can_be_read_off_is_read_as_an_older_file() {
     cleanup_session_file(&path);
 }
 
-#[test]
-fn a_read_from_a_later_turn_counts_the_turns_it_leaves_out() {
-    let mut session = Session::new();
-    for _ in 0..3 {
-        take_numbered_turn(&mut session, "words");
-    }
-    let path = temp_session_path("turn-numbering-from-turn");
-    session.save_to_path(&path).expect("session should save");
-    let partial = Session::load_from_path_from_turn(&path, Some(2)).expect("partial load");
-    cleanup_session_file(&path);
-    assert_eq!(partial.messages.len(), 4, "the second and the third turn");
-    assert_eq!(partial.clone().claim_turn_ordinal(), 4);
-}
-
 /// The header's count is written only when the file is written whole, and a
 /// turn-end persist after appended turns writes nothing. So a number given to
 /// a turn whose user message never landed (its append was refused) is on no
@@ -4861,7 +4792,7 @@ fn no_turn_number_is_given_twice_whatever_shortens_the_transcript() {
                 // it out — read back from its text, so the session stays
                 // bound to no file the walk would then have to keep.
                 let lines = session.render_jsonl_snapshot().expect("the session renders");
-                session = Session::from_jsonl(&lines, None).expect("the session reads back");
+                session = Session::from_jsonl(&lines).expect("the session reads back");
             }
         }
         if let [.., before, last] = given.as_slice() {
@@ -4879,7 +4810,7 @@ fn a_tool_policy_verdict_is_record_metadata_in_both_histories() {
         let record = super::message_record(&message, 0, None).render();
         let contents = format!("{}\n{record}\n",
             r#"{"type":"session_meta","version":1,"session_id":"fixture","created_at_ms":1,"updated_at_ms":1}"#);
-        let restored = Session::from_jsonl(&contents, None).unwrap();
+        let restored = Session::from_jsonl(&contents).unwrap();
         assert_eq!(restored.messages[0].decline, Some(kind));
         assert!(!restored.messages[0].to_json().render().contains(word));
         let (_, archived) = super::parse_vault_line(&super::vault_record(&message, 1).render()).unwrap();
@@ -4892,5 +4823,5 @@ fn a_tool_policy_verdict_is_record_metadata_in_both_histories() {
     let record = super::message_record(&said, 0, None).render();
     let contents = format!("{}\n{record}\n",
         r#"{"type":"session_meta","version":1,"session_id":"fixture","created_at_ms":1,"updated_at_ms":1}"#);
-    assert_eq!(Session::from_jsonl(&contents, None).unwrap().messages[0].decline, None);
+    assert_eq!(Session::from_jsonl(&contents).unwrap().messages[0].decline, None);
 }
