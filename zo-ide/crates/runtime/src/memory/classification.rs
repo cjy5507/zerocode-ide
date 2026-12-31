@@ -208,12 +208,6 @@ fn mask_written_at(body: &str) -> String {
 }
 
 #[must_use]
-pub fn memory_body_has_classification_metadata(body: &str) -> bool {
-    body.lines()
-        .any(|line| line.trim().starts_with("- memory_metadata:"))
-}
-
-#[must_use]
 pub fn classify_memory_body(body: &str) -> MemoryClassification {
     let Some(line) = body
         .lines()

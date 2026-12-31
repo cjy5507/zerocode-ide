@@ -18,7 +18,6 @@
 //! every tool of a parallel batch that *was* in flight is cancelled together.
 
 use std::sync::Arc;
-use crate::conversation::ToolTextKind;
 
 use tokio::sync::watch;
 
@@ -104,29 +103,6 @@ impl ToolCancelWatch {
     }
 }
 
-/// How a raced tool dispatch ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolDispatchOutcome {
-    /// The tool produced its text, and how that text is to be read.
-    Completed(String, ToolTextKind),
-    /// The user cancelled it mid-flight; the caller settles a synthetic result.
-    Cancelled,
-}
-
-impl ToolDispatchOutcome {
-    /// Collapse into the `(output, kind, cancelled)` triple the streaming
-    /// tool loop finalizes with. A cancel is a failure on purpose: the
-    /// Anthropic tool-result contract has no third state, and a non-error
-    /// cancellation reads to the model as "this succeeded and returned prose".
-    #[must_use]
-    pub fn into_tool_result(self) -> (String, ToolTextKind, bool) {
-        match self {
-            Self::Completed(output, kind) => (output, kind, false),
-            Self::Cancelled => (CANCELLED_TOOL_RESULT.to_string(), ToolTextKind::Failure, true),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,25 +162,5 @@ mod tests {
         // A teardown must not settle a synthetic cancellation on a live tool.
         let raced = tokio::time::timeout(std::time::Duration::from_millis(50), watch.cancelled());
         assert!(raced.await.is_err());
-    }
-
-    #[test]
-    fn cancelled_outcome_settles_as_an_error_result() {
-        let (body, kind, cancelled) = ToolDispatchOutcome::Cancelled.into_tool_result();
-        assert_eq!(body, CANCELLED_TOOL_RESULT);
-        assert!(kind.is_error());
-        assert!(cancelled);
-    }
-
-    #[test]
-    fn completed_outcome_passes_through() {
-        let (body, kind, cancelled) =
-            ToolDispatchOutcome::Completed("ok".into(), ToolTextKind::Answer).into_tool_result();
-        assert_eq!(body, "ok");
-        assert!(!kind.is_error());
-        assert!(!cancelled);
-        let (_, kind, _) = ToolDispatchOutcome::Completed("declined: inline".into(), ToolTextKind::Declined)
-            .into_tool_result();
-        assert!(kind.is_error() && kind == ToolTextKind::Declined);
     }
 }

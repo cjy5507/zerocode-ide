@@ -19,9 +19,6 @@ use std::time::{Duration, Instant};
 
 use crate::ToolError;
 
-/// The tool's registered name.
-pub const PUSH_NOTIFICATION_TOOL: &str = "PushNotification";
-
 /// The one table of limits. Every number this tool obeys is a field here,
 /// and every field has one env override, so an e2e can open the terminal
 /// road by lowering the attended window instead of waiting a minute.

@@ -4,9 +4,8 @@
 //!
 //! - The result types ([`TurnSummary`], [`AutoCompactionEvent`]) that
 //!   record whether compaction fired during the current turn.
-//! - The threshold helpers ([`auto_compaction_threshold_from_env`],
-//!   [`auto_compaction_threshold_from_env_or_model`]) that read the
-//!   `CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS` env var and fall back to a
+//! - The threshold helper ([`auto_compaction_threshold_for_model`]) that reads
+//!   the `CLAUDE_CODE_AUTO_COMPACT_INPUT_TOKENS` env var and falls back to a
 //!   percentage of the model's context window.
 
 use crate::session::{seal_orphan_tool_uses, ContentBlock, ConversationMessage, MessageRole};
@@ -494,18 +493,6 @@ pub struct AutoCompactionEvent {
     pub tokens_after: usize,
 }
 
-/// Reads the automatic compaction threshold from the environment,
-/// falling back to a dynamic default derived from the model context window.
-#[must_use]
-pub fn auto_compaction_threshold_from_env_or_model(context_window: u64) -> u32 {
-    std::env::var(AUTO_COMPACTION_THRESHOLD_ENV_VAR)
-        .ok()
-        .as_deref()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
-        .filter(|threshold| *threshold > 0)
-        .unwrap_or_else(|| dynamic_compaction_threshold(context_window))
-}
-
 pub(super) fn auto_compaction_threshold_from_env_or_policy(
     context_window: u64,
     policy: ContextPolicy,
@@ -562,12 +549,6 @@ pub fn auto_compaction_threshold_for_model(model: Option<&str>, context_window: 
     )
 }
 
-/// Legacy entry point that uses the static fallback when no model is known.
-#[must_use]
-pub fn auto_compaction_threshold_from_env() -> u32 {
-    auto_compaction_threshold_from_env_or_model(0)
-}
-
 #[must_use]
 #[cfg(test)]
 pub(super) fn parse_auto_compaction_threshold(value: Option<&str>, context_window: u64) -> u32 {
@@ -585,13 +566,8 @@ fn parse_auto_compaction_threshold_with_policy(
         .unwrap_or_else(|| policy.full_compaction_threshold(context_window))
 }
 
-/// Computes `context_window * 85 / 100`, clamped to `u32`.
+/// Computes `context_window * percent / 100`, clamped to `u32`.
 /// Falls back to the legacy static constant when `context_window` is 0.
-#[must_use]
-pub(super) fn dynamic_compaction_threshold(context_window: u64) -> u32 {
-    dynamic_compaction_threshold_with_percent(context_window, AUTO_COMPACTION_CONTEXT_WINDOW_PERCENT)
-}
-
 fn dynamic_compaction_threshold_with_percent(context_window: u64, percent: u64) -> u32 {
     if context_window == 0 {
         return FALLBACK_AUTO_COMPACTION_INPUT_TOKENS_THRESHOLD;

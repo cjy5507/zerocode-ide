@@ -33,9 +33,7 @@ pub use smart_router::{
 pub use smart_router::{
     command_guard_path, jev_command_guard_mode_from, jev_tool_text_guard_mode_from,
     note_tool_guard_turn, tool_text_guard_path, CommandGuardLabelRow, CommandGuardRow,
-    ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE,
-    TOOL_GUARD_OUTCOME_ANSWERED,
-    TOOL_TEXT_GUARD_FILE,
+    ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, TOOL_GUARD_OUTCOME_ANSWERED,
 };
 pub use smart_router::{
     note_recall_read, rerank_shadow_mode_from, rerank_shadow_path,

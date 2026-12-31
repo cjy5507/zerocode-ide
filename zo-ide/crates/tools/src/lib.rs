@@ -94,9 +94,7 @@ pub use misc_tools::{
 pub use misc_tools::{
     command_guard_path, jev_command_guard_mode_from, jev_tool_text_guard_mode_from,
     note_tool_guard_turn, tool_text_guard_path, CommandGuardLabelRow, CommandGuardRow,
-    ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE,
-    TOOL_GUARD_OUTCOME_ANSWERED,
-    TOOL_TEXT_GUARD_FILE,
+    ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, TOOL_GUARD_OUTCOME_ANSWERED,
 };
 pub use misc_tools::{
     note_loaded_skill, note_search_answer, skill_search, skill_search_mode_from,
@@ -145,7 +143,7 @@ pub use misc_tools::{
 };
 pub use misc_tools::push_notification::{
     push_road, road_note, shape_message, KeyboardPresence, PushLimits, PushNotice, PushRoad,
-    PushSurface, PUSH_NOTIFICATION_TOOL,
+    PushSurface,
 };
 pub use registry::{
     deferred_tool_manifest_section, deferred_tool_manifest_section_for, harness_tool_set,

@@ -104,7 +104,7 @@ pub use bash::{
 pub use bash::end_process_tree_command;
 pub use bash::TOOL_CHILD_ENV;
 pub use tool_cancel::{
-    ToolCancelSignal, ToolCancelWatch, ToolDispatchOutcome, CANCELLED_TOOL_RESULT,
+    ToolCancelSignal, ToolCancelWatch, CANCELLED_TOOL_RESULT,
 };
 
 #[must_use]
@@ -174,7 +174,7 @@ pub use conversation::{
     NETWORK_WAIT_MAX_BACKOFF,
 };
 pub use conversation::{
-    auto_compaction_tail_budget, auto_compaction_threshold_for_model, auto_compaction_threshold_from_env, bash_result_exited_zero, MICROCOMPACT_MIN_OUTPUT_BYTES,
+    auto_compaction_tail_budget, auto_compaction_threshold_for_model, bash_result_exited_zero, MICROCOMPACT_MIN_OUTPUT_BYTES,
     format_kilo_tokens, COMPACTION_SUMMARY_DEADLINE,
     declare_attendance, declare_classifier_fallback, declared_attendance,
     declared_classifier_fallback, env_deadline_extension, env_turn_budgets,

@@ -9,7 +9,7 @@ pub mod user_preferences;
 
 pub use classification::{
     MemoryClassification, MemoryKind, MemoryScope, MemorySource, classify_memory_body,
-    memory_body_has_classification_metadata, with_memory_scope_metadata,
+    with_memory_scope_metadata,
 };
 pub use model_tag::MemoryModelTag;
 

@@ -112,12 +112,6 @@ use super::shadow_ledger::{append_shadow_row, now_ms, unix_millis, SHADOW_LEDGER
 /// word, because the one counter every seat shares reads it.
 pub const TOOL_GUARD_OUTCOME_ANSWERED: &str = ANSWERED_OUTCOME;
 
-/// The command guard's ledger file — the use table's name for it.
-pub const COMMAND_GUARD_FILE: &str = COMMAND_GUARD.ledger;
-
-/// The tool text guard's ledger file.
-pub const TOOL_TEXT_GUARD_FILE: &str = TOOL_TEXT_GUARD.ledger;
-
 /// What each of the command guard's Nouls is called in the line an acting
 /// guard adds.
 const COMMAND_NOTE_NAMES: [(&str, &str); 2] = [

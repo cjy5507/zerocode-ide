@@ -164,23 +164,6 @@ fn new_input_tokens_saturates_when_cache_exceeds_input() {
 }
 
 #[test]
-fn new_input_summary_line_format() {
-    let mut tracker = UsageTracker::new();
-    tracker.record(TokenUsage {
-        input_tokens: 50,
-        output_tokens: 10,
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: 0,
-        output_tokens_details: None,
-    });
-    let line = tracker.new_input_summary_line();
-    assert!(
-        line.contains("new_input_tokens_cumulative=50"),
-        "unexpected line: {line}"
-    );
-}
-
-#[test]
 fn reconstructs_usage_from_session_messages() {
     let mut session = Session::new();
     session.messages = std::sync::Arc::new(vec![ConversationMessage {

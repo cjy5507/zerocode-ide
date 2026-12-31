@@ -85,13 +85,4 @@ impl UsageTracker {
     pub fn cumulative_new_input_tokens(&self) -> u32 {
         self.cumulative_new_input_tokens
     }
-
-    /// Returns a one-line summary of cumulative new-input-token consumption.
-    #[must_use]
-    pub fn new_input_summary_line(&self) -> String {
-        format!(
-            "new_input_tokens_cumulative={}",
-            self.cumulative_new_input_tokens
-        )
-    }
 }

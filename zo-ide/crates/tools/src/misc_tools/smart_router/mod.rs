@@ -50,8 +50,7 @@ pub use rerank_shadow::{
 };
 pub use tool_guard::{
     command_guard_path, note_tool_guard_turn, tool_text_guard_path, CommandGuardLabelRow, CommandGuardRow,
-    ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, COMMAND_GUARD_FILE, TOOL_GUARD_OUTCOME_ANSWERED,
-    TOOL_TEXT_GUARD_FILE,
+    ToolGuardJudge, ToolTextGuardLabelRow, ToolTextGuardRow, TOOL_GUARD_OUTCOME_ANSWERED,
 };
 pub(crate) use skill_search::note_turn_load;
 pub use skill_search::{
