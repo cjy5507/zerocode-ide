@@ -211,7 +211,6 @@ pub(super) fn phase_agent_input(
         tool_call_id: None,
         mcp_passthrough: None,
         api_concurrency: None,
-        time_budget: None,
         prior_failures,
         route_reason: None,
         route_role: None,

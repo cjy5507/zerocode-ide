@@ -56,9 +56,6 @@ pub(crate) struct AgentJob {
     /// (`judged_agent`), which is the work this spawn actually serves.
     /// `None` on a bare harness and wherever no turn declared an attempt.
     pub parent_attempt: Option<String>,
-    /// Optional per-agent wall-clock budget. `None` leaves the spawned turn
-    /// unbounded; callers that need a hard kill must pass an explicit budget.
-    pub time_budget: Option<Duration>,
     /// Optional thinking budget chosen by the sub-agent model router. `None`
     /// keeps the provider default; GPT hard/deep routes set this so gpt-5.5
     /// receives the effort tier that matches the delegated task.
@@ -178,9 +175,6 @@ impl AgentJob {
                     .or_else(|| self.manifest.resolved_model.clone()),
             },
             effort: self.route_effort.map(|effort| effort_word(effort).to_string()),
-            time_budget_ms: self
-                .time_budget
-                .map(|budget| u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)),
             schema: self.schema.clone(),
             // Where the child works. An `Agent` call that named no directory
             // means "the parent's own", which for a THREAD is simply the
@@ -1409,12 +1403,6 @@ fn run_agent_job_on<C: runtime::ApiClient>(
         runtime::HookEvent::SubagentStart,
         &subagent_hook_context(job, "running", None, None),
     );
-    // Only explicit budgets are hard deadlines. Workflow phase agents pass
-    // `None` because the user needs their real result instead of a synthetic
-    // "agent exceeded its time budget" failure.
-    if let Some(deadline) = agent_deadline(std::time::Instant::now(), job.time_budget) {
-        runtime.set_deadline(deadline);
-    }
     // Cost circuit breakers (output/input tokens), same env-driven defaults as
     // every other turn host. Sub-agents bill on their own runtimes, so without
     // these a parent could route unbounded generation — or a cache-dead
@@ -1779,13 +1767,6 @@ fn agent_error_is_cancelled(error: &str) -> bool {
     error.to_ascii_lowercase().contains("agent cancelled")
 }
 
-fn agent_deadline(
-    now: std::time::Instant,
-    time_budget: Option<Duration>,
-) -> Option<std::time::Instant> {
-    time_budget.map(|budget| now + budget)
-}
-
 #[cfg(test)]
 mod caps_tests {
     use super::{
@@ -1835,7 +1816,7 @@ mod tests {
         AgentContinuationState, AgentJob, AgentOutput, AgentTerminalDisposition, AgentTurnStep,
         SPAWNED_AGENT_MAX_BUDGET_CONTINUATIONS, SPAWNED_AGENT_MAX_ITERATIONS,
         SPAWNED_AGENT_MAX_TOOL_CALLS, agent_budget_continuation_prompt,
-        agent_budget_exhausted_result, agent_budget_wrap_up_prompt, agent_deadline,
+        agent_budget_exhausted_result, agent_budget_wrap_up_prompt,
         agent_result_or_diagnostic, agent_terminal_disposition, agent_turn_made_progress,
         agent_turn_step,
         agent_wrap_up_eligible, agent_wrap_up_tool_allowance,
@@ -2221,22 +2202,6 @@ mod tests {
                 "must not advise raising the budget: {out}",
             );
         }
-    }
-
-    #[test]
-    fn spawned_agents_default_to_no_wall_clock_deadline() {
-        assert!(
-            agent_deadline(std::time::Instant::now(), None).is_none(),
-            "omitted budgets should wait for the actual agent result"
-        );
-    }
-
-    #[test]
-    fn spawned_agents_honor_explicit_wall_clock_budget() {
-        let now = std::time::Instant::now();
-        let deadline = agent_deadline(now, Some(Duration::from_secs(20 * 60)))
-            .expect("explicit budget should set a deadline");
-        assert_eq!(deadline.duration_since(now), Duration::from_secs(20 * 60));
     }
 
     #[test]
@@ -3087,7 +3052,6 @@ mod tests {
             workflow_member: false,
             one_shot: false,
             parent_attempt: None,
-            time_budget: None,
             thinking_budget_tokens: None,
             route_effort: None,
             api_concurrency: None,
@@ -3267,7 +3231,6 @@ mod tests {
             workflow_member: false,
             one_shot: false,
             parent_attempt: None,
-            time_budget: None,
             thinking_budget_tokens: None,
             route_effort: None,
             api_concurrency: None,
@@ -3282,10 +3245,6 @@ mod tests {
             transcript_path: None,
             resume: false,
         }
-    }
-
-    fn epoch(secs: u64) -> std::time::SystemTime {
-        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
     fn launched(plan: Option<av::LoopPlan>) -> super::super::AgentInput {
@@ -3307,19 +3266,17 @@ mod tests {
     }
 
     /// A first implementation attempt as the loop meets it: rooted in its own
-    /// checkout, under a restrictive mode, with a finite budget that began at
-    /// epoch second 1000, on a person-pinned model, effort and `large` route.
+    /// checkout, under a restrictive mode, on a person-pinned model, effort and
+    /// `large` route.
     fn contracted_implementer(cwd: &std::path::Path) -> AgentJob {
         let mut job = reviewer_job(None, Some("parent-session-model"), "Refactor the parser and update its tests.");
         job.manifest = verdict_test_manifest("impl-1", "Refactor");
-        job.manifest.started_at = Some("1000".to_string());
         job.manifest.model = Some("pinned-implementer-model".to_string());
         job.manifest.route_source = Some("pin".to_string());
         job.manifest.route_role = Some("coding".to_string());
         job.manifest.route_complexity = Some("large".to_string());
         job.cwd = Some(cwd.to_path_buf());
         job.permission_mode = Some(runtime::PermissionMode::WorkspaceWrite);
-        job.time_budget = Some(Duration::from_secs(600));
         job.route_effort = Some(api::EffortLevel::High);
         job
     }
@@ -3339,7 +3296,7 @@ mod tests {
             description: "refactor parser".to_string(),
             prompt: "Refactor the parser.".to_string(),
             subagent_type: Some("Refactor".to_string()),
-            contract: av::ExecutionContract::of(&implementer, epoch(0)),
+            contract: av::ExecutionContract::of(&implementer),
             round,
             repair_target: None,
         }
@@ -3347,9 +3304,9 @@ mod tests {
 
     /// P2 live: an unattended, completed implementation spawn plans a verifier
     /// bound to it (`judged_agent`, verdict schema, round 1) that works in the
-    /// implementer's checkout, under its permission ceiling and on what is left
-    /// of its budget — never the process cwd or a fresh window; attended turns,
-    /// a verifier itself, and workflow members plan nothing.
+    /// implementer's checkout and under its permission ceiling, never in the
+    /// process cwd; attended turns, a verifier itself, and workflow members plan
+    /// nothing.
     #[test]
     fn a_completed_unattended_implementation_spawn_plans_its_verifier() {
         let _env = VerdictTestEnv::setup("auto-verify-plan");
@@ -3357,7 +3314,7 @@ mod tests {
         let job = contracted_implementer(&checkout);
         let completion = passing_completion(None);
 
-        let plan = launched(av::plan_auto_verify(&job, &completion, runtime::Attendance::Unattended, None, epoch(1100)));
+        let plan = launched(av::plan_auto_verify(&job, &completion, runtime::Attendance::Unattended, None));
         // Bound to the attempt that just finished — identity and route frozen.
         let judged = plan.judged_agent.as_ref().expect("bound to the implementer's attempt");
         assert_eq!((judged.agent_id.as_str(), judged.run_generation), ("impl-1", 0));
@@ -3368,7 +3325,6 @@ mod tests {
         assert!(plan.one_shot);
         assert_eq!(plan.cwd.as_deref(), Some(checkout.as_path()), "the verifier inspects the implementer's checkout");
         assert_eq!(plan.parent_permission_mode, Some(runtime::PermissionMode::WorkspaceWrite));
-        assert_eq!(plan.time_budget, Some(Duration::from_secs(500)), "what is left of 1000+600 at 1100");
         assert!(plan.route_model.is_none() && plan.route_effort.is_none(), "the reviewer keeps its own route");
         let loop_state = plan.verify_loop.expect("loop state rides the verifier");
         assert_eq!(loop_state.round, 1);
@@ -3376,19 +3332,17 @@ mod tests {
         assert_eq!(loop_state.contract.route_complexity.as_deref(), Some("large"));
         assert!(loop_state.repair_target.is_none());
 
-        let attended = av::plan_auto_verify(&job, &completion, runtime::Attendance::Attended, None, epoch(1100));
+        let attended = av::plan_auto_verify(&job, &completion, runtime::Attendance::Attended, None);
         assert!(attended.is_none());
-        assert!(av::plan_auto_verify(&job, &completion, runtime::Attendance::Unattended, Some("off"), epoch(1100)).is_none());
+        assert!(av::plan_auto_verify(&job, &completion, runtime::Attendance::Unattended, Some("off")).is_none());
         let mut member = job.clone();
         member.workflow_member = true;
-        assert!(av::plan_auto_verify(&member, &completion, runtime::Attendance::Unattended, None, epoch(1100)).is_none());
+        assert!(av::plan_auto_verify(&member, &completion, runtime::Attendance::Unattended, None).is_none());
         let judge = reviewer_job(Some("impl-1"), Some("parent-session-model"), "judge impl-1");
-        assert!(av::plan_auto_verify(&judge, &completion, runtime::Attendance::Unattended, None, epoch(1100)).is_none());
-        let mut first_failed = job.clone();
-        first_failed.time_budget = None;
+        assert!(av::plan_auto_verify(&judge, &completion, runtime::Attendance::Unattended, None).is_none());
         let failed = AgentCompletion { status: "failed".to_string(), ..passing_completion(None) };
         assert!(
-            av::plan_auto_verify(&first_failed, &failed, runtime::Attendance::Unattended, None, epoch(1100)).is_none(),
+            av::plan_auto_verify(&job, &failed, runtime::Attendance::Unattended, None).is_none(),
             "a first attempt that failed is its own red; no loop exists yet"
         );
     }
@@ -3420,30 +3374,29 @@ mod tests {
             .expect("the helper starts");
             let job = started.expect("a job");
             let plan =
-                av::plan_auto_verify(&job, &passing_completion(None), runtime::Attendance::Unattended, None, epoch(0));
+                av::plan_auto_verify(&job, &passing_completion(None), runtime::Attendance::Unattended, None);
             assert_eq!(matches!(plan, Some(av::LoopPlan::Launch(_))), checked, "{tools}: {plan:?}");
         }
     }
 
     /// P2 live: the verifier's failing verdict plans an implementer retry that
     /// carries the finding, the round and the WHOLE saved contract — checkout,
-    /// ceiling, remaining budget, the pinned model/effort and the routed
-    /// complexity — until the difficulty ceiling, where the loop stops with
-    /// an explicit receipt; a pass plans nothing, an unusable or unfinished
-    /// verifier stops.
+    /// ceiling, the pinned model/effort and the routed complexity — until the
+    /// difficulty ceiling, where the loop stops with an explicit receipt; a pass
+    /// plans nothing, an unusable or unfinished verifier stops.
     #[test]
     fn a_failing_verdict_plans_a_retry_until_the_ceiling() {
         let _env = VerdictTestEnv::setup("auto-verify-retry");
         let checkout = std::path::PathBuf::from("/nonexistent/checkout-a");
         let mut implementer = contracted_implementer(&checkout);
         implementer.manifest.route_complexity = Some("medium".to_string());
-        let first = launched(av::plan_auto_verify(&implementer, &passing_completion(None), runtime::Attendance::Unattended, None, epoch(1100)))
+        let first = launched(av::plan_auto_verify(&implementer, &passing_completion(None), runtime::Attendance::Unattended, None))
             .verify_loop
             .expect("loop state");
         let verifier = |round: u32| verifier_carrying("impl-1", av::VerifyLoop { round, ..first.clone() });
         let failing = failing("missing test", "empty input panics");
 
-        let retry = launched(av::plan_retry(&verifier(1), &failing, runtime::Attendance::Unattended, None, epoch(1200)));
+        let retry = launched(av::plan_retry(&verifier(1), &failing, runtime::Attendance::Unattended, None));
         assert_eq!(retry.subagent_type.as_deref(), Some("Refactor"));
         assert!(retry.prompt.starts_with("Refactor the parser and update its tests."));
         assert!(retry.prompt.contains(av::VERIFY_FINDING_MARKER));
@@ -3452,7 +3405,6 @@ mod tests {
         assert!(retry.judged_agent.is_none(), "the implementer judges nobody");
         assert_eq!(retry.cwd.as_deref(), Some(checkout.as_path()), "the repair works where the implementer did");
         assert_eq!(retry.parent_permission_mode, Some(runtime::PermissionMode::WorkspaceWrite), "never broader");
-        assert_eq!(retry.time_budget, Some(Duration::from_secs(400)), "the budget does not restart");
         assert_eq!(retry.route_model.as_deref(), Some("pinned-implementer-model"), "the pin binds the repair");
         assert_eq!(retry.route_source.as_deref(), Some("pin"));
         assert_eq!(retry.route_effort, Some(api::EffortLevel::High));
@@ -3466,7 +3418,7 @@ mod tests {
         let mut retried = reviewer_job(None, Some("parent-session-model"), &retry.prompt);
         retried.manifest = verdict_test_manifest("impl-2", "Refactor");
         retried.verify_loop = retry.verify_loop.clone();
-        let again = launched(av::plan_auto_verify(&retried, &passing_completion(None), runtime::Attendance::Unattended, None, epoch(1300)));
+        let again = launched(av::plan_auto_verify(&retried, &passing_completion(None), runtime::Attendance::Unattended, None));
         let again = again.verify_loop.expect("loop state");
         assert_eq!(again.round, 2);
         assert_eq!(again.contract.route_complexity.as_deref(), Some("medium"));
@@ -3474,20 +3426,20 @@ mod tests {
         let ceiling = u32::try_from(av::ceiling_for(Some("medium"))).unwrap();
         assert!(
             matches!(
-                stopped(av::plan_retry(&verifier(ceiling), &failing, runtime::Attendance::Unattended, None, epoch(1200))),
+                stopped(av::plan_retry(&verifier(ceiling), &failing, runtime::Attendance::Unattended, None)),
                 av::LoopStop::CeilingReached { .. }
             ),
             "at the ceiling the loop stops, explicitly"
         );
         let passing = passing_completion(Some(serde_json::json!({"verdict": "pass", "coverage": "tests"})));
-        assert!(av::plan_retry(&verifier(1), &passing, runtime::Attendance::Unattended, None, epoch(1200)).is_none());
+        assert!(av::plan_retry(&verifier(1), &passing, runtime::Attendance::Unattended, None).is_none());
         assert_eq!(
-            stopped(av::plan_retry(&verifier(1), &passing_completion(None), runtime::Attendance::Unattended, None, epoch(1200))),
+            stopped(av::plan_retry(&verifier(1), &passing_completion(None), runtime::Attendance::Unattended, None)),
             av::LoopStop::UnusableVerdict
         );
         let crashed = AgentCompletion { status: "failed".to_string(), ..passing_completion(None) };
         assert_eq!(
-            stopped(av::plan_retry(&verifier(1), &crashed, runtime::Attendance::Unattended, None, epoch(1200))),
+            stopped(av::plan_retry(&verifier(1), &crashed, runtime::Attendance::Unattended, None)),
             av::LoopStop::VerifierDidNotFinish { status: "failed".to_string() }
         );
     }
@@ -3499,7 +3451,7 @@ mod tests {
     fn the_routed_complexity_survives_every_round_of_the_loop() {
         let state = loop_at(2, "large");
         let verifier = verifier_carrying("impl-2", state);
-        let next = launched(av::plan_retry(&verifier, &failing("new", "another defect"), runtime::Attendance::Unattended, None, epoch(10)));
+        let next = launched(av::plan_retry(&verifier, &failing("new", "another defect"), runtime::Attendance::Unattended, None));
         assert_eq!(next.verify_loop.expect("loop state").round, 3, "Large still retries after round 2");
         assert!(av::ceiling_for(Some("large")) > av::ceiling_for(None), "premise: the label is what buys round 3");
     }
@@ -3512,67 +3464,17 @@ mod tests {
     fn the_same_finding_after_a_repair_stops_the_loop_and_a_new_one_retries() {
         let first = loop_at(1, "large");
         let found = failing("missing test", "empty input panics");
-        let repair = launched(av::plan_retry(&verifier_carrying("impl-1", first), &found, runtime::Attendance::Unattended, None, epoch(10)));
+        let repair = launched(av::plan_retry(&verifier_carrying("impl-1", first), &found, runtime::Attendance::Unattended, None));
         let after_repair = verifier_carrying("impl-2", repair.verify_loop.expect("loop state"));
 
         assert_eq!(
-            stopped(av::plan_retry(&after_repair, &found, runtime::Attendance::Unattended, None, epoch(20))),
+            stopped(av::plan_retry(&after_repair, &found, runtime::Attendance::Unattended, None)),
             av::LoopStop::RepeatedFinding { finding: "missing test: empty input panics".to_string() },
             "the repair left the same finding standing"
         );
         let changed = failing("missing test", "the null case panics now");
-        let next = launched(av::plan_retry(&after_repair, &changed, runtime::Attendance::Unattended, None, epoch(20)));
+        let next = launched(av::plan_retry(&after_repair, &changed, runtime::Attendance::Unattended, None));
         assert_eq!(next.verify_loop.expect("loop state").round, 3);
-    }
-
-    /// One deadline for the whole loop: each spawn gets what is LEFT of the
-    /// first implementer's budget, and a repaired implementer's own later
-    /// start never re-opens the window.
-    #[test]
-    fn the_loop_deadline_never_restarts() {
-        let checkout = std::path::PathBuf::from("/nonexistent/checkout-a");
-        let implementer = contracted_implementer(&checkout);
-        let state = launched(av::plan_auto_verify(&implementer, &passing_completion(None), runtime::Attendance::Unattended, None, epoch(1100)))
-            .verify_loop
-            .expect("loop state");
-        assert_eq!(state.contract.deadline, Some(epoch(1600)));
-        let verifier = verifier_carrying("impl-1", state);
-        let found = failing("missing test", "empty input panics");
-        assert_eq!(
-            launched(av::plan_retry(&verifier, &found, runtime::Attendance::Unattended, None, epoch(1500))).time_budget,
-            Some(Duration::from_secs(100))
-        );
-        assert_eq!(
-            stopped(av::plan_retry(&verifier, &found, runtime::Attendance::Unattended, None, epoch(1600))),
-            av::LoopStop::DeadlineSpent
-        );
-
-        let repair = launched(av::plan_retry(&verifier, &found, runtime::Attendance::Unattended, None, epoch(1200)));
-        let mut repaired = reviewer_job(None, Some("parent-session-model"), &repair.prompt);
-        repaired.manifest = verdict_test_manifest("impl-2", "Refactor");
-        repaired.manifest.started_at = Some("1500".to_string());
-        repaired.time_budget = repair.time_budget;
-        repaired.verify_loop = repair.verify_loop;
-        assert_eq!(
-            stopped(av::plan_auto_verify(&repaired, &passing_completion(None), runtime::Attendance::Unattended, None, epoch(1650))),
-            av::LoopStop::DeadlineSpent,
-            "the repair's own start (1500) must not buy a new window"
-        );
-    }
-
-    #[test]
-    fn an_unrepresentable_finite_budget_stops_instead_of_becoming_unbounded() {
-        let mut job = contracted_implementer(std::path::Path::new("/nonexistent/checkout-a"));
-        job.time_budget = Some(Duration::MAX);
-        let now = epoch(1100);
-        assert_eq!(av::ExecutionContract::of(&job, now).budget_at(now), av::Budget::Spent);
-    }
-
-    #[test]
-    fn an_unrepresentable_manifest_start_keeps_a_finite_budget_without_panicking() {
-        let mut job = contracted_implementer(std::path::Path::new("/nonexistent/checkout-a"));
-        job.manifest.started_at = Some(u64::MAX.to_string());
-        assert_eq!(av::ExecutionContract::of(&job, epoch(1100)).deadline, Some(epoch(1700)));
     }
 
     /// A repair the loop spawned that ends without completing is a loop
@@ -3584,10 +3486,10 @@ mod tests {
         repaired.verify_loop = Some(loop_at(2, "large"));
         let stopped_run = AgentCompletion { status: "stopped".to_string(), ..passing_completion(None) };
         assert_eq!(
-            stopped(av::plan_auto_verify(&repaired, &stopped_run, runtime::Attendance::Unattended, None, epoch(10))),
+            stopped(av::plan_auto_verify(&repaired, &stopped_run, runtime::Attendance::Unattended, None)),
             av::LoopStop::RepairDidNotFinish { status: "stopped".to_string() }
         );
-        assert!(av::plan_auto_verify(&repaired, &stopped_run, runtime::Attendance::Attended, None, epoch(10)).is_none());
+        assert!(av::plan_auto_verify(&repaired, &stopped_run, runtime::Attendance::Attended, None).is_none());
     }
 
     /// The receipt names the work the loop was verifying, is a failure, and
@@ -3618,7 +3520,7 @@ mod tests {
 
     /// The whole loop through the REAL input→job constructor, with a fake
     /// spawn capturing each job: implementer (checkout A, not the process
-    /// cwd; workspace-write; 600 s from t=1000; pinned model/effort; `large`)
+    /// cwd; workspace-write; pinned model/effort; `large`)
     /// → verifier → failing verdict → repair → verifier → changed finding →
     /// retry allowed at round 3; the same finding again → stop; and a
     /// verifier whose spawn cannot start → an explicit launch-failed stop.
@@ -3646,17 +3548,15 @@ mod tests {
         let unattended = runtime::Attendance::Unattended;
         let implementer = contracted_implementer(&checkout);
 
-        let verifier_1 = run(av::plan_auto_verify(&implementer, &passing_completion(None), unattended, None, epoch(1100)), &implementer);
+        let verifier_1 = run(av::plan_auto_verify(&implementer, &passing_completion(None), unattended, None), &implementer);
         assert_eq!(verifier_1.judged_agent.as_ref().map(|judged| judged.agent_id.as_str()), Some("impl-1"));
         assert_eq!(verifier_1.cwd.as_deref(), Some(checkout.as_path()));
         assert_eq!(verifier_1.permission_mode, Some(runtime::PermissionMode::WorkspaceWrite), "no broader than the implementer");
-        assert_eq!(verifier_1.time_budget, Some(Duration::from_secs(500)));
 
         let finding_1 = failing("missing test", "empty input panics");
-        let repair = run(av::plan_retry(&verifier_1, &finding_1, unattended, None, epoch(1200)), &verifier_1);
+        let repair = run(av::plan_retry(&verifier_1, &finding_1, unattended, None), &verifier_1);
         assert_eq!(repair.cwd.as_deref(), Some(checkout.as_path()), "the repair edits checkout A");
         assert_eq!(repair.permission_mode, Some(runtime::PermissionMode::WorkspaceWrite));
-        assert_eq!(repair.time_budget, Some(Duration::from_secs(400)));
         assert_eq!(repair.manifest.model.as_deref(), Some("pinned-implementer-model"), "the person pin binds");
         assert_eq!(repair.manifest.route_source.as_deref(), Some("pin"));
         assert_eq!(repair.route_effort, Some(api::EffortLevel::High));
@@ -3669,31 +3569,29 @@ mod tests {
         calm.manifest.model = Some("parent-session-model".to_string());
         calm.manifest.route_source = None;
         calm.route_effort = Some(api::EffortLevel::Low);
-        let judging = run(av::plan_auto_verify(&calm, &passing_completion(None), unattended, None, epoch(1100)), &calm);
-        let calm_repair = run(av::plan_retry(&judging, &finding_1, unattended, None, epoch(1200)), &judging);
+        let judging = run(av::plan_auto_verify(&calm, &passing_completion(None), unattended, None), &calm);
+        let calm_repair = run(av::plan_retry(&judging, &finding_1, unattended, None), &judging);
         assert_eq!(
             (calm_repair.route_effort, calm_repair.thinking_budget_tokens),
             (Some(api::EffortLevel::Low), Some(api::EffortLevel::Low.preset_budget_tokens()))
         );
 
-        let verifier_2 = run(av::plan_auto_verify(&repair, &passing_completion(None), unattended, None, epoch(1300)), &repair);
+        let verifier_2 = run(av::plan_auto_verify(&repair, &passing_completion(None), unattended, None), &repair);
         let state_2 = verifier_2.verify_loop.clone().expect("loop state");
         assert_eq!(state_2.round, 2);
         assert_eq!(state_2.contract.route_complexity.as_deref(), Some("large"), "round 2 still reads Large");
         assert_eq!(verifier_2.cwd.as_deref(), Some(checkout.as_path()));
-        assert_eq!(verifier_2.time_budget, Some(Duration::from_secs(300)));
 
         let changed = failing("missing test", "the null case panics now");
-        let round_3 = launched(av::plan_retry(&verifier_2, &changed, unattended, None, epoch(1350)));
+        let round_3 = launched(av::plan_retry(&verifier_2, &changed, unattended, None));
         assert_eq!(round_3.verify_loop.expect("loop state").round, 3, "Large's ceiling, not Unknown's");
-        assert_eq!(round_3.time_budget, Some(Duration::from_secs(250)));
         assert!(matches!(
-            stopped(av::plan_retry(&verifier_2, &finding_1, unattended, None, epoch(1350))),
+            stopped(av::plan_retry(&verifier_2, &finding_1, unattended, None)),
             av::LoopStop::RepeatedFinding { .. }
         ));
 
         let cannot_start = av::settle(
-            av::plan_auto_verify(&implementer, &passing_completion(None), unattended, None, epoch(1100)).expect("a plan"),
+            av::plan_auto_verify(&implementer, &passing_completion(None), unattended, None).expect("a plan"),
             &implementer,
             |_job| Err(crate::ToolError::Execution("no worker slot".to_string())),
         );
@@ -3808,7 +3706,6 @@ mod tests {
             &passing_completion(None),
             runtime::Attendance::Unattended,
             None,
-            epoch(1100),
         ));
         let mut resumed = implementer.manifest.clone();
         resumed.run_generation = 1;

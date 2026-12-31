@@ -482,9 +482,6 @@ pub struct ResolvedHarness {
     /// The reasoning tier, in zo's own spelling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// A hard wall-clock budget, when the spawn set one.
-    #[serde(rename = "timeBudgetMs", default, skip_serializing_if = "Option::is_none")]
-    pub time_budget_ms: Option<u64>,
     /// The structured-output schema the parent expects the answer in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<serde_json::Value>,
@@ -753,12 +750,12 @@ impl Limits {
         limits
     }
 
-    /// What ends one pane turn: a limit the caller named (`time_budget`) or
-    /// the person's settings named is a wall-clock promise; otherwise the
-    /// turn runs as long as the child keeps making progress.
+    /// What ends one pane turn: a limit the person's settings named is a
+    /// wall-clock promise; otherwise the turn runs as long as the child keeps
+    /// making progress.
     #[must_use]
-    pub fn pane_budget(&self, named: Option<Duration>) -> PaneBudget {
-        match AgeRule::of(named.or(self.pane_wall), self.pane_quiet) {
+    pub fn pane_budget(&self) -> PaneBudget {
+        match AgeRule::of(self.pane_wall, self.pane_quiet) {
             AgeRule::Wall(limit) => PaneBudget::Wall(limit),
             AgeRule::Quiet(limit) => PaneBudget::Quiet {
                 limit,
@@ -2479,7 +2476,6 @@ mod tests {
                 effective: Some("claude-fable-5-1".to_string()),
             },
             effort: Some("high".to_string()),
-            time_budget_ms: Some(60_000),
             schema: Some(serde_json::json!({"type": "object", "properties": {"b": {}, "a": {}}})),
             cwd: Some(PathBuf::from("/tmp/tree")),
             registry_locator: Some(PathBuf::from("/tmp/agents/registries/session-9.json")),
@@ -2622,9 +2618,9 @@ mod tests {
         // Nobody named a wall clock: the turn runs while the child works.
         assert_eq!(limits.pane_wall, None);
         assert!(
-            matches!(limits.pane_budget(None), PaneBudget::Quiet { limit, .. } if limit == defaults.pane_quiet),
+            matches!(limits.pane_budget(), PaneBudget::Quiet { limit, .. } if limit == defaults.pane_quiet),
             "{:?}",
-            limits.pane_budget(None)
+            limits.pane_budget()
         );
 
         // `paneBudgetMs` keeps the meaning it had when it was written — a
@@ -2635,12 +2631,7 @@ mod tests {
         let limits = Limits::from_settings(Some(&settings));
         assert_eq!(limits.pane_quiet, Duration::from_millis(900_000));
         assert_eq!(limits.pane_ask_poll, Duration::from_millis(4_000));
-        assert_eq!(limits.pane_budget(None), PaneBudget::Wall(Duration::from_millis(7_200_000)));
-        // A caller's own limit is the nearer promise.
-        assert_eq!(
-            limits.pane_budget(Some(Duration::from_secs(5))),
-            PaneBudget::Wall(Duration::from_secs(5))
-        );
+        assert_eq!(limits.pane_budget(), PaneBudget::Wall(Duration::from_millis(7_200_000)));
     }
 
     /// Turn results are one axis of files, and the closing document is
@@ -3420,7 +3411,7 @@ mod tests {
         let tmux = Tmux::at(fake_tmux(directory.path(), "'%9'"));
         let child = directory.path().join("agent-8");
         std::fs::create_dir_all(&child).expect("mkdir");
-        let budget = Limits::default().pane_budget(None);
+        let budget = Limits::default().pane_budget();
         let answer_at = Limits::default().pane_quiet + Duration::from_secs(60);
         let agent = |elapsed: Duration| {
             work_on_transcript(&child, &format!(r#"{{"type":"tool_use","at":{}}}"#, elapsed.as_secs()));
@@ -3448,7 +3439,7 @@ mod tests {
             pane_quiet: limit,
             ..Limits::default()
         }
-        .pane_budget(None)
+        .pane_budget()
     }
 
     /// A child's channel that answers every `session.list` the way a child
@@ -3639,7 +3630,7 @@ mod tests {
         let agent = |_| work_on_transcript(&child, r#"{"type":"tool_use"}"#);
         let clock = SteppedClock::new(Duration::from_secs(60), &agent);
         let limit = Duration::from_secs(30 * 60);
-        let named = Limits::default().pane_budget(Some(limit));
+        let named = Limits { pane_wall: Some(limit), ..Limits::default() }.pane_budget();
         assert_eq!(named, PaneBudget::Wall(limit));
         let outcome = wait_for_turn_result_on(&clock, &tmux, &child, "%9", 1, named, &|| false, &|| {});
         assert_eq!(outcome, PaneOutcome::TimedOut);

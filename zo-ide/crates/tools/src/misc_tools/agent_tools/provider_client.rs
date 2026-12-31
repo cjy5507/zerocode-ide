@@ -91,9 +91,6 @@ pub(crate) struct ProviderRuntimeClient {
     /// timed-out agent. `None` on paths that never register a cancel signal
     /// (tests).
     cancel_signal: Option<runtime::HookAbortSignal>,
-    /// When the agent's own time budget ends; a wait for the network ends
-    /// there too. `None` without a budget.
-    deadline: Option<std::time::Instant>,
     /// Manifest to stamp with live wait-phase (`currentPhase`) and streamed
     /// output tail (`outputTail`) so the parent HUD / agent viewer shows what
     /// this agent is actually doing — including the invisible waits (governor
@@ -359,7 +356,6 @@ impl ProviderRuntimeClient {
             api_concurrency,
             rate_limit_fallback_models: rate_limit_fallback_models.into(),
             cancel_signal,
-            deadline: None,
             manifest_path: None,
             run_generation: None,
             agent_identity: None,
@@ -388,12 +384,6 @@ impl ProviderRuntimeClient {
 
     pub(super) fn with_manifest_path(mut self, path: std::path::PathBuf) -> Self {
         self.manifest_path = Some(path);
-        self
-    }
-
-    /// The agent's time budget, counted from now.
-    pub(super) fn with_time_budget(mut self, budget: Option<std::time::Duration>) -> Self {
-        self.deadline = budget.and_then(|budget| std::time::Instant::now().checked_add(budget));
         self
     }
 
@@ -634,10 +624,7 @@ impl ProviderRuntimeClient {
         {
             return false;
         }
-        let ends = *ends.get_or_insert_with(|| {
-            let ceiling = std::time::Instant::now() + runtime::NETWORK_WAIT_CEILING;
-            self.deadline.map_or(ceiling, |deadline| deadline.min(ceiling))
-        });
+        let ends = *ends.get_or_insert_with(|| std::time::Instant::now() + runtime::NETWORK_WAIT_CEILING);
         let mut pause = runtime::NETWORK_WAIT_INITIAL_BACKOFF;
         while std::time::Instant::now() < ends {
             stamp_phase(
@@ -2118,7 +2105,6 @@ impl ProviderRuntimeClient {
             api_concurrency: None,
             rate_limit_fallback_models: std::collections::VecDeque::new(),
             cancel_signal: None,
-            deadline: None,
             manifest_path: None,
             agent_identity: None,
         }
@@ -2598,7 +2584,9 @@ mod tests {
             driver.handle().clone(),
         );
         // Whatever wait begins is over at once.
-        agent.deadline = Some(std::time::Instant::now());
+        let stop = runtime::HookAbortSignal::new();
+        stop.abort();
+        agent.cancel_signal = Some(stop);
         let lost = api::ApiError::Io(std::io::Error::other(
             "error sending request for url (http://nonexistent.invalid/v1/messages)",
         ));

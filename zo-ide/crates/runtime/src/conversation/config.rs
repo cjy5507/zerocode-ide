@@ -299,10 +299,9 @@ where
     }
 
     /// Set a wall-clock deadline for the turn. Once passed, the agentic loop stops
-    /// at the next iteration boundary with a "time budget" error instead of
-    /// running on. Used to bound spawned sub-agents (the foreground turn leaves it
-    /// unset, i.e. unbounded). Cooperative: a single in-flight provider stream
-    /// still completes before the check, so the bound is to the nearest iteration.
+    /// at the next iteration boundary with its time budget named instead of
+    /// running on. Cooperative: a single in-flight provider stream still completes
+    /// before the check, so the bound is to the nearest iteration.
     pub fn set_deadline(&mut self, deadline: std::time::Instant) {
         self.deadline = Some(deadline);
     }
@@ -321,9 +320,8 @@ where
     /// mid-work — at most the policy's count when somebody named one, with no
     /// cap when nobody did (then the deadline is a quiet window, and time
     /// inside a running tool call does not count against it). Only the
-    /// interactive host sets this — spawned sub-agents keep their deadline as
-    /// a wall. Re-set at every turn entry (like [`Self::set_deadline`]) so an
-    /// env change takes effect next turn.
+    /// interactive host sets this. Re-set at every turn entry (like
+    /// [`Self::set_deadline`]) so an env change takes effect next turn.
     pub fn set_deadline_extension(&mut self, policy: Option<DeadlineExtension>) {
         self.deadline_extension = policy;
     }
@@ -1497,8 +1495,7 @@ pub struct DeadlineExtension {
 ///   none); `ZO_DEADLINE_EXTENSION_SECS` the step length.
 ///
 /// Non-numeric values fall back to nothing named rather than silently
-/// disabling. Sub-agents never read this — their deadline is a named budget
-/// and stays a wall (see [`ConversationRuntime::set_deadline_extension`]).
+/// disabling. Sub-agents never read this: they have no deadline.
 #[must_use]
 pub fn env_deadline_extension() -> Option<DeadlineExtension> {
     let step_secs = env_budget_u64(

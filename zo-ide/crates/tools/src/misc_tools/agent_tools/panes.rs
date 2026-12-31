@@ -400,7 +400,7 @@ fn watch_pane(
 ) {
     let _registration = super::spawn::pane_worker_registration(job);
     let limits = Limits::load();
-    let budget = limits.pane_budget(job.time_budget);
+    let budget = limits.pane_budget();
     let channel_seen = std::cell::Cell::new(job.manifest.lifecycle.channel.is_some());
     let cancelled = || {
         if !channel_seen.get() && directory.join(CHANNEL_FILE).is_file() {
@@ -1312,7 +1312,6 @@ mod tests {
             registry: None,
             tool_call_id: Some("toolu_pane".to_string()),
             mcp_passthrough: None,
-            time_budget: None,
             prior_failures: 0,
             route_reason: None,
             route_model: None,

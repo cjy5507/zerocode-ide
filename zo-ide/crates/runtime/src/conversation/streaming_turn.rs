@@ -1362,17 +1362,10 @@ where
                     let error = RuntimeError::new("agent exceeded its time budget");
                     self.clear_empty_retry_reminder(empty_retries);
                     self.record_turn_failed(iterations, &error);
-                    let kind = BudgetExhausted::Deadline;
-                    budget_exhausted = Some(kind);
-                    let text = if self.helper_turn {
-                        self.push_budget_exhausted_closer(kind, iterations, &mut assistant_messages)
-                            .map_err(StreamingTurnError::runtime)?;
-                        budget_exhausted_notice(kind, iterations)
-                    } else {
-                        self.push_deadline_closer(iterations, rule, &mut assistant_messages)
-                            .map_err(StreamingTurnError::runtime)?;
-                        deadline_notice(iterations, rule)
-                    };
+                    budget_exhausted = Some(BudgetExhausted::Deadline);
+                    self.push_deadline_closer(iterations, rule, &mut assistant_messages)
+                        .map_err(StreamingTurnError::runtime)?;
+                    let text = deadline_notice(iterations, rule);
                     self.say(&render_tx, &id_gen, SystemLevel::Warn, text).await;
                     break 'outer;
                 }

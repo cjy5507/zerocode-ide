@@ -781,7 +781,6 @@ fn repair_agent_input(
         tool_call_id: None,
         mcp_passthrough: None,
         api_concurrency: None,
-        time_budget: None,
         prior_failures: 0,
         route_reason: None,
         route_role: None,

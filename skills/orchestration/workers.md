@@ -86,8 +86,8 @@ worker, and creates a run on first summon only when none is bound. The
 ledger's `startedBy` edge routes each child's `worker_done` to its direct
 parent; all commands for that child keep the captured run id. Ledger reports return through zo's
 ordinary completion channel, including detached notifications. Cancellation
-and an explicit time budget stop the ledger worker; no implicit one-hour
-budget is added. A quota wall is an error, never an agent switch.
+stops the ledger worker; no time limit is added. A quota wall is an error,
+never an agent switch.
 
 Native conversation forks, restricted permission harnesses, and native
 workflow isolation directories cannot be transferred to another CLI; those

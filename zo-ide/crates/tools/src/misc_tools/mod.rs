@@ -541,9 +541,7 @@ pub(crate) fn effective_spawn_window(requested: Option<usize>, agent_count: usiz
 /// running, a provider request open, or a watcher of its own that judges it —
 /// starts the window again, without a cap, so a helper that is implementing is
 /// never cut for its age; a member finishing starts it again too. Only a
-/// member that shows none is cut, and the cut names this window. A limit
-/// somebody names lives on the member (`time_budget`), where its own watcher
-/// enforces it.
+/// member that shows none is cut, and the cut names this window.
 pub(crate) const SPAWN_MULTI_AGENT_WAIT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 /// Deserialize `agents`, tolerating the stringified-JSON form some models
@@ -1419,7 +1417,6 @@ pub(crate) fn run_spawn_multi_agent(
                 // concurrency via the adaptive governor, not just OS-thread spawn
                 // windowing — so a tighter value genuinely throttles the API.
                 api_concurrency: input.concurrency,
-                time_budget: None,
                 prior_failures: 0,
                 route_reason,
                 route_model,

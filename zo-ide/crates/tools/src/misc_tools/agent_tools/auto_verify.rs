@@ -11,27 +11,25 @@
 //!   the prompt, up to the difficulty ceiling (`completion_ceiling_for`);
 //! - every spawn of the loop — each verifier, each repair — runs under the
 //!   implementer's own [`ExecutionContract`], read once from the first
-//!   attempt: its checkout, its permission ceiling, its MCP tools and ONE
-//!   wall-clock deadline that never restarts; a repair also keeps the model,
-//!   effort and route labels it ran on, re-offered to the same resolver, so a
-//!   person's pin stays binding and the complexity ceiling stays the one the
-//!   router stamped (t-3854);
+//!   attempt: its checkout, its permission ceiling and its MCP tools; a repair
+//!   also keeps the model, effort and route labels it ran on, re-offered to the
+//!   same resolver, so a person's pin stays binding and the complexity ceiling
+//!   stays the one the router stamped (t-3854);
 //! - a repair that leaves the SAME finding standing stops the loop — by the
 //!   workflow's own same-finding identity ([`FindingEvidence`]), not a second
 //!   similarity rule;
 //! - every way the loop ends without a pass — ceiling, repeated finding, an
-//!   unusable or unfinished verifier, a spent deadline, a spawn that could not
-//!   start — publishes one explicit "NOT verified" receipt to the owning
-//!   session. The loop never paints a red result green;
+//!   unusable or unfinished verifier, a spawn that could not start — publishes
+//!   one explicit "NOT verified" receipt to the owning session. The loop never
+//!   paints a red result green;
 //! - an ATTENDED turn is untouched (Esc is the breaker; the completion-receipt
 //!   rule asks once), and `ZO_AUTO_VERIFY=0` opts out entirely.
 //!
 //! Everything that decides is a pure function over primitives or over the job
-//! and completion in hand, with the clock passed in; the two hooks at the
-//! bottom only carry out what a plan returned.
+//! and completion in hand; the two hooks at the bottom only carry out what a
+//! plan returned.
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
 
 use core_types::helper_run::HelperRun;
 use runtime::{Attendance, PermissionMode};
@@ -63,10 +61,9 @@ const RECEIPT_NAME: &str = "auto-verify";
 /// repair of the loop.
 ///
 /// Never re-read from a later job: the job a failing verdict arrives on is the
-/// VERIFIER's, whose model, route and budget are the reviewer's own. Rebuilding
-/// a repair from it is how a job rooted in another checkout was repaired in the
-/// process cwd, how its budget restarted every round, and how a `large` label
-/// fell to `Unknown`'s ceiling at round two.
+/// VERIFIER's, whose model and route are the reviewer's own. Rebuilding a repair
+/// from it is how a job rooted in another checkout was repaired in the process
+/// cwd, and how a `large` label fell to `Unknown`'s ceiling at round two.
 #[derive(Debug, Clone)]
 pub(crate) struct ExecutionContract {
     /// The checkout the implementer worked in; `None` = the process cwd, as
@@ -77,9 +74,6 @@ pub(crate) struct ExecutionContract {
     /// broader than the implementer did (a clamp to one's own mode is a no-op,
     /// so the repair's harness resolves the same mode it had).
     pub permission_ceiling: Option<PermissionMode>,
-    /// When the loop's wall-clock budget runs out: the first implementer's
-    /// start plus its budget. `None` = the implementer had no budget either.
-    pub deadline: Option<SystemTime>,
     /// The parent-session MCP tools the implementer could call.
     pub mcp_passthrough: Option<crate::registry::McpPassthrough>,
     /// The model the implementer ran on, re-offered to the spawn resolver as a
@@ -97,46 +91,13 @@ pub(crate) struct ExecutionContract {
     pub sidekick: bool,
 }
 
-/// What is left of the loop's one wall-clock budget at a given moment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Budget {
-    /// The implementer had no budget; neither does the loop.
-    Unbounded,
-    /// This much remains for the next spawn — never a fresh window.
-    Left(Duration),
-    /// The deadline has passed: nothing more may be spawned.
-    Spent,
-}
-
-impl Budget {
-    fn window(self) -> Option<Duration> {
-        match self {
-            Self::Left(left) => Some(left),
-            Self::Unbounded | Self::Spent => None,
-        }
-    }
-}
-
 impl ExecutionContract {
-    /// The contract of a FIRST implementation job. `now` stands in for a
-    /// start the manifest failed to record, so a finite budget is never
-    /// silently dropped.
+    /// The contract of a FIRST implementation job.
     #[must_use]
-    pub(crate) fn of(job: &AgentJob, now: SystemTime) -> Self {
-        let started = job
-            .manifest
-            .started_at
-            .as_deref()
-            .unwrap_or(job.manifest.created_at.as_str())
-            .parse::<u64>()
-            .ok()
-            .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs)))
-            .unwrap_or(now);
+    pub(crate) fn of(job: &AgentJob) -> Self {
         Self {
             cwd: job.cwd.clone(),
             permission_ceiling: job.permission_mode,
-            // An unrepresentable finite budget must not become unbounded.
-            deadline: job.time_budget.map(|budget| started.checked_add(budget).unwrap_or(now)),
             mcp_passthrough: job.mcp_passthrough.clone(),
             model: job.manifest.model.clone().or_else(|| job.manifest.resolved_model.clone()),
             route_effort: job.route_effort,
@@ -149,26 +110,13 @@ impl ExecutionContract {
         }
     }
 
-    /// What the next spawn of the loop may still spend at `now`.
-    #[must_use]
-    pub(crate) fn budget_at(&self, now: SystemTime) -> Budget {
-        match self.deadline {
-            None => Budget::Unbounded,
-            Some(deadline) => match deadline.duration_since(now) {
-                Ok(left) if !left.is_zero() => Budget::Left(left),
-                _ => Budget::Spent,
-            },
-        }
-    }
-
     /// Where every spawn of the loop works and what it may touch: the
-    /// checkout, the permission ceiling, the MCP tools and what is left of
-    /// the budget. The one helper both generated inputs use.
-    fn carry_environment(&self, input: &mut AgentInput, budget: Budget) {
+    /// checkout, the permission ceiling and the MCP tools. The one helper both
+    /// generated inputs use.
+    fn carry_environment(&self, input: &mut AgentInput) {
         input.cwd.clone_from(&self.cwd);
         input.parent_permission_mode = self.permission_ceiling;
         input.mcp_passthrough.clone_from(&self.mcp_passthrough);
-        input.time_budget = budget.window();
     }
 
     /// A repair only: the model, effort and route the implementer ran on.
@@ -202,12 +150,12 @@ pub(crate) struct VerifyLoop {
 
 impl VerifyLoop {
     /// The loop a completed FIRST implementation attempt starts.
-    fn start(job: &AgentJob, now: SystemTime) -> Self {
+    fn start(job: &AgentJob) -> Self {
         Self {
             description: job.manifest.description.clone(),
             prompt: job.prompt.clone(),
             subagent_type: job.manifest.subagent_type.clone(),
-            contract: ExecutionContract::of(job, now),
+            contract: ExecutionContract::of(job),
             round: 1,
             repair_target: None,
         }
@@ -227,8 +175,6 @@ pub(crate) enum LoopPlan {
 /// is NOT verified; none of them is a completion of the work itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LoopStop {
-    /// The loop's one deadline passed before the next spawn.
-    DeadlineSpent,
     /// A repair the loop spawned ended without completing.
     RepairDidNotFinish { status: String },
     /// The verifier ended without completing.
@@ -246,7 +192,6 @@ pub(crate) enum LoopStop {
 impl LoopStop {
     fn reason(&self) -> String {
         match self {
-            Self::DeadlineSpent => "the loop's time budget is spent".to_string(),
             Self::RepairDidNotFinish { status } => format!("the repair ended `{status}`"),
             Self::VerifierDidNotFinish { status } => format!("the verifier ended `{status}`"),
             Self::UnusableVerdict => "the verifier returned no usable verdict".to_string(),
@@ -324,7 +269,6 @@ pub(crate) fn plan_auto_verify(
     completion: &AgentCompletion,
     attendance: Attendance,
     env_value: Option<&str>,
-    now: SystemTime,
 ) -> Option<LoopPlan> {
     let enabled = auto_verify_enabled(env_value) && attendance == Attendance::Unattended;
     // A repair the loop spawned that did not finish ends the loop here: the
@@ -348,12 +292,8 @@ pub(crate) fn plan_auto_verify(
     {
         return None;
     }
-    let state = job.verify_loop.clone().unwrap_or_else(|| VerifyLoop::start(job, now));
-    let budget = state.contract.budget_at(now);
-    if budget == Budget::Spent {
-        return Some(LoopPlan::Stop(LoopStop::DeadlineSpent));
-    }
-    Some(match verifier_input(job, completion.result.as_deref(), state, budget) {
+    let state = job.verify_loop.clone().unwrap_or_else(|| VerifyLoop::start(job));
+    Some(match verifier_input(job, completion.result.as_deref(), state) {
         Ok(input) => LoopPlan::Launch(Box::new(input)),
         Err(error) => LoopPlan::Stop(LoopStop::LaunchFailed { error: error.to_string() }),
     })
@@ -367,7 +307,6 @@ pub(crate) fn plan_retry(
     completion: &AgentCompletion,
     attendance: Attendance,
     env_value: Option<&str>,
-    now: SystemTime,
 ) -> Option<LoopPlan> {
     let state = job.verify_loop.as_ref()?;
     // Only a VERIFIER continues the loop; a retried implementer also carries
@@ -397,11 +336,7 @@ pub(crate) fn plan_retry(
     else {
         return Some(LoopPlan::Stop(LoopStop::CeilingReached { finding }));
     };
-    let budget = state.contract.budget_at(now);
-    if budget == Budget::Spent {
-        return Some(LoopPlan::Stop(LoopStop::DeadlineSpent));
-    }
-    Some(match retry_input(job, state, &finding, evidence, next_round, budget) {
+    Some(match retry_input(job, state, &finding, evidence, next_round) {
         Ok(input) => LoopPlan::Launch(Box::new(input)),
         Err(error) => LoopPlan::Stop(LoopStop::LaunchFailed { error: error.to_string() }),
     })
@@ -411,7 +346,6 @@ fn verifier_input(
     job: &AgentJob,
     result: Option<&str>,
     state: VerifyLoop,
-    budget: Budget,
 ) -> Result<AgentInput, ToolError> {
     let description = format!("verify: {}", job.manifest.description);
     let prompt = format!(
@@ -438,7 +372,7 @@ fn verifier_input(
     input.one_shot = true;
     input.registry.clone_from(&job.registry);
     input.parent_session_id.clone_from(&job.manifest.parent_session_id);
-    state.contract.carry_environment(&mut input, budget);
+    state.contract.carry_environment(&mut input);
     input.verify_loop = Some(state);
     Ok(input)
 }
@@ -449,7 +383,6 @@ fn retry_input(
     finding: &str,
     target: Option<FindingEvidence>,
     next_round: usize,
-    budget: Budget,
 ) -> Result<AgentInput, ToolError> {
     let prompt = format!(
         "{original}\n\n{marker} round {round}: the previous attempt did not pass verification.\n{finding}\n\
@@ -467,7 +400,7 @@ fn retry_input(
     .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
     input.registry.clone_from(&job.registry);
     input.parent_session_id.clone_from(&job.manifest.parent_session_id);
-    state.contract.carry_environment(&mut input, budget);
+    state.contract.carry_environment(&mut input);
     state.contract.carry_route(&mut input);
     let round = u32::try_from(next_round).unwrap_or(u32::MAX);
     input.prior_failures = round.saturating_sub(1);
@@ -531,7 +464,7 @@ where
     F: FnOnce(AgentJob) -> Result<(), ToolError> + Send,
 {
     let env = std::env::var(AUTO_VERIFY_ENV).ok();
-    let plan = plan_auto_verify(job, completion, runtime::declared_attendance(), env.as_deref(), SystemTime::now());
+    let plan = plan_auto_verify(job, completion, runtime::declared_attendance(), env.as_deref());
     finish(plan, job, spawn);
 }
 
@@ -542,7 +475,7 @@ where
     F: FnOnce(AgentJob) -> Result<(), ToolError> + Send,
 {
     let env = std::env::var(AUTO_VERIFY_ENV).ok();
-    let plan = plan_retry(job, completion, runtime::declared_attendance(), env.as_deref(), SystemTime::now());
+    let plan = plan_retry(job, completion, runtime::declared_attendance(), env.as_deref());
     finish(plan, job, spawn);
 }
 

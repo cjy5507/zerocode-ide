@@ -213,13 +213,12 @@ print(json.dumps(out))
 #[test]
 fn fake_ledger_launch_settles_the_existing_completion_channel_and_acks_afterward() {
     let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (kind, ok, expected) in [("worker_done",true,"completed"),("worker_done",false,"failed"),("worker_died",false,"failed"),("quota_walled",false,"failed"),("timeout",false,"failed"),("cancelled",false,"stopped"),("observed_death",false,"failed"),("observed_quota",false,"failed"),("observed_done",true,"completed"),("quota_then_done",true,"completed"),("ack_failure",true,"completed")] {
+    for (kind, ok, expected) in [("worker_done",true,"completed"),("worker_done",false,"failed"),("worker_died",false,"failed"),("quota_walled",false,"failed"),("cancelled",false,"stopped"),("observed_death",false,"failed"),("observed_quota",false,"failed"),("observed_done",true,"completed"),("quota_then_done",true,"completed"),("ack_failure",true,"completed")] {
         let root = tempfile::tempdir().unwrap();
         let client = fake_door(root.path(), kind, ok);
         let mut input: AgentInput = serde_json::from_value(json!({"description":"survey fixture","prompt":"report the fixture","agent":"codex","model":"exact-model","effort":"low","worktree":true})).unwrap();
         input.launch.selected = true;
         input.registry = Some(super::super::AgentRegistry::at_root_for_tests("ledger-fixture", &root.path().join("store")));
-        if kind == "timeout" { input.time_budget = Some(Duration::ZERO); }
         let launch = input.launch.clone();
         validate_catalog(&client, &launch, input.model.as_deref()).unwrap();
         let manifest = super::super::execute_agent_with_spawn_and_parent_model_and_hooks(input, move |job| { if kind == "cancelled" { job.cancel_signal.abort(); } spawn(&client, &launch, Some("exact-model".into()), job) }, None, None).unwrap();
@@ -231,7 +230,7 @@ fn fake_ledger_launch_settles_the_existing_completion_channel_and_acks_afterward
             if kind == "observed_quota" { assert!(root.path().join("stopped").exists()); }
         } else {
             let until = Instant::now() + Duration::from_secs(5);
-            let receipt = root.path().join(if matches!(kind, "timeout" | "cancelled") { "stopped" } else { "acked" });
+            let receipt = root.path().join(if kind == "cancelled" { "stopped" } else { "acked" });
             while !receipt.exists() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
             assert!(receipt.exists(), "{kind} left no receipt");
         }
@@ -1505,35 +1504,29 @@ fn reads_that_failed_before_an_answer_do_not_count_toward_the_bound_after_it() {
     assert_eq!(results[0].status, "stopped", "{results:?}");
 }
 
-/// The parent's cancel signal and its time budget end the watch while the ledger is unreadable as they do while it
-/// answers: the worker is stopped, and the call settles with the parent's reason, not with the failed read.
+/// The parent's cancel signal ends the watch while the ledger is unreadable as it does while it answers: the worker
+/// is stopped, and the call settles with the parent's reason, not with the failed read.
 #[cfg(unix)]
 #[test]
-fn the_cancel_signal_and_the_time_budget_still_stop_the_worker_while_the_ledger_is_unreadable() {
+fn the_cancel_signal_still_stops_the_worker_while_the_ledger_is_unreadable() {
     let _lock = crate::tests::env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (ended_by, status, reason) in [("cancel", "stopped", "parent cancelled the ledger worker"), ("budget", "failed", "ledger worker timed out")] {
-        let root = tempfile::tempdir().unwrap();
-        let client = fake_door(root.path(), "running", true);
-        std::fs::write(root.path().join("started"), "yes").unwrap();
-        ledger_goes_dark(root.path(), "check", None);
-        let (manifest, mut job) = held_job(root.path());
-        if ended_by == "budget" { job.time_budget = Some(Duration::from_millis(500)); }
-        let cancel = job.cancel_signal.clone();
-        let watching = std::thread::spawn({ let client = client.clone(); move || watch(&client, &seat(), &job) });
-        if ended_by == "cancel" {
-            wait_until("a failed read", || refused_asks(root.path()) >= 1);
-            cancel.abort();
-        }
-        watching.join().unwrap();
-        let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
-        assert_eq!(results.len(), 1, "{ended_by}: {results:?}");
-        assert_eq!(results[0].status, status, "{ended_by}: {results:?}");
-        let failure = results[0].error.clone().unwrap_or_default();
-        assert!(failure.contains(reason), "{ended_by}: {failure}");
-        assert!(!failure.contains("left running"), "{ended_by}: {failure}");
-        assert!(root.path().join("stopped").exists(), "{ended_by}: the worker was left running");
-        assert!(refused_asks(root.path()) >= 1, "{ended_by}: the ledger was never dark for the watch");
-    }
+    let root = tempfile::tempdir().unwrap();
+    let client = fake_door(root.path(), "running", true);
+    std::fs::write(root.path().join("started"), "yes").unwrap();
+    ledger_goes_dark(root.path(), "check", None);
+    let (manifest, job) = held_job(root.path());
+    let cancel = job.cancel_signal.clone();
+    let watching = std::thread::spawn({ let client = client.clone(); move || watch(&client, &seat(), &job) });
+    wait_until("a failed read", || refused_asks(root.path()) >= 1);
+    cancel.abort();
+    watching.join().unwrap();
+    let results = super::super::wait_for_agent_completions(std::slice::from_ref(&manifest.agent_id), Duration::from_secs(10));
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert_eq!(results[0].status, "stopped", "{results:?}");
+    let failure = results[0].error.clone().unwrap_or_default();
+    assert!(failure.contains("parent cancelled the ledger worker"), "{failure}");
+    assert!(!failure.contains("left running"), "{failure}");
+    assert!(root.path().join("stopped").exists(), "the worker was left running");
 }
 
 /// A worker that has reported when its parent stops is done: its report is taken, and it is not told to stop. The

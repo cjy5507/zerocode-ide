@@ -801,11 +801,10 @@ pub struct ConversationRuntime<C, T> {
     /// [`crate::ToolGuardSeat`].
     tool_guard_seat: Option<Arc<dyn crate::ToolGuardSeat>>,
     max_iterations: usize,
-    /// Optional wall-clock deadline for the turn. Two callers set it: spawned
-    /// sub-agents bound a straggler that overran its caller's wait window, and
-    /// the interactive host sets `now + turn wall-clock budget` each turn as a
-    /// runaway circuit breaker (see `turn_output_token_budget`). Checked at
-    /// iteration boundaries of the turn loop; `None` is unbounded.
+    /// Optional wall-clock deadline for the turn: the interactive host sets
+    /// `now + turn wall-clock budget` each turn as a runaway circuit breaker (see
+    /// `turn_output_token_budget`). Checked at iteration boundaries of the turn
+    /// loop; `None`, as for every sub-agent, is unbounded.
     deadline: Option<std::time::Instant>,
     /// Progress-gated deadline-extension policy. When the deadline passes but
     /// the turn produced fresh progress tool results since the last window, the
@@ -813,9 +812,9 @@ pub struct ConversationRuntime<C, T> {
     /// mid-work — at most `max` times per turn when somebody named a count, and
     /// with no cap otherwise: a deadline nobody named is a quiet window, and a
     /// turn that keeps making progress is not ended for its age (t-12076).
-    /// `None` (the default, and always for sub-agents) keeps the deadline a
-    /// wall. Set per turn by the interactive host from `ZO_DEADLINE_EXTENSIONS`
-    /// / `ZO_DEADLINE_EXTENSION_SECS`, and off when the deadline is one the
+    /// `None` (the default) keeps the deadline a wall. Set per turn by the
+    /// interactive host from `ZO_DEADLINE_EXTENSIONS` /
+    /// `ZO_DEADLINE_EXTENSION_SECS`, and off when the deadline is one the
     /// environment named (`ZO_TURN_DEADLINE_SECS`).
     deadline_extension: Option<config::DeadlineExtension>,
     /// Optional per-turn cumulative-output-token budget — the cost circuit

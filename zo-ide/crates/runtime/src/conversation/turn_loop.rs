@@ -240,18 +240,16 @@ where
     /// thread it holds would run.
     /// A helper of zo gets few of the parts a runtime can have. The others, such as a
     /// dispatcher, the tools' cancel, another provider's client, a judge or recalled
-    /// memory, work here as in a session's turn; only the session's async client and
-    /// the pushes of its deadline are set aside.
+    /// memory, work here as in a session's turn; only the session's async client is
+    /// set aside.
     /// A panic leaves `self` a helper's: it is not to be used again.
     /// The summary is the last leg's; its token usage counts every leg a `TurnEnd`
     /// hook asked for.
     pub fn run_turn(&mut self, user_input: impl Into<String>) -> Result<TurnSummary, RuntimeError> {
         let nobody = Arc::new(HeadlessPermissionPrompter::new(HeadlessDecision::DenyAll));
         let (render_tx, mut unseen) = mpsc::channel(DEFAULT_STREAMING_CHANNEL_CAPACITY);
-        // The other client and the pushes of a deadline are a session's: neither this
-        // turn nor its folds ask the one, and a helper's time limit is a wall.
+        // The other client is a session's: neither this turn nor its folds ask it.
         let session_client = self.async_api_client.take();
-        let session_pushes = self.deadline_extension.take();
         self.helper_turn = true;
         // On the heap: a helper's thread has the standard stack.
         let mut turn = Box::pin(self.run_turn_streaming_to_end(user_input, Vec::new(), render_tx, nobody));
@@ -267,7 +265,6 @@ where
         drop(turn);
         self.helper_turn = false;
         self.follow_up_leg = false;
-        self.deadline_extension = session_pushes;
         self.async_api_client = session_client;
         ended.map_err(|error| match error {
             StreamingTurnError::Runtime(error) => error,

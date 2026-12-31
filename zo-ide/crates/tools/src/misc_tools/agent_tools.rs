@@ -74,8 +74,8 @@ pub(crate) struct AgentProgressSnapshot {
     pub awaiting_provider: bool,
     /// Whether the helper runs where this process cannot read its progress —
     /// a ledger worker or a pane child — and answers to a watcher of its own
-    /// (the ledger's stop and `time_budget`, the pane's quiet budget) rather
-    /// than to the manifest's heartbeat.
+    /// (the ledger's stop, the pane's quiet budget) rather than to the
+    /// manifest's heartbeat.
     pub own_watcher: bool,
 }
 
@@ -269,10 +269,6 @@ pub(crate) struct AgentInput {
     /// the session's MCP tools. `None` on headless/test paths.
     #[serde(skip)]
     pub mcp_passthrough: Option<crate::registry::McpPassthrough>,
-    /// Internal wall-clock budget for host-spawned agents. Hidden from tool
-    /// input; callers that do not set it keep the default sub-agent budget.
-    #[serde(skip)]
-    pub time_budget: Option<Duration>,
     /// Quality failures from earlier implementation attempts for this same
     /// workflow item. Internal-only: provider/rate-limit retries do not touch
     /// it, and untrusted tool input cannot manufacture an escalation.
@@ -1814,7 +1810,6 @@ where
         // record time would credit whichever turn happened to be running when
         // it ended.
         parent_attempt: served_turn_attempt(input.parent_session_id.as_deref()),
-        time_budget: input.time_budget,
         thinking_budget_tokens,
         route_effort,
         api_concurrency: input.api_concurrency,
@@ -2171,9 +2166,6 @@ where
         // A resume is a new attempt at the same agent, served by whichever
         // turn asked for it.
         parent_attempt: served_turn_attempt(next_manifest.parent_session_id.as_deref()),
-        // An interactive follow-up inherits no wall-clock budget — the
-        // original one may already be spent.
-        time_budget: None,
         thinking_budget_tokens: snapshot.thinking_budget_tokens,
         route_effort: snapshot.route_effort,
         api_concurrency: snapshot.api_concurrency,
@@ -3810,7 +3802,6 @@ mod agent_manifest_tests {
             job.transcript_path.as_deref(),
             Some(expected_transcript.as_path())
         );
-        assert!(job.time_budget.is_none(), "no inherited wall-clock budget");
         assert!(job.judged_agent.is_none(), "follow-ups never re-credit verdicts");
         assert!(
             !job.system_prompt.is_empty(),

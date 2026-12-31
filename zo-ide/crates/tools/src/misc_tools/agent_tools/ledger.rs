@@ -903,8 +903,8 @@ fn left_running(seat: &Seat, last: &ToolError, unreadable_for: Duration) -> Stri
 }
 
 /// Watches the worker until it reports, dies, or the parent ends it. The worker is stopped on a decision — the parent's
-/// cancel signal or time budget, or a quota wall the window reports (in [`collect_report`]) — and never because a read
-/// of the ledger failed: that is the watch's failure, not the worker's (run-193637, t-197407). The watch asks again
+/// cancel signal, or a quota wall the window reports (in [`collect_report`]) — and never because a read of the ledger
+/// failed: that is the watch's failure, not the worker's (run-193637, t-197407). The watch asks again
 /// after a longer wait each time, and when the ledger stays unreadable for [`LEDGER_UNREADABLE_BOUND`] it gives up on
 /// the report and leaves the worker running.
 fn watch(client: &Client, seat: &Seat, job: &AgentJob) {
@@ -921,9 +921,8 @@ fn watch_within(client: &Client, seat: &Seat, job: &AgentJob, unreadable_bound: 
     // The reads that failed in a row: when the first did, and how many there were.
     let mut unreadable: Option<(Instant, u32)> = None;
     loop {
-        let ended = if job.cancel_signal.is_aborted() { Some(("stopped", "parent cancelled the ledger worker")) }
-            else if job.time_budget.is_some_and(|budget| began.elapsed() >= budget) { Some(("failed", "ledger worker timed out")) } else { None };
-        if let Some((status, reason)) = ended {
+        if job.cancel_signal.is_aborted() {
+            let reason = "parent cancelled the ledger worker";
             // What the worker reported before this look is taken: then it is done, and nobody stopped it.
             next_probe = began;
             if let Ok((Some(completion), _)) = collect_report(client, seat, job, acted_lock, &mut next_probe) {
@@ -931,7 +930,7 @@ fn watch_within(client: &Client, seat: &Seat, job: &AgentJob, unreadable_bound: 
                 return;
             }
             let failure = stop(client, seat, reason).err().map_or_else(|| reason.to_owned(), |e| format!("{reason}; worker-stop failed: {e}"));
-            fail(job, status, &failure);
+            fail(job, "stopped", &failure);
             return;
         }
         match collect_report(client, seat, job, acted_lock, &mut next_probe) {

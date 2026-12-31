@@ -550,7 +550,6 @@ fn agent_input_cwd_threads_into_job() {
             mcp_passthrough: None,
             parent_permission_mode: None,
             api_concurrency: None,
-            time_budget: Some(std::time::Duration::from_secs(7)),
             prior_failures: 0,
             route_reason: None,
             route_role: None,
@@ -584,11 +583,6 @@ fn agent_input_cwd_threads_into_job() {
         captured_job.cwd.as_deref(),
         Some(Path::new("/tmp/zo-wt-iso")),
         "AgentInput.cwd must thread into AgentJob.cwd"
-    );
-    assert_eq!(
-        captured_job.time_budget,
-        Some(std::time::Duration::from_secs(7)),
-        "AgentInput.time_budget must thread into AgentJob.time_budget"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -642,7 +636,6 @@ fn what_a_session_hands_on_reaches_the_job() {
             mcp_passthrough: None,
             parent_permission_mode: None,
             api_concurrency: None,
-            time_budget: None,
             prior_failures: 0,
             route_reason: None,
             route_role: None,
@@ -716,7 +709,6 @@ fn agent_manifest_records_requested_and_resolved_model_separately() {
             mcp_passthrough: None,
             parent_permission_mode: None,
             api_concurrency: None,
-            time_budget: None,
             prior_failures: 0,
             route_reason: None,
             route_role: None,
@@ -813,7 +805,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
             mcp_passthrough: None,
             parent_permission_mode: None,
             api_concurrency: None,
-            time_budget: None,
             prior_failures: 0,
             route_reason: None,
             route_role: None,
@@ -878,7 +869,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
             mcp_passthrough: None,
             parent_permission_mode: None,
             api_concurrency: None,
-            time_budget: None,
             prior_failures: 0,
             route_reason: None,
             route_role: None,
@@ -952,7 +942,6 @@ fn agent_fake_runner_can_persist_completion_and_failure() {
             mcp_passthrough: None,
             parent_permission_mode: None,
             api_concurrency: None,
-            time_budget: None,
             prior_failures: 0,
             route_reason: None,
             route_role: None,
@@ -1262,7 +1251,6 @@ fn a_spawn_writes_into_the_sessions_registry_root_not_the_process_store() {
                 tool_call_id: None,
                 mcp_passthrough: None,
                 parent_permission_mode: None,
-                time_budget: None,
                 prior_failures: 0,
                 route_reason: None,
                 route_role: None,
@@ -1408,7 +1396,6 @@ fn fork_agent_input(source: Option<crate::ForkSource>) -> AgentInput {
         mcp_passthrough: None,
         parent_permission_mode: Some(runtime::PermissionMode::WorkspaceWrite),
         api_concurrency: None,
-        time_budget: None,
         prior_failures: 0,
         route_reason: None,
         route_role: None,
