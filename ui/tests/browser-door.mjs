@@ -5033,6 +5033,44 @@ await test("two_readings_of_a_page_are_the_same_only_by_its_document_and_all_its
   } finally { await listed.close(); }
 });
 
+/* A check that asks "are you a person?" stands in a frame of its maker's, or in a
+ * shadow root it keeps shut, and no read reaches a word of it: an agent spent six
+ * seconds on a wait, a second read and a picture before it knew why a translation
+ * did not come (2027-01-01). As the makers' own pages have them: one that only
+ * watches says `size=invisible`, a puzzle nobody was asked yet waits hidden, and
+ * one that was passed holds its answer. */
+await test("a_read_names_the_check_that_asks_for_a_person", async () => {
+  const asked = await browser.newPage();
+  try {
+    const checks = [...DOOR.match(/const PERSON_CHECKS: [^=]*= &\[([\s\S]*?)\n\];/)[1].matchAll(/\(\s*"([^"]+)",\s*"([^"]+)",?\s*\)/g)].map(([, css, maker]) => [css, maker]);
+    await asked.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: "<p>Select all squares with boats" }));
+    await asked.goto("https://words.example/translate");
+    const frame = (address, style = "") => `<iframe src="https://${address}" style="width:300px;height:80px;${style}"></iframe>`;
+    const answer = (name, held = "") => `<textarea name="${name}" style="display:none">${held}</textarea>`;
+    const turnstile = (height, held = "") => `<div style="height:${height}px"><input type="hidden" name="cf-turnstile-response" value="${held}"></div>`;
+    const pages = {
+      "a puzzle": [frame("www.google.com/recaptcha/api2/bframe?k=1") + answer("g-recaptcha-response"), "reCAPTCHA"],
+      "a puzzle nobody was asked yet": [frame("www.google.com/recaptcha/api2/bframe?k=1", "visibility:hidden"), null],
+      "one that only watches": [frame("www.google.com/recaptcha/enterprise/anchor?k=1&size=invisible&cb=2"), null],
+      "a box to tick": [frame("www.google.com/recaptcha/api2/anchor?k=1&size=normal"), "reCAPTCHA"],
+      "a ticked box": [frame("www.google.com/recaptcha/api2/anchor?k=1&size=normal") + answer("g-recaptcha-response", "passed"), null],
+      "hCaptcha's box": [frame("newassets.hcaptcha.com/captcha/v1/1/static/hcaptcha.html#frame=checkbox"), "hCaptcha"],
+      "DataDome's page": [frame("geo.captcha-delivery.com/captcha/?cid=1"), "DataDome"],
+      "Cloudflare's box": [turnstile(70), "Cloudflare"],
+      "Cloudflare's box, passed": [turnstile(70, "passed"), null],
+      "Cloudflare's that shows nothing": [turnstile(0), null],
+      "a page that writes of them": ['<a href="https://www.google.com/recaptcha/about/">reCAPTCHA</a>', null],
+      "a frame of the page's own": [frame("words.example/recaptcha/api2/bframe"), null],
+    };
+    for (const [name, [body, maker]] of Object.entries(pages)) {
+      await asked.evaluate((html) => { document.body.innerHTML = html; }, `<h1>Translate</h1>${body}`);
+      const { asks, text } = (await evalJson(asked, script({ selector: null, checks }, readBody(rustNumber(DOOR, "BROWSER_READ_CAP"))))).value;
+      assert((asks ?? null) === maker && text.startsWith("Translate"), name, { asks, text });
+    }
+    return checks.map(([, maker]) => maker).join(" · ");
+  } finally { await asked.close(); }
+});
+
 await browser.close();
 
 let failed = 0;

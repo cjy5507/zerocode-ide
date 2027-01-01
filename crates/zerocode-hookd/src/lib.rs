@@ -1461,10 +1461,15 @@ async fn receive_browser_command(State(state): State<BridgeState>, request: Requ
     }
     match answered {
         Ok(Ok(answer)) => {
-            if answer.exit_code == 0 {
+            if answer.exit_code != 0 {
+                refused(answer.stderr)
+            } else if answer.stderr.is_empty() {
                 (StatusCode::OK, answer.stdout).into_response()
             } else {
-                refused(answer.stderr)
+                // A yes with a note: `zerocode_core::computer_use::NOTED_STATUS`.
+                let sep = zerocode_core::agent_teams::ARGV_SEPARATOR;
+                let said = format!("{}{sep}{}", answer.stderr, answer.stdout);
+                (StatusCode::NON_AUTHORITATIVE_INFORMATION, said).into_response()
             }
         }
         Ok(Err(_)) => refused("zerocode-browser: the window dropped the command\n"),
