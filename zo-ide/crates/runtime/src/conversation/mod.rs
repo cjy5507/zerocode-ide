@@ -909,6 +909,9 @@ pub struct ConversationRuntime<C, T> {
     /// alternation the API requires is never broken. The TUI command pump
     /// pushes into this via [`ConversationRuntime::steering_handle`].
     steering: SteeringQueue,
+    /// What the screen has answered of them beside the turn, for the request
+    /// that carries them ([`Self::answered_beside`]).
+    answered_beside: Arc<Mutex<Vec<side_question::Answered>>>,
     window_notices: WindowNotices,
     /// Told the exact steers a boundary just drained — the moment a message a
     /// parent posted was READ by this turn (t-2513 contract 2: the receipt
@@ -1682,6 +1685,7 @@ where
             precompaction_warned: false,
             failed_hooks_told: HashMap::new(),
             steering: Arc::new(Mutex::new(Vec::new())),
+            answered_beside: Arc::default(),
             window_notices: WindowNotices::default(),
             steering_observer: None,
             agent_notifications: Arc::new(Mutex::new(Vec::new())),

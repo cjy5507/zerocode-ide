@@ -145,6 +145,24 @@ pub const BTW_ANSWERING: &str = "Answering…";
 pub const BTW_NO_WORDS: &str = "The model answered without a word. Ask it as a normal prompt.";
 pub const BTW_WANTED_TOOL: &str = "The model wanted to look something up, which /btw does not do. Ask it as a normal prompt.";
 
+/// Over the words typed while a tool runs, while they are answered beside it.
+pub const BESIDE_ANSWERING: &str = "Answering beside the work…";
+
+/// zo's own line under the answer to such words: the tool still runs, whatever
+/// the model said of it. Or under words it did not `answer`, because they need
+/// a tool themselves.
+#[must_use]
+pub fn beside_the_work(answered: bool, command: bool, to_background: bool) -> String {
+    let (tool, esc) = if command {
+        ("command", "esc ends it and sends your words")
+    } else {
+        ("tool", "esc interrupts and sends your words")
+    };
+    let now = if answered { format!("The {tool} is still running") } else { format!("Taken up when the {tool} ends") };
+    let background = if to_background { " · ctrl+b sends them while it goes on" } else { "" };
+    format!("{now} · {esc}{background}")
+}
+
 /// `/rewind` (t-19459): the popup row, and what the person is told.
 pub const REWIND_COMMAND_DESCRIPTION: &str = "recover a turn, list checkpoints or restore files";
 pub const REWIND_USAGE: &str = "rewind: /rewind opens recovery · /rewind list lists checkpoints · /rewind N [force] restores files · /rewind turn drops the last turn";

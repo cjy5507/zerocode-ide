@@ -6,10 +6,13 @@
 //! turn actually starts.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use super::ansi::{Line, Span, Style};
+use super::beside::ASKED_AFTER;
 use super::composer::{Composer, Submission};
 use super::keymap::{KEY_BACKGROUND, KEY_ESC};
+use super::strings;
 use super::wrap::wrap_line;
 
 const PREVIEW_LINE_LIMIT: usize = 3;
@@ -18,10 +21,30 @@ const PREVIEW_LINE_LIMIT: usize = 3;
 /// preview's hint and the `?` card both name it.
 pub use super::keymap::KEY_EDIT_QUEUED as EDIT_BINDING;
 
+/// Words the running turn takes at its next boundary.
+#[derive(Debug)]
+struct Steer {
+    text: String,
+    beside: Beside,
+}
+
+/// Where such words stand with the answer they get beside a running tool
+/// ([`super::beside`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// Typed then, and not asked about.
+    Typed(Instant),
+    Asked,
+    /// Asked about, and no answer came: they wait as before.
+    Unanswered,
+    /// In the conversation, with their answer.
+    Answered,
+}
+
 /// Inputs which have not become committed user turns yet.
 #[derive(Debug, Default)]
 pub struct PendingInputs {
-    pending_steers: VecDeque<String>,
+    pending_steers: VecDeque<Steer>,
     rejected_steers: VecDeque<String>,
     queued_messages: VecDeque<Submission>,
     submit_steers_after_interrupt: bool,
@@ -47,17 +70,54 @@ impl PendingInputs {
     }
 
     pub fn push_steer(&mut self, text: String) {
-        self.pending_steers.push_back(text);
+        self.pending_steers.push_back(Steer { text, beside: Beside::Typed(Instant::now()) });
     }
 
     /// A runtime steering-echo block is the acknowledgement that this input
-    /// crossed a model boundary and may now become history.
-    pub fn acknowledge_steer(&mut self, text: &str) {
-        if let Some(index) = self.pending_steers.iter().position(|pending| pending == text) {
-            self.pending_steers.remove(index);
-        }
+    /// crossed a model boundary and may now become history. True when it is
+    /// history already, since it was answered beside the turn.
+    pub fn acknowledge_steer(&mut self, text: &str) -> bool {
+        let index = self.pending_steers.iter().position(|pending| pending.text == text);
+        let taken = index.and_then(|index| self.pending_steers.remove(index));
         if self.pending_steers.is_empty() {
             self.submit_steers_after_interrupt = false;
+        }
+        taken.is_some_and(|steer| steer.beside == Beside::Answered)
+    }
+
+    /// The words to ask about at `now`: all not asked about yet, once the last
+    /// of them has waited long enough.
+    pub(super) fn ask_beside(&mut self, now: Instant) -> Vec<String> {
+        let typed = self.pending_steers.iter().filter_map(|steer| match steer.beside {
+            Beside::Typed(at) => Some(at),
+            _ => None,
+        });
+        if typed.max().is_none_or(|last| now.saturating_duration_since(last) < ASKED_AFTER) {
+            return Vec::new();
+        }
+        for steer in &mut self.pending_steers {
+            if matches!(steer.beside, Beside::Typed(_)) {
+                steer.beside = Beside::Asked;
+            }
+        }
+        self.asked_beside()
+    }
+
+    /// The words asked about that the turn has not taken.
+    pub(super) fn asked_beside(&self) -> Vec<String> {
+        self.pending_steers
+            .iter()
+            .filter(|steer| steer.beside == Beside::Asked)
+            .map(|steer| steer.text.clone())
+            .collect()
+    }
+
+    /// The question about them is over.
+    pub(super) fn end_beside(&mut self, answered: bool) {
+        for steer in &mut self.pending_steers {
+            if steer.beside == Beside::Asked {
+                steer.beside = if answered { Beside::Answered } else { Beside::Unanswered };
+            }
         }
     }
 
@@ -82,14 +142,14 @@ impl PendingInputs {
         if !std::mem::take(&mut self.submit_steers_after_interrupt) {
             return None;
         }
-        let steers = self.pending_steers.drain(..).collect::<Vec<_>>();
+        let steers = self.pending_steers.drain(..).map(|steer| steer.text).collect::<Vec<_>>();
         (!steers.is_empty()).then_some(steers)
     }
 
     /// A turn can fail before core commits a submitted steer. Codex retries
     /// those before ordinary Tab-queued follow-ups on the next idle boundary.
     pub fn reject_unacknowledged_steers(&mut self) -> Vec<String> {
-        let rejected = self.pending_steers.drain(..).collect::<Vec<_>>();
+        let rejected = self.pending_steers.drain(..).map(|steer| steer.text).collect::<Vec<_>>();
         self.rejected_steers.extend(rejected.iter().cloned());
         rejected
     }
@@ -139,19 +199,21 @@ impl PendingInputs {
         }
 
         let mut lines = Vec::new();
-        if !self.pending_steers.is_empty() {
+        let mut waiting = self.pending_steers.iter().filter(|steer| steer.beside != Beside::Answered).peekable();
+        if waiting.peek().is_some() {
+            let asked = self.pending_steers.iter().any(|steer| steer.beside == Beside::Asked);
             push_header(
                 &mut lines,
                 width,
-                "Messages to be submitted after next tool call",
+                if asked { strings::BESIDE_ANSWERING } else { "Messages to be submitted after next tool call" },
                 Some(Interrupt {
                     binding: KEY_ESC,
                     agents_keep_running: self.running_agents > 0,
                     background: self.moves_to_background.then_some(KEY_BACKGROUND),
                 }),
             );
-            for steer in &self.pending_steers {
-                push_preview(&mut lines, steer, width, false);
+            for steer in waiting {
+                push_preview(&mut lines, &steer.text, width, false);
             }
         }
 
@@ -293,7 +355,9 @@ fn push_preview(lines: &mut Vec<Line>, text: &str, width: usize, italic: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Line, PendingInputs, EDIT_BINDING, KEY_BACKGROUND, KEY_ESC};
+    use std::time::Instant;
+
+    use super::{strings, Beside, Line, PendingInputs, ASKED_AFTER, EDIT_BINDING, KEY_BACKGROUND, KEY_ESC};
     use crate::tui::composer::{Composer, Submission};
 
     fn plain(input: &PendingInputs, width: usize) -> Vec<String> {
@@ -362,6 +426,63 @@ mod tests {
         }
         input.set_moves_to_background(false);
         assert_eq!(plain(&input, 200), released);
+    }
+
+    /// Words typed one after another are one question, asked once the last of
+    /// them has waited, and the row over them says so for as long.
+    #[test]
+    fn waiting_words_are_asked_about_together_and_once() {
+        let typed = Instant::now();
+        let mut input = PendingInputs::default();
+        for (words, at) in [("어디까지 됐어?", typed), ("얼마나 남았어?", typed + ASKED_AFTER)] {
+            input.push_steer(words.to_string());
+            input.pending_steers.back_mut().expect("the words").beside = Beside::Typed(at);
+        }
+        let waits = plain(&input, 200);
+        assert!(input.ask_beside(typed + ASKED_AFTER).is_empty(), "the last has not waited");
+        assert_eq!(plain(&input, 200), waits);
+
+        let both = ["어디까지 됐어?", "얼마나 남았어?"];
+        assert_eq!(input.ask_beside(typed + ASKED_AFTER * 2), both);
+        assert_eq!(input.asked_beside(), both);
+        let asked = plain(&input, 200);
+        assert_eq!(asked[0], waits[0].replace("Messages to be submitted after next tool call", strings::BESIDE_ANSWERING));
+        assert_eq!(asked[1..], waits[1..]);
+
+        // No answer: they wait as before, and nobody asks again.
+        input.end_beside(false);
+        assert_eq!(plain(&input, 200), waits);
+        assert!(input.ask_beside(typed + ASKED_AFTER * 100).is_empty());
+        assert!(!input.acknowledge_steer(both[0]), "the turn's echo is what shows them");
+    }
+
+    /// Answered words stand in the conversation, so the preview drops them and
+    /// the turn's echo draws nothing. They still wait for the turn: an
+    /// interrupt sends them with the words typed since.
+    #[test]
+    fn answered_words_leave_the_preview_and_wait_on_for_the_turn() {
+        let answered_then_typed = || {
+            let mut input = PendingInputs::default();
+            input.push_steer("어디까지 됐어?".to_string());
+            assert_eq!(input.ask_beside(Instant::now() + ASKED_AFTER), ["어디까지 됐어?"]);
+            input.push_steer("멈춰".to_string());
+            input.end_beside(true);
+            input
+        };
+        let mut input = answered_then_typed();
+        assert_eq!(
+            plain(&input, 120),
+            [
+                "• Messages to be submitted after next tool call (press esc to interrupt and send immediately)",
+                "  ↳ 멈춰",
+            ]
+        );
+        assert!(input.acknowledge_steer("어디까지 됐어?"));
+        assert!(!input.acknowledge_steer("멈춰"));
+
+        let mut input = answered_then_typed();
+        input.interrupt_and_submit_steers();
+        assert_eq!(input.take_interrupted_steers(), Some(vec!["어디까지 됐어?".to_string(), "멈춰".to_string()]));
     }
 
     #[test]

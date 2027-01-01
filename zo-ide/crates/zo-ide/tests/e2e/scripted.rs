@@ -399,10 +399,24 @@ pub struct EventMark {
     pub at: std::time::Instant,
 }
 
+/// What only a question about words that wait for a running call says
+/// (`TYPED_BESIDE`, `runtime/src/conversation/side_question.rs`).
+const WORDS_BESIDE_A_CALL: &str = "The user has typed the words at the end";
+
+/// The questions about words that wait for a running call. Whether one comes
+/// hangs on how long the machine lets them wait, so no script counts it.
+#[derive(Default)]
+struct Beside {
+    asked: Vec<String>,
+    /// None leaves a question open until the client hangs up.
+    answer: Option<String>,
+}
+
 /// A deterministic loopback server with a fixed response script.
 pub struct ScriptedAnthropicService {
     base_url: String,
     requests: Arc<Mutex<Vec<String>>>,
+    beside: Arc<Mutex<Beside>>,
     #[allow(dead_code)] // Baseline counters, shared service in several test binaries.
     usage: Arc<Mutex<[u64; 3]>>,
     /// The write instant of every event a per-event script sent.
@@ -783,6 +797,18 @@ impl ScriptedAnthropicService {
         self.requests.lock().await.clone()
     }
 
+    /// Answer the questions about words that wait for a running call.
+    #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
+    pub async fn answer_beside(&self, answer: &str) {
+        self.beside.lock().await.answer = Some(answer.to_string());
+    }
+
+    /// The bodies of those questions. [`Self::request_bodies`] has none of them.
+    #[allow(dead_code)] // e2e_hermetic only; the module is shared by every e2e binary.
+    pub async fn asked_beside(&self) -> Vec<String> {
+        self.beside.lock().await.asked.clone()
+    }
+
     /// What the server counted as the input of each POST it took, in arrival
     /// order: the figure a script that grows its context reports as
     /// `input_tokens` ([`provider_count`]). A scene that waits for a gate to
@@ -807,6 +833,8 @@ impl ScriptedAnthropicService {
         let response_marks = Arc::clone(&marks);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         let request_state = Arc::clone(&requests);
+        let beside = Arc::new(Mutex::new(Beside::default()));
+        let beside_state = Arc::clone(&beside);
         let join_handle = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -814,11 +842,12 @@ impl ScriptedAnthropicService {
                     accepted = listener.accept() => {
                         let Ok((socket, _)) = accepted else { break; };
                         let request_state = Arc::clone(&request_state);
+                        let beside_state = Arc::clone(&beside_state);
                         let script = script.clone();
                         let response_usage = Arc::clone(&response_usage);
                         let response_marks = Arc::clone(&response_marks);
                         tokio::spawn(async move {
-                            let _ = handle_connection(socket, request_state, response_usage, response_marks, &script).await;
+                            let _ = handle_connection(socket, request_state, beside_state, response_usage, response_marks, &script).await;
                         });
                     }
                 }
@@ -828,6 +857,7 @@ impl ScriptedAnthropicService {
         Ok(Self {
             base_url: format!("http://{address}"),
             requests,
+            beside,
             usage,
             marks,
             shutdown: Some(shutdown_tx),
@@ -848,11 +878,25 @@ impl Drop for ScriptedAnthropicService {
 async fn handle_connection(
     mut socket: TcpStream,
     requests: Arc<Mutex<Vec<String>>>,
+    beside: Arc<Mutex<Beside>>,
     usage: Arc<Mutex<[u64; 3]>>,
     marks: Arc<std::sync::Mutex<Vec<EventMark>>>,
     script: &Script,
 ) -> io::Result<()> {
     let (method, body) = read_http_request(&mut socket).await?;
+    if body.contains(WORDS_BESIDE_A_CALL) {
+        let answer = {
+            let mut beside = beside.lock().await;
+            beside.asked.push(body);
+            beside.answer.clone()
+        };
+        let Some(answer) = answer else {
+            return socket.read(&mut [0]).await.map(drop);
+        };
+        let answered = http_response("text/event-stream", &text_sse("msg_beside_a_call", &answer));
+        socket.write_all(answered.as_bytes()).await?;
+        return socket.flush().await;
+    }
     if method.eq_ignore_ascii_case("POST") {
         let (request_index, response, (pieces, gap), refusal, hold, door, rendezvous) = {
             let mut captured = requests.lock().await;

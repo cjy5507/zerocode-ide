@@ -1649,6 +1649,7 @@ where
                 ));
             }
             let undispatched_from = self.session.messages.len();
+            wire_reminders.extend(self.answered_beside());
             self.absorb_wire_reminders_into_session(&wire_reminders);
             let notice = self.window_notices.snapshot();
             let notice_text = notice.as_ref().map(|text| format!("[Window notice]\n{text}"));
@@ -2838,6 +2839,7 @@ where
             }
 
             let tool_uses = collect_pending_tool_uses(&assistant_message);
+            self.note_calls_under_way(Some(&assistant_message));
 
             self.session
                 .push_message(assistant_message)
@@ -3417,6 +3419,7 @@ where
                 tool_results.push(result_message);
             }
             tools_ran = Some(tool_runs);
+            self.note_calls_under_way(None);
 
             // A tool call that is running is progress: on a quiet deadline the
             // clock does not run while a call does, so a build longer than the

@@ -29,7 +29,7 @@ impl Aside {
                 page.lock().unwrap_or_else(PoisonError::into_inner).push_str(words);
             };
             match asked.answer(say).await {
-                Ok(SideAnswer::Words) => {}
+                Ok(SideAnswer::Words | SideAnswer::Cut) => {}
                 Ok(SideAnswer::NoWords) => say(strings::BTW_NO_WORDS),
                 Ok(SideAnswer::WantedTool) => say(&format!("\n\n{}", strings::BTW_WANTED_TOOL)),
                 Err(error) => say(&format!("\n\n{error}")),

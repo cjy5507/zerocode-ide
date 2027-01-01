@@ -8578,6 +8578,57 @@ async fn e2e_a_side_question_is_answered_while_a_command_runs_and_leaves_no_trac
     assert_eq!(beside, 1, "the cost ledger names the side question's row");
 }
 
+/// Words that wait for a running command are answered beside it. The command
+/// runs on, and zo itself says under the answer which key ends it. The request
+/// that carries the words to the turn says behind them what they were answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_words_that_wait_for_a_command_are_answered_beside_it() {
+    const WORDS: &str = "do not delete that";
+    const ANSWER: &str = "I will leave it alone once the command ends.";
+
+    let layout = Layout::new();
+    let hold = layout.root.path().join("hold");
+    fs::create_dir(&hold).expect("make the held command's folder");
+    let service = ScriptedAnthropicService::held_tool(&hold, "### Done\n\n- the turn went on\n")
+        .await
+        .expect("start held-tool script");
+    service.answer_beside(ANSWER).await;
+    let mut run = pty(&layout, service.base_url(), &interactive_args());
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(b"Run the held command\r").expect("send prompt");
+    wait_for_path(&hold.join("started"), TEST_TIMEOUT);
+    run.send(format!("{WORDS}\r").as_bytes()).expect("type while the command runs");
+    run.wait_for_screen(ANSWER, 40, TEST_TIMEOUT * 2);
+    run.wait_for_screen(
+        "The command is still running · esc ends it and sends your words · ctrl+b sends them while it goes on",
+        40,
+        TEST_TIMEOUT,
+    );
+    assert_eq!(service.request_bodies().await.len(), 1, "the turn still waits for its command");
+    fs::write(hold.join("release"), "").expect("let the held command end");
+    run.wait_for_history_row("the turn went on", TEST_TIMEOUT);
+    let _ = run.finish();
+
+    let (turn, beside) = (service.request_bodies().await, service.asked_beside().await);
+    let ([first, next], [asked]) = (&turn[..], &beside[..]) else {
+        panic!("two requests of the turn and one question beside it: {} and {} came", turn.len(), beside.len());
+    };
+    let (sent, read, told) = (conversation_blocks(first), conversation_blocks(asked), conversation_blocks(next));
+    assert!(read.starts_with(&sent) && told.starts_with(&sent), "a request changes what the first one sent");
+    assert_eq!(read.len(), sent.len() + 1, "the question is one block behind what the turn sent");
+    assert!(asked.contains(WORDS), "{asked}");
+    let place = |kind: &str, words: &str| {
+        let holds = |block: &serde_json::Value| block["type"] == kind && block.to_string().contains(words);
+        told.iter().position(|(_, block)| holds(block)).unwrap_or_else(|| panic!("no {kind} says {words:?}: {next}"))
+    };
+    assert!(
+        place("tool_result", "held done") < place("text", WORDS) && place("text", WORDS) < place("text", ANSWER),
+        "the whole result, the words behind it, and then what they were answered: {next}"
+    );
+    let rows = read_request_rows(&layout).iter().filter(|(_, row)| row["beside_turn"] == true).count();
+    assert_eq!(rows, 1, "the cost ledger names the question's row");
+}
+
 /// The conversation a request carries: each block with its role, without the
 /// cache marker, which moves from one request to the next.
 fn conversation_blocks(body: &str) -> Vec<(String, serde_json::Value)> {

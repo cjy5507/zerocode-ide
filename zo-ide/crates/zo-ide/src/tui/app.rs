@@ -37,13 +37,15 @@ use runtime::message_stream::{
     AgentResultStatus, BlockIdGen, NotificationRoad, PermissionDecision, RenderBlock, SystemLevel,
     ToolCallId, ToolCallStatus, ToolPresentation, ToolPreview, ToolResultBody,
 };
-use runtime::{NoSideQuestion, PermissionMode};
+use runtime::{NoSideQuestion, PermissionMode, SideAnswer};
+use tokio::sync::oneshot::error::TryRecvError;
 
 #[cfg(unix)]
 const PASTE_LIMIT_NOTICE: &str = "Paste discarded: limit is 16 MiB. Paste smaller sections.";
 
 use super::agents;
 use super::bell;
+use super::beside::{self, Asking, ASKED_AFTER};
 use super::btw::Aside;
 use super::transcript;
 use super::tty;
@@ -3173,12 +3175,11 @@ impl Ui {
         quiet_streak: u32,
         now_unix_ms: u64,
     ) {
-        let buffered = self.quiet_candidate.take().unwrap_or_default();
         if !noop {
-            self.commit_quiet_loop_cell();
-            self.pending_history.extend(buffered);
+            self.show_held_rows();
             return;
         }
+        self.quiet_candidate = None;
         if !self.may_take_the_live_slot(LiveSlotRequest::Quiet(loop_id)) {
             self.commit_quiet_loop_cell();
         }
@@ -3191,6 +3192,13 @@ impl Ui {
             loop_id: loop_id.to_string(),
             lines: cells::quiet_loop_cell(loop_id, quiet_streak, &clock, self.width()),
         });
+    }
+
+    /// The rows a quiet iteration has held back, and every one from here on.
+    fn show_held_rows(&mut self) {
+        let held = self.quiet_candidate.take().unwrap_or_default();
+        self.commit_quiet_loop_cell();
+        self.pending_history.extend(held);
     }
 
     fn commit_quiet_loop_cell(&mut self) {
@@ -4358,6 +4366,65 @@ impl Ui {
             super::strings::BTW_HELD_ELSEWHERE
         };
         self.note(SystemLevel::Info, refused);
+    }
+
+    /// Words that have waited a while for a running tool are answered beside
+    /// it ([`beside`]), one question at a time. Words and answer go into the
+    /// conversation, and under them what the answer did not change: the tool
+    /// still runs.
+    fn answer_waiting_words(&mut self, asking: &mut Option<Asking>, now: Instant) {
+        // A card has the keys that line names.
+        if self.parked.is_some() {
+            return;
+        }
+        let Some(sent) = &self.sent_request else { return };
+        let running = sent.calls_run_for(now);
+        let stopped = self.turn_prompt_guard.is_turn_cancelled();
+        let Some(answer) = asking else {
+            if !stopped && running.is_some_and(|running| running >= ASKED_AFTER) {
+                let words = self.pending_input.ask_beside(now);
+                if !words.is_empty() {
+                    *asking = sent.typed_beside(&words, now).map(beside::ask);
+                }
+                if asking.is_none() {
+                    self.pending_input.end_beside(false);
+                }
+            }
+            return;
+        };
+        let words = self.pending_input.asked_beside();
+        // The turn has them, or the person has sent them with Esc.
+        let over = stopped || words.is_empty();
+        let ended = answer.try_recv();
+        if !over && matches!(ended, Err(TryRecvError::Empty)) {
+            return;
+        }
+        *asking = None;
+        let answered = match ended {
+            _ if over => None,
+            Ok((SideAnswer::Words, text)) if sent.answered(&words, &text) => {
+                self.show_held_rows();
+                self.close_segment();
+                self.flush_tool_cell();
+                for words in &words {
+                    self.said(words);
+                }
+                self.block(RenderBlock::TextDelta { id: beside::ANSWER, text, done: true });
+                Some(true)
+            }
+            Ok((SideAnswer::WantedTool | SideAnswer::NoWords, _)) => Some(false),
+            _ => None,
+        };
+        self.pending_input.end_beside(answered == Some(true));
+        if let (Some(answered), Some(_)) = (answered, running) {
+            self.show_held_rows();
+            let line = super::strings::beside_the_work(
+                answered,
+                self.tasks.has_foreground_run(),
+                self.names_the_background_key(now),
+            );
+            self.note(SystemLevel::Info, &line);
+        }
     }
 
     /// `/help`: the `?` card, printed into the transcript whole, where no
@@ -6863,8 +6930,9 @@ impl Ui {
                     self.words_newest = None;
                     self.close_segment();
                     self.flush_tool_cell();
-                    self.pending_input.acknowledge_steer(steer);
-                    self.said(steer);
+                    if !self.pending_input.acknowledge_steer(steer) {
+                        self.said(steer);
+                    }
                 } else if let Some(checks) = text
                     .strip_prefix(runtime::COMPLETION_RECEIPT_LEAD)
                     .filter(|_| level == SystemLevel::Info)
@@ -9398,6 +9466,7 @@ impl App {
         let mut priority = TurnPriorityState::default();
         let mut permission_blocked = false;
         let mut question_blocked = false;
+        let mut asking = None;
 
         let joined = loop {
             // select! 의 팔이 `ui` 를 빌리지 않도록, 기다릴 프롬프트는 Copy 값으로 뽑는다.
@@ -9506,6 +9575,7 @@ impl App {
                 },
                 _ = ticker.tick() => {
                     ui.tick_status(started.elapsed());
+                    ui.answer_waiting_words(&mut asking, Instant::now());
                     ui.publish_working_activity(turn_scaffold.ide);
                     ui.draw_with_queue(|| block_rx.len());
                     last_draw = Instant::now();
@@ -11188,6 +11258,10 @@ mod slash_tests;
 mod btw_tests;
 
 #[cfg(test)]
+#[path = "app_beside_tests.rs"]
+mod beside_tests;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -11581,7 +11655,7 @@ mod tests {
         (ui, captured)
     }
 
-    fn tool_call(ids: &BlockIdGen, call_id: &str, name: &str, input: &Value) -> RenderBlock {
+    pub(super) fn tool_call(ids: &BlockIdGen, call_id: &str, name: &str, input: &Value) -> RenderBlock {
         let preview = preview_tool_input(name, input);
         let summary = preview_summary(&preview);
         RenderBlock::ToolCall {
@@ -11595,7 +11669,7 @@ mod tests {
         }
     }
 
-    fn permission_prompt(
+    pub(super) fn permission_prompt(
         ids: &BlockIdGen,
         call_id: &str,
         tool_name: &str,
