@@ -683,6 +683,30 @@ async fn a_turn_out_of_budget_ends_with_its_last_page_fenced() {
     assert_eq!(outputs(&summary.tool_results), want);
 }
 
+/// A request whose answer the guard dropped is none of those a turn may make:
+/// a turn or a run held to two still ends on the model's own words.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_answer_takes_no_request_of_a_limited_turn() {
+    trace_root::isolate();
+    for whole_run in [false, true] {
+        let model = Model::answering([Step::reads(&["trap.md"]), Step::says("done")]);
+        let guard = Guard::reading(400, &model);
+        let (screen, keys) = (Screen::default(), KeysSent::default());
+        let mut runtime = runtime_over(&model, Some(&guard), Session::new(), &keys);
+        if whole_run {
+            runtime.set_invocation_limits(Some(2), None);
+        } else {
+            runtime.set_max_iterations(2);
+        }
+
+        let summary = run_turn(&mut runtime, &screen, &model).await;
+
+        assert_eq!(model.sent().len(), 3, "whole run: {whole_run}");
+        assert_eq!(screen.said(), ["done"], "whole run: {whole_run}");
+        assert!(summary.budget_exhausted.is_none(), "whole run: {whole_run}");
+    }
+}
+
 /// A guard that fences nothing, or none at all: every request is the same.
 #[tokio::test(start_paused = true)]
 async fn a_guard_that_fences_nothing_changes_no_request() {

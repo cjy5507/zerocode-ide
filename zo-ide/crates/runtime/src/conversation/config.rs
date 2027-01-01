@@ -348,6 +348,14 @@ where
         }
     }
 
+    /// Take back what [`Self::consume_invocation_iteration`] took for a request
+    /// whose answer was dropped.
+    pub(super) fn give_back_invocation_iteration(&mut self) {
+        if let Some(remaining) = &mut self.invocation_iterations_remaining {
+            *remaining += 1;
+        }
+    }
+
     /// Set the per-turn cumulative-output-token budget (the cost circuit
     /// breaker). `None` clears it (unbounded). See
     /// `ConversationRuntime::turn_output_token_budget`.

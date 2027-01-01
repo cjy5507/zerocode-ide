@@ -1979,8 +1979,13 @@ where
                             continue 'outer;
                         }
                         // Re-requested as above, with nothing to settle or close:
-                        // the fence goes in where the loop begins again.
-                        StreamRace::TextGuardRaised => continue 'outer,
+                        // the fence goes in where the loop begins again. The
+                        // request it drops is none of those the turn may make.
+                        StreamRace::TextGuardRaised => {
+                            iterations -= 1;
+                            self.give_back_invocation_iteration();
+                            continue 'outer;
+                        }
                     };
                     match stream_result {
                         Ok(events) => (Ok(events), false),
