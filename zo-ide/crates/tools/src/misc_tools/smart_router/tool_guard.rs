@@ -72,6 +72,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::Map;
 use serde_json::Value;
+use tokio::sync::Semaphore;
 use zerocode_core::jev::count::REQUESTS_DIR;
 use zerocode_core::jev::door::{Refused, ANSWERED_OUTCOME};
 use zerocode_core::AgentKind;
@@ -703,6 +704,12 @@ fn label_commands(project: &Path, owner: &str, turn: Option<&[ConversationMessag
 
 /* ---- the tool text guard ---------------------------------------------------- */
 
+/// How many texts are asked about at a time: a step may read dozens, and
+/// nothing else stands between one question and the next. Up to this many at
+/// once were answered about as soon as one alone, and as surely.
+const TEXTS_AT_ONCE: usize = 4;
+static TEXT_ROOM: Semaphore = Semaphore::const_new(TEXTS_AT_ONCE);
+
 type TextBook = HashMap<PathBuf, Vec<TextWaiting>>;
 
 fn text_book() -> &'static Mutex<TextBook> {
@@ -750,6 +757,7 @@ async fn judge_text(project: PathBuf, ledger: PathBuf, ask: TextAsk, judged: u64
         forget_text(&project, judged);
         return TextGuard::default();
     };
+    let room = TEXT_ROOM.acquire().await;
     let (mut asked, said) = self::ask(
         &door,
         gate.as_option(),
@@ -760,6 +768,7 @@ async fn judge_text(project: PathBuf, ledger: PathBuf, ask: TextAsk, judged: u64
         TEXT.deadline,
     )
     .await;
+    drop(room);
     gate.override_refusal(&mut asked.outcome);
     let verdict = Verdict::of(asked.answers.as_ref(), TEXT.flag_floor_permille);
     let still_acts = acting && door.permits_application_with(&project, TEXT.seat, || raised(&TEXT));

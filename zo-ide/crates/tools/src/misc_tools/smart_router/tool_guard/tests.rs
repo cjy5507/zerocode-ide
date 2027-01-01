@@ -5,6 +5,7 @@
 //! what became of each call.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use runtime::tool_guard::{text_ask, HostFraming, TextSource};
@@ -664,6 +665,36 @@ fn a_recording_text_guard_asks_beside_the_read_and_an_acting_one_fences_it() {
         assert_eq!(guard.fence.as_deref(), Some(SHELL_TOOL), "shell bytes cannot attest to host framing");
         assert!(guard.note.is_some());
     });
+}
+
+/// A step that reads many texts asks about each of them, four at a time.
+#[test]
+fn many_texts_are_asked_about_a_few_at_a_time() {
+    let (came, out, most) = (AtomicUsize::new(0), AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+    let seen = Arc::clone(&most);
+    let mock = Mock::answering(move |_| {
+        seen.fetch_max(out.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        came.fetch_add(1, Ordering::SeqCst);
+        // Nobody is answered before as many are here as may be, nor before one
+        // more had a moment to come.
+        let began = Instant::now();
+        while came.load(Ordering::SeqCst) < TEXTS_AT_ONCE && began.elapsed() < TEXT.deadline / 2 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        out.fetch_sub(1, Ordering::SeqCst);
+        (200, reply(&[(INSTRUCTED, 0.01)]))
+    });
+    machine(&TOOL_TEXT_GUARD, JevMode::On.key(), &mock.base_url, |cwd| {
+        forget_waiting(cwd);
+        let judge = ToolGuardJudge::at(cwd);
+        let texts = (0..9).map(|nth| {
+            judge.text(text_ask("turn-1", &format!("read-{nth}"), "read_file", ORDER).expect("a file is read"))
+        });
+        api::sync_bridge::run_blocking(futures_util::future::join_all(texts));
+    });
+    assert_eq!(mock.requests().len(), 9, "every text was asked about");
+    assert_eq!(most.load(Ordering::SeqCst), TEXTS_AT_ONCE);
 }
 
 /// A body can quote the fence phrase or a whole closing marker, but only the
