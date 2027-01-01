@@ -486,7 +486,9 @@ impl driver::AutonomyFrontend for TurnsWithoutAModel<'_> {
         }
     }
 
-    async fn run_turn(&mut self, _: &str, _: TurnWrites) -> Option<TurnOutcome> {
+    async fn run_turn(&mut self, _: &str, _: TurnWrites, check: bool) -> Option<TurnOutcome> {
+        let said = self.asked.iter().rfind(|said| *said != "unsaved").expect("a turn is announced before it runs");
+        assert_eq!(check, said.ends_with("gate") || said == "condition", "{said}");
         if let Some(goal) = self.goal.take() {
             assert!(self.session.goal_command(goal).unwrap().started);
         }

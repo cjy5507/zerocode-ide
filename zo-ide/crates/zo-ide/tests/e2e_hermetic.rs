@@ -4719,6 +4719,10 @@ async fn e2e_words_typed_during_a_loop_turn_go_before_the_loops_next() {
         wait_for_path(&hold.join("started"), TEST_TIMEOUT);
         run.send(typed.as_bytes()).expect("type during the loop's turn");
         run.wait_for(waits_as, TEST_TIMEOUT);
+        if waits_as == STEERED {
+            // Said once the command has run a while, beside the key that ends it.
+            run.wait_for_screen("ctrl+b to send", 40, TEST_TIMEOUT);
+        }
         if esc {
             run.send(b"\x1b").expect("stop the loop's turn");
             run.wait_for("· paused ·", TEST_TIMEOUT);

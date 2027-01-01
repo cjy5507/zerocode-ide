@@ -2117,6 +2117,7 @@ impl<W: Write> driver::AutonomyFrontend for HeadlessFrontend<'_, W> {
         &mut self,
         prompt: &str,
         writes: crate::autonomy::TurnWrites,
+        _check: bool,
     ) -> Option<TurnOutcome> {
         // The goal or the loop says how its own turns ended.
         *self.unanswered = None;

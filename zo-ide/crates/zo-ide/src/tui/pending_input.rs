@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 use super::ansi::{Line, Span, Style};
 use super::composer::{Composer, Submission};
-use super::keymap::KEY_ESC;
+use super::keymap::{KEY_BACKGROUND, KEY_ESC};
 use super::wrap::wrap_line;
 
 const PREVIEW_LINE_LIMIT: usize = 3;
@@ -28,6 +28,8 @@ pub struct PendingInputs {
     /// Helpers of this session running in the background — the interrupt
     /// hint says they keep running.
     running_agents: usize,
+    /// The command these words wait for can go on in the background.
+    moves_to_background: bool,
 }
 
 impl PendingInputs {
@@ -102,6 +104,11 @@ impl PendingInputs {
         self.running_agents = running;
     }
 
+    /// Whether Ctrl+B sends the waiting words without ending the command.
+    pub fn set_moves_to_background(&mut self, moves: bool) {
+        self.moves_to_background = moves;
+    }
+
     /// Restore the newest Tab-queued draft, replacing the current composer in
     /// the same way Codex's `edit_queued_message` binding does.
     pub fn edit_latest_queued(&mut self, composer: &mut Composer) -> bool {
@@ -140,6 +147,7 @@ impl PendingInputs {
                 Some(Interrupt {
                     binding: KEY_ESC,
                     agents_keep_running: self.running_agents > 0,
+                    background: self.moves_to_background.then_some(KEY_BACKGROUND),
                 }),
             );
             for steer in &self.pending_steers {
@@ -194,6 +202,9 @@ fn separate(lines: &mut Vec<Line>) {
 struct Interrupt<'a> {
     binding: &'a str,
     agents_keep_running: bool,
+    /// The key that sends the words and lets the command go on, where one
+    /// runs that can.
+    background: Option<&'a str>,
 }
 
 fn push_header(
@@ -207,18 +218,24 @@ fn push_header(
         spans.push(Span::dim(" (press "));
         spans.push(Span::dim(interrupt.binding.to_string()));
         spans.push(Span::dim(if interrupt.agents_keep_running {
-            " to interrupt and send immediately — agents keep running)"
+            " to interrupt and send immediately — agents keep running"
         } else {
-            " to interrupt and send immediately)"
+            " to interrupt and send immediately"
         }));
+        if let Some(key) = interrupt.background {
+            spans.push(Span::dim(", "));
+            spans.push(Span::dim(key.to_string()));
+            spans.push(Span::dim(" to send while the command goes on"));
+        }
+        spans.push(Span::dim(")"));
     }
     let mut wrapped = wrap_line(
         &Line::new(spans),
         width,
         &Span::dim("  "),
     );
-    if let Some(interrupt) = &interrupt {
-        isolate_hint_span(&mut wrapped, interrupt.binding);
+    for key in interrupt.iter().flat_map(|interrupt| [interrupt.binding].into_iter().chain(interrupt.background)) {
+        isolate_hint_span(&mut wrapped, key);
     }
     lines.extend(wrapped);
 }
@@ -276,7 +293,7 @@ fn push_preview(lines: &mut Vec<Line>, text: &str, width: usize, italic: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Line, PendingInputs, EDIT_BINDING, KEY_ESC};
+    use super::{Line, PendingInputs, EDIT_BINDING, KEY_BACKGROUND, KEY_ESC};
     use crate::tui::composer::{Composer, Submission};
 
     fn plain(input: &PendingInputs, width: usize) -> Vec<String> {
@@ -319,6 +336,32 @@ mod tests {
             plain(&input, 160)[0],
             "• Messages to be submitted after next tool call (press esc to interrupt and send immediately)"
         );
+    }
+
+    /// A command that can go on in the background: the key that ends nothing
+    /// stands behind the released words, each key is a span of its own, and the
+    /// row is the released one again as soon as no such command runs.
+    #[test]
+    fn waiting_words_name_the_key_that_ends_no_command() {
+        let mut input = PendingInputs::default();
+        input.push_steer("이것도 봐 줘".to_string());
+        let released = plain(&input, 200);
+        input.set_moves_to_background(true);
+        assert_eq!(
+            plain(&input, 200),
+            [
+                "• Messages to be submitted after next tool call (press esc to interrupt and send immediately, ctrl+b to send while the command goes on)",
+                "  ↳ 이것도 봐 줘",
+            ]
+        );
+        for width in [200, 80, 40] {
+            let lines = input.lines(width);
+            for key in [KEY_BACKGROUND, KEY_ESC] {
+                assert!(lines.iter().flat_map(|line| &line.spans).any(|span| span.text == key), "{key} at {width}");
+            }
+        }
+        input.set_moves_to_background(false);
+        assert_eq!(plain(&input, 200), released);
     }
 
     #[test]

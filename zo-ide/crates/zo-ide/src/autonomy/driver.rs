@@ -63,8 +63,9 @@ pub(crate) trait AutonomyFrontend {
     fn may_start(&self) -> bool;
     fn note(&mut self, level: SystemLevel, text: &str);
     /// Run `prompt` as one autonomous turn that may write what `writes` says;
-    /// `None` when the frontend is leaving.
-    async fn run_turn(&mut self, prompt: &str, writes: TurnWrites) -> Option<TurnOutcome>;
+    /// `None` when the frontend is leaving. `check`: the turn runs the command
+    /// that decides whether a goal or a loop is done.
+    async fn run_turn(&mut self, prompt: &str, writes: TurnWrites, check: bool) -> Option<TurnOutcome>;
     /// The turn is over: what the person typed while it ran goes before the
     /// next one is dispatched. `interrupted`: they stopped it.
     async fn turn_recorded(&mut self, interrupted: bool);
@@ -156,7 +157,7 @@ async fn goal_turn<F: AutonomyFrontend>(front: &mut F) -> Step {
     let started = TurnStart::capture(session);
     front.status_changed();
     front.note(SystemLevel::Info, &format!("autonomous → {}", turn.kind.label()));
-    let Some(outcome) = front.run_turn(&turn.prompt, turn.writes()).await else {
+    let Some(outcome) = front.run_turn(&turn.prompt, turn.writes(), expected_gate.is_some()).await else {
         return Step::Leaving;
     };
     let Some(session) = front.session() else {
@@ -224,7 +225,7 @@ async fn loop_turn<F: AutonomyFrontend>(front: &mut F) -> Step {
         SystemLevel::Info,
         &format!("autonomous → {} · {}", turn.id, turn.kind.label()),
     );
-    let Some(outcome) = front.run_turn(&turn.prompt, turn.writes()).await else {
+    let Some(outcome) = front.run_turn(&turn.prompt, turn.writes(), expected_gate.is_some()).await else {
         front.loop_turn_ended(&turn, dynamic_iteration, LoopTurnEnd::Dropped);
         return Step::Leaving;
     };
@@ -275,7 +276,7 @@ async fn cron_turn<F: AutonomyFrontend>(front: &mut F) -> Step {
         SystemLevel::Info,
         &format!("autonomous → {} {}", crons::TURN_LABEL, turn.id),
     );
-    let Some(outcome) = front.run_turn(&turn.prompt, TurnWrites::Session).await else {
+    let Some(outcome) = front.run_turn(&turn.prompt, TurnWrites::Session, false).await else {
         return Step::Leaving;
     };
     let Some(session) = front.session() else {

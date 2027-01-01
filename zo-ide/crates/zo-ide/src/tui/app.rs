@@ -672,6 +672,10 @@ struct Ui {
     /// Turn-time input is bottom-pane state until it actually becomes a user
     /// turn. Enter steers and Tab queues; neither is optimistic history.
     pending_input: PendingInputs,
+    /// The turn that runs is a `/goal`'s or a `/loop`'s check. Its command
+    /// counts as failed once it moves to the background, so no row names the
+    /// key that moves it.
+    check_turn: bool,
     /// History handed over since the last frame, inserted once that frame has
     /// sized the head — see [`Ui::history`].
     pending_history: Vec<Line>,
@@ -1106,6 +1110,7 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
         &mut self,
         prompt: &str,
         writes: crate::autonomy::TurnWrites,
+        check: bool,
     ) -> Option<TurnOutcome> {
         if self.events.inner.disconnected() {
             self.app.ui.exit = Some(ExitReason::UserExit);
@@ -1118,11 +1123,13 @@ impl driver::AutonomyFrontend for TuiFrontend<'_> {
         // Boxed here, where a turn actually runs: awaited inline, the turn's
         // screen-sized state rode up through the autonomy driver into
         // `drive_autonomy`, which the event loop builds after every key.
+        self.app.ui.check_turn = check;
         let outcome = Box::pin(
             self.app
                 .turn(&input, self.events, Some(writes), None),
         )
         .await;
+        self.app.ui.check_turn = false;
         self.app.session.is_some().then_some(outcome)
     }
 
@@ -1883,6 +1890,7 @@ impl Ui {
         // The interrupt hint says what Esc does to running helpers (t-11354).
         self.pending_input
             .set_running_agents(tools::background_agent_count());
+        self.pending_input.set_moves_to_background(self.names_the_background_key(Instant::now()));
         let sample = super::paint_probe::start(
             self.paint_probe.is_some(),
             || pending_blocks() + self.pending_history.len() + match &self.segment {
@@ -4166,10 +4174,7 @@ impl Ui {
             if running {
                 HintMode::Running {
                     live_details: !self.compact_turns(),
-                    to_background: keymap::background_key_reaches_zo()
-                        && self.tasks.has_foreground_run()
-                        && self.tool_cell.as_ref().and_then(ToolGroup::active_started)
-                            .is_some_and(|started| now.saturating_duration_since(started) >= super::view::WAIT_NAMED_AFTER),
+                    to_background: self.names_the_background_key(now),
                 }
             } else {
                 HintMode::Empty
@@ -4193,6 +4198,16 @@ impl Ui {
                 0
             },
         }
+    }
+
+    /// Ctrl+B is worth a word: a command that can go on in the background has
+    /// run a while, and the key loses nothing ([`Self::check_turn`]).
+    fn names_the_background_key(&self, now: Instant) -> bool {
+        keymap::background_key_reaches_zo()
+            && !self.check_turn
+            && self.tasks.has_foreground_run()
+            && self.tool_cell.as_ref().and_then(ToolGroup::active_started)
+                .is_some_and(|started| now.saturating_duration_since(started) >= super::view::WAIT_NAMED_AFTER)
     }
 
     /// A model turn is running. A host notice — opening a saved conversation,
@@ -7400,6 +7415,7 @@ impl App {
                 paint_probe: None,
                 composer,
                 pending_input: PendingInputs::default(),
+                check_turn: false,
                 segment: Segment::None,
                 segment_drawn: 0,
                 reveal: super::reveal::Reveal::new(Instant::now()),
@@ -11056,6 +11072,7 @@ fn test_ui() -> Ui {
         paint_probe: None,
         composer: Composer::new(),
         pending_input: PendingInputs::default(),
+        check_turn: false,
         segment: Segment::None,
         segment_drawn: 0,
         reveal: super::reveal::Reveal::whole(Instant::now()),
@@ -14104,7 +14121,8 @@ mod tests {
 
     /// Ctrl+B types nothing and does nothing while no command runs, says so
     /// when what runs cannot move, and sends a running command on. The footer
-    /// names it only for a command that has run a while.
+    /// names it only for a command that has run a while, and never while a
+    /// goal's or a loop's check runs.
     #[cfg(unix)]
     #[test]
     fn ctrl_b_sends_the_running_command_to_the_background() {
@@ -14121,7 +14139,11 @@ mod tests {
             ui.turn_key(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), &NoopTurnControl, &mut false, None);
             assert_eq!(ui.composer.text(), "");
         };
-        let names_the_key_at = |ui: &super::Ui, now: Instant| hint_row(ui.footer_hints_at(now), 100).plain().contains("ctrl+b background");
+        let names_the_key_at = |ui: &super::Ui, now: Instant| {
+            let footer = hint_row(ui.footer_hints_at(now), 100).plain().contains("ctrl+b background");
+            assert_eq!(footer, ui.names_the_background_key(now));
+            footer
+        };
         let names_the_key = |ui: &super::Ui| names_the_key_at(ui, Instant::now() + WAIT_NAMED_AFTER);
         let mut ui = marks_turn();
         press(&mut ui);
@@ -14149,6 +14171,10 @@ mod tests {
         let run = std::thread::spawn(move || runtime::execute_bash_with_tasks(command, Some(&tasks), Some("test-session")));
         until("the command starts", &|| names_the_key(&ui));
         assert!(!names_the_key_at(&ui, before), "a command that has just started moves nothing in the row");
+        ui.check_turn = true;
+        assert!(!names_the_key(&ui), "a check that moves counts as failed");
+        ui.check_turn = false;
+        assert!(names_the_key(&ui), "the same moment, no check");
         press(&mut ui);
         let moved = run.join().expect("no panic").expect("the command runs");
         assert_eq!(moved.backgrounded_by_user, Some(true));
