@@ -7838,7 +7838,9 @@ async fn e2e_an_opened_group_holds_as_calls_join_it_and_shows_a_running_calls_ou
     let (_frames, watcher) = watch_frames(&address, &session).await;
     run.send(b"Run three slow checks\r").unwrap();
     // The first call has ended and the second runs: the group has a row and a link.
-    run.wait_for_screen("Ran 1 command", usize::from(ROWS), TEST_TIMEOUT);
+    // (`Ran 1 command` alone also stands before the second begins, and a click
+    // on a group of one finished call opens that call with it.)
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Ran 1 command") && shows(rows, "running echo first-1"));
     run.send(b"my draft").unwrap();
     wait_for_rows(&mut run, ROWS, |rows| shows(rows, "my draft"));
     let (groups, calls) = step_ids(&run.snapshot_output());
