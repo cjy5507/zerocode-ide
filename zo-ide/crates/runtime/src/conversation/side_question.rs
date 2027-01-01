@@ -126,6 +126,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
     /// `client`; every request a turn sends from now on takes its place. For
     /// as long as the caller keeps it: a runtime nobody asks keeps nothing.
     pub fn share_sent_request(&mut self, client: Arc<dyn AsyncApiClient>) -> SentRequest {
+        self.join_answered_texts(&mut []);
         let request = self.assemble_request(Arc::from(Vec::new()), None);
         let sent = Arc::new(Mutex::new(Sent { client, request }));
         self.last_sent = Arc::downgrade(&sent);

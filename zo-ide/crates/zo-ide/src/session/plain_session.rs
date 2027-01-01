@@ -3219,8 +3219,9 @@ impl PlainSession {
         install_headless_task_delivery(&new_runtime, &self.tasks, self.headless, &self.handle.id);
         self.runtime.shutdown_mcp()?;
         self.runtime.shutdown_plugins()?;
-        if let (Some(old), Some(new)) = (self.runtime.try_runtime(), new_runtime.try_runtime_mut()) {
+        if let (Some(old), Some(new)) = (self.runtime.try_runtime_mut(), new_runtime.try_runtime_mut()) {
             new.set_window_notices(old.window_notices());
+            new.take_asked_texts(old);
         }
         if let Some(old_queue) = self.steering_handle() {
             let migrated: Vec<String> = old_queue
@@ -4462,6 +4463,21 @@ mod turn_arming_tests {
             .find("std::mem::replace(&mut self.runtime, new_runtime)")
             .expect("the swap drops the old runtime");
         assert!(read < handed && handed < dropped, "read, hand over, then drop");
+    }
+
+    /// The texts the tool guard still reads go over the same way: the new
+    /// model's first answer is held for them. Pinned in the runtime's own
+    /// `a_turn_that_follows_a_stop_at_once_is_held_by_the_same_reading`.
+    #[test]
+    fn a_rebuilt_runtime_takes_over_the_texts_the_guard_still_reads() {
+        let whole = include_str!("plain_session.rs");
+        let source = &whole[..whole.find("#[cfg(test)]").expect("tests live at the end")];
+        let body = &source[source.find("fn replace_runtime(").expect("the one runtime swap")..];
+        let handed = body.find(".take_asked_texts(").expect("the swap hands them over");
+        let dropped = body
+            .find("std::mem::replace(&mut self.runtime, new_runtime)")
+            .expect("the swap drops the old runtime");
+        assert!(handed < dropped, "hand over, then drop");
     }
 
     /// Esc while a tool runs. The runtime's dispatch `select!` has exactly two

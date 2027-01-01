@@ -800,6 +800,9 @@ pub struct ConversationRuntime<C, T> {
     /// and each text a tool hands back before the model reads it. See
     /// [`crate::ToolGuardSeat`].
     tool_guard_seat: Option<Arc<dyn crate::ToolGuardSeat>>,
+    /// The texts in the conversation the guard has not been heard on yet: the
+    /// next answer is held until it has ([`guarded_tool::AskedText`]).
+    asked_texts: Vec<guarded_tool::AskedText>,
     max_iterations: usize,
     /// Optional wall-clock deadline for the turn: the interactive host sets
     /// `now + turn wall-clock budget` each turn as a runaway circuit breaker (see
@@ -1638,6 +1641,7 @@ where
             slow_turn_notes: HashSet::new(),
             turn_clock: crate::request_timings::TurnClock::default(),
             tool_guard_seat: None,
+            asked_texts: Vec::new(),
             max_iterations: default_max_iterations(),
             deadline: None,
             deadline_extension: None,

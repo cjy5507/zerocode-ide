@@ -441,7 +441,7 @@ pub(crate) mod tests {
     use runtime::permission::{PermissionDecision, PermissionError, PermissionPrompter, PermissionRequest};
     use runtime::{
         ApiClient, ApiRequest, AssistantEvent, AsyncApiClient, ConversationRuntime,
-        HookAbortOrigin, HookAbortSignal, PermissionMode, PermissionPolicy, RuntimeError,
+        HookAbortOrigin, HookAbortSignal, MessageRole, PermissionMode, PermissionPolicy, RuntimeError,
         StaticToolExecutor, StreamingTurnError,
     };
     use tokio::sync::{mpsc, oneshot, Notify};
@@ -536,6 +536,7 @@ pub(crate) mod tests {
         EmitOneThenHang {
             dropped: Arc<AtomicBool>,
         },
+        ReadThenAnswer,
     }
 
     struct ScriptedAsyncClient {
@@ -545,13 +546,28 @@ pub(crate) mod tests {
     impl AsyncApiClient for ScriptedAsyncClient {
         fn stream_async<'a>(
             &'a self,
-            _request: ApiRequest,
+            request: ApiRequest,
             render_tx: mpsc::Sender<RenderBlock>,
             text_block_id: BlockId,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
         {
             Box::pin(async move {
                 match &self.behavior {
+                    ScriptedBehavior::ReadThenAnswer => {
+                        if request.messages.iter().all(|message| message.role != MessageRole::Tool) {
+                            return Ok(vec![
+                                AssistantEvent::ToolUse {
+                                    id: "read-1".to_string(),
+                                    name: "read_file".to_string(),
+                                    input: r#"{"path":"notes.md"}"#.to_string(),
+                                },
+                                AssistantEvent::MessageStop,
+                            ]);
+                        }
+                        let block = RenderBlock::TextDelta { id: text_block_id, text: "answer".to_string(), done: true };
+                        let _ = render_tx.send(block).await;
+                        Ok(vec![AssistantEvent::TextDelta("answer".to_string()), AssistantEvent::MessageStop])
+                    }
                     ScriptedBehavior::WaitForAbort(entered) => {
                         entered.notify_one();
                         futures_util::future::pending::<()>().await;
@@ -869,6 +885,51 @@ pub(crate) mod tests {
         let traces = runtime::turn_trace::read_session(dir.path(), &session_id);
         assert_eq!(traces.len(), 1);
         assert_eq!(traces[0].outcome, runtime::TurnOutcome::Failed);
+    }
+
+    /// A text guard that runs to its deadline.
+    struct SlowGuard;
+
+    impl runtime::ToolGuardSeat for SlowGuard {
+        fn command(&self, _ask: runtime::CommandAsk) {}
+
+        fn command_ran(&self, _ran: runtime::CommandRan) -> futures_util::future::BoxFuture<'_, Option<String>> {
+            Box::pin(async { None })
+        }
+
+        fn text(&self, _ask: runtime::TextAsk) -> futures_util::future::BoxFuture<'_, runtime::TextGuard> {
+            Box::pin(async {
+                tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+                runtime::TextGuard::default()
+            })
+        }
+    }
+
+    /// Esc while an answer is held for the text guard ends the turn at once, so
+    /// the next words are taken as ever, and nothing of the answer is shown.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_does_not_wait_for_the_text_guard() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let signal = HookAbortSignal::new();
+        let (mut rt, _) = test_runtime(dir.path(), &signal);
+        *rt.tool_executor_mut() = StaticToolExecutor::new().register("read_file", |_| Ok("notes".to_string()));
+        rt.set_tool_guard_seat(Some(Arc::new(SlowGuard)));
+        let (block_tx, mut block_rx) = mpsc::channel(64);
+        let pressed = std::time::Duration::from_millis(300);
+        let began = tokio::time::Instant::now();
+        let esc = signal.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(pressed).await;
+            esc.abort();
+        });
+
+        let outcome = drive_scripted(&mut rt, &signal, ScriptedBehavior::ReadThenAnswer, block_tx).await;
+
+        assert_eq!(outcome, Err(TurnAborted::UserCancelled));
+        assert!(began.elapsed() <= pressed + ABORT_POLL, "the stop took {:?}", began.elapsed());
+        while let Ok(block) = block_rx.try_recv() {
+            assert!(!matches!(block, RenderBlock::TextDelta { .. }), "a held answer was shown: {block:?}");
+        }
     }
 
     #[derive(Clone, Copy)]

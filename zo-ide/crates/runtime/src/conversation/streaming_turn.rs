@@ -47,6 +47,7 @@ use super::{
     REFUSAL_CONTEXT_CLEANED_WARN, STEERING_ECHO_PREFIX,
     TRUNCATION_CONTINUATION_REMINDER,
 };
+use super::guarded_tool::{raised_on_one_of, AskedText};
 use super::tool::{is_fan_out_tool, ToldCall};
 use crate::message_stream::types::WireModel;
 use crate::conversation::error::ToolTextKind;
@@ -389,10 +390,17 @@ enum StreamRace {
         /// cleanly alongside any partial text before re-issuing.
         open_reasoning_block: Option<crate::message_stream::types::BlockId>,
     },
+    /// The text guard says something of a text this request carries. Nothing of
+    /// the answer was forwarded: the turn asks again, behind the fence.
+    TextGuardRaised,
 }
 
 /// Drive one provider stream to completion while forwarding its render blocks,
 /// racing it against the mid-turn steering queue.
+///
+/// While the text guard still reads one of `asked`, texts this request carries,
+/// the answer is held: its blocks are taken and stamped as they come but
+/// forwarded, and its end told, only once the guard has spoken of every one.
 ///
 /// `stream` writes its blocks into `probe_rx`'s channel rather than straight
 /// to `render_tx`; this function forwards them one by one. The interposition
@@ -415,9 +423,9 @@ async fn race_stream_against_steering<F>(
     stream: &mut F,
     probe_rx: &mut mpsc::Receiver<RenderBlock>,
     render_tx: &mpsc::Sender<RenderBlock>,
+    asked: &mut [AskedText],
     pending: impl Fn() -> bool,
     abort: &crate::hooks::HookAbortSignal,
-    interrupt_armed: bool,
     stamps: &mut crate::request_timings::StreamStamps,
 ) -> StreamRace
 where
@@ -435,14 +443,26 @@ where
     let mut open_reasoning_block = None;
     let mut probe_open = true;
     let mut forwarding = true;
+    let mut held = !asked.is_empty();
+    let mut taken = Vec::new();
+    let mut outcome = None;
+    let raised = raised_on_one_of(asked);
+    tokio::pin!(raised);
     loop {
         tokio::select! {
-            // The provider always wins the race when it is ready: a call that
+            // What the guard says comes before the answer it is about. The
+            // provider wins every other race when it is ready: a call that
             // has already finished must never be reported as interrupted.
             biased;
-            outcome = &mut *stream => {
+            raised = &mut raised, if held => {
+                if raised {
+                    return StreamRace::TextGuardRaised;
+                }
+                held = false;
+            }
+            ended = &mut *stream, if outcome.is_none() => {
                 stamps.complete();
-                return StreamRace::Completed(outcome);
+                outcome = Some(ended);
             }
             block = probe_rx.recv(), if probe_open => {
                 match block {
@@ -460,36 +480,8 @@ where
                             // provider block is the first byte, the first
                             // text/reasoning/tool block the first visible.
                             stamps.observe(&block);
-                            match &block {
-                                RenderBlock::ToolCall { .. } => saw_tool_use = true,
-                                RenderBlock::TextDelta { id, done, .. } => {
-                                    open_text_block = (!done).then_some(*id);
-                                }
-                                RenderBlock::Reasoning { id, done, .. } => {
-                                    open_reasoning_block = (!done).then_some(*id);
-                                }
-                                _ => {}
-                            }
-                            if forwarding {
-                                use mpsc::error::TrySendError;
-                                // Only a full queue needs a cancellable wait. Preserve
-                                // order and backpressure without a timer per delta.
-                                forwarding = match render_tx.try_send(block) {
-                                    Ok(()) => true,
-                                    Err(TrySendError::Closed(_)) => false,
-                                    Err(TrySendError::Full(block)) => {
-                                        let Some(sent) = until_answered_or_aborted(render_tx.send(block), abort).await
-                                        else { return StreamRace::Cancelled };
-                                        sent.is_ok()
-                                    }
-                                };
-                                // The render consumer is gone. Close the probe
-                                // so the provider's next send fails the way a
-                                // direct send would have, then keep draining so
-                                // it is never blocked on a full channel while
-                                // it unwinds.
-                                if !forwarding { probe_rx.close(); }
-                            }
+                            saw_tool_use |= matches!(block, RenderBlock::ToolCall { .. });
+                            taken.push(block);
                             ready = probe_rx.try_recv().ok();
                         }
                     }
@@ -498,13 +490,49 @@ where
             }
             () = tokio::time::sleep(STEERING_INTERRUPT_POLL_INTERVAL) => {}
         }
+        if !held {
+            for block in taken.drain(..) {
+                match &block {
+                    RenderBlock::TextDelta { id, done, .. } => {
+                        open_text_block = (!done).then_some(*id);
+                    }
+                    RenderBlock::Reasoning { id, done, .. } => {
+                        open_reasoning_block = (!done).then_some(*id);
+                    }
+                    _ => {}
+                }
+                if forwarding {
+                    use mpsc::error::TrySendError;
+                    // Only a full queue needs a cancellable wait. Preserve
+                    // order and backpressure without a timer per delta.
+                    forwarding = match render_tx.try_send(block) {
+                        Ok(()) => true,
+                        Err(TrySendError::Closed(_)) => false,
+                        Err(TrySendError::Full(block)) => {
+                            let Some(sent) = until_answered_or_aborted(render_tx.send(block), abort).await
+                            else { return StreamRace::Cancelled };
+                            sent.is_ok()
+                        }
+                    };
+                    // The render consumer is gone. Close the probe
+                    // so the provider's next send fails the way a
+                    // direct send would have, then keep draining so
+                    // it is never blocked on a full channel while
+                    // it unwinds.
+                    if !forwarding { probe_rx.close(); }
+                }
+            }
+            if let Some(outcome) = outcome.take() {
+                return StreamRace::Completed(outcome);
+            }
+        }
         // A turn already being torn down (Ctrl+C, a hook abort, a host
         // failure) must not buy one more provider call on the way out: the
         // steering it would carry has nowhere to land.
         if abort.is_aborted() {
             return StreamRace::Cancelled;
         }
-        if interrupt_armed && !saw_tool_use && pending() {
+        if outcome.is_none() && !saw_tool_use && pending() {
             return StreamRace::SteeringReissue {
                 open_text_block,
                 open_reasoning_block,
@@ -1245,6 +1273,7 @@ where
         let mut tools_ran: Option<crate::request_timings::ToolRuns> = None;
 
         'outer: loop {
+            self.join_answered_texts(&mut tool_results);
             if super::going_round::goes_round(&rounds) {
                 // A turn that goes round is a real non-convergent stop, so it
                 // carries a marker, a closer, and a visible notice instead of
@@ -1796,9 +1825,9 @@ where
                         &mut stream_fut,
                         &mut probe_rx,
                         &render_tx,
-                        || steering_pending(&self.steering),
+                        &mut self.asked_texts,
+                        || !steering_reissued && steering_pending(&self.steering),
                         &self.hook_abort_signal,
-                        !steering_reissued,
                         &mut stream_stamps,
                     )
                     .await;
@@ -1949,6 +1978,9 @@ where
                             // `continue 'outer` the same way).
                             continue 'outer;
                         }
+                        // Re-requested as above, with nothing to settle or close:
+                        // the fence goes in where the loop begins again.
+                        StreamRace::TextGuardRaised => continue 'outer,
                     };
                     match stream_result {
                         Ok(events) => (Ok(events), false),
@@ -3451,6 +3483,10 @@ where
             self.reinject_todo_progress_reminder();
             self.fire_post_batch_lifecycle_hooks_async().await;
         }
+
+        // A turn that stopped on a budget leaves texts no request's answer was
+        // held for: they are heard before anything below reads them.
+        self.join_asked_texts(&mut tool_results).await;
 
         // 8c hard guarantee: a schema phase forces a captured `StructuredOutput`
         // call of its helper. See [`Self::force_structured_output_call`]. Skipped on

@@ -415,6 +415,44 @@ fn only_a_turns_first_row_carries_the_judgments_wait_and_the_preflight() {
     assert!(second["turn_start_ms"].as_u64() >= Some(entered), "{second}");
 }
 
+/// A guard that reads for a while, says nothing, and keeps when it was done.
+struct SlowGuard(Mutex<Option<Instant>>);
+
+impl crate::ToolGuardSeat for SlowGuard {
+    fn command(&self, _ask: crate::CommandAsk) {}
+
+    fn command_ran(&self, _ran: crate::CommandRan) -> futures_util::future::BoxFuture<'_, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    fn text(&self, _ask: crate::TextAsk) -> futures_util::future::BoxFuture<'_, crate::TextGuard> {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            *self.0.lock().expect("the guard") = Some(Instant::now());
+            crate::TextGuard::default()
+        })
+    }
+}
+
+/// An answer held for the text guard keeps its own times on its row: when its
+/// request left and when it came, not when the guard let it go.
+#[test]
+fn a_held_answer_is_stamped_when_it_came() {
+    let api = Arc::new(Scripted::new(vec![Some("a.rs"), None]));
+    let mut runtime =
+        runtime_with(api, Arc::new(Store::default()), Arc::new(CountingSeat::default()), SteeringQueue::default());
+    let guard = Arc::new(SlowGuard(Mutex::new(None)));
+    runtime.set_tool_guard_seat(Some(guard.clone()));
+    take_recorded();
+
+    run_turn(&mut runtime, "read a.rs");
+
+    let spoke = guard.0.lock().expect("the guard").expect("the guard read the file");
+    let rows = take_recorded();
+    assert_eq!(rows.len(), 2, "two requests, two rows");
+    assert!(rows[1].sent < Some(spoke) && rows[1].completed < Some(spoke), "{:?}", rows[1]);
+}
+
 /// A client that hands over a whole answer never says when its request left, so
 /// a helper's turn leaves no timing row: there is nothing measured to write.
 #[test]
