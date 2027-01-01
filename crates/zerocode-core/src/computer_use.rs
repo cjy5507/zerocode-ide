@@ -6744,6 +6744,11 @@ fn computer_route_shim<'a>(
 /// refusal.
 pub const DOOR_UNREACHED: &str = "could not reach the window";
 
+/// The status of a yes that says something beside its words: the note, the
+/// separator byte, then the words. Both shims print the note on stderr, which
+/// the filters an agent puts behind a command (`| grep`) leave alone.
+pub const NOTED_STATUS: u16 = 203;
+
 /// The same door for a shell that cannot read a shebang.
 ///
 /// On Windows an agent's tool call arrives from one of three hosts: Git Bash
@@ -6913,7 +6918,10 @@ code="${{out##*
 }}"
 said="${{out%
 *}}"
-if [ "$code" != "200" ]; then
+if [ "$code" = "{NOTED_STATUS}" ]; then
+  printf '%s' "${{said%%$sep*}}" >&2
+  said="${{said#*$sep}}"
+elif [ "$code" != "200" ]; then
   printf '%s' "$said" >&2
   exit 1
 fi
@@ -7049,7 +7057,13 @@ try {{
   $response = $request.GetResponse()
   $reader = New-Object System.IO.StreamReader($response.GetResponseStream(), [System.Text.Encoding]::UTF8)
   $said = $reader.ReadToEnd()
+  $noted = [int]$response.StatusCode -eq {NOTED_STATUS}
   $response.Close()
+  if ($noted) {{
+    $at = $said.IndexOf([char]0x1f)
+    [Console]::Error.Write($said.Substring(0, $at))
+    $said = $said.Substring($at + 1)
+  }}
   [Console]::Out.Write($said)
   exit 0
 }} catch {{

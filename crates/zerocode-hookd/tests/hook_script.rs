@@ -769,6 +769,68 @@ async fn a_live_bridge_answers_the_tmux_shim_and_refuses_a_stranger() {
     );
 }
 
+/// What the window says beside a yes comes out on stderr and the page's words
+/// alone on stdout, from both forms of the browser's shim: an agent cuts those
+/// words with filters (`read … | grep`), and the note must not go with them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_beside_a_browser_answer_comes_out_on_stderr() {
+    use zerocode_core::agent_browser::{shim_script, shim_script_powershell};
+    const NOTE: &str = "zerocode-browser: 사람인지 묻는 확인이 떠 있습니다\n";
+    const WORDS: &str = "제목: 번역\n\n좋은 \u{1f} 아침 %s \\n $(id)\n";
+    const POLICY: &[&str] = &["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"];
+    let (state, _events, _teams, mut browser) = BridgeState::new("secret", "browser-secret");
+    let (addr, _server) = serve(state, 0).await.expect("serve");
+    tokio::spawn(async move {
+        while let Some(request) = browser.recv().await {
+            let _ = request.answer.send(zerocode_hookd::TeamAnswer {
+                stdout: WORDS.into(),
+                stderr: NOTE.into(),
+                exit_code: 0,
+            });
+        }
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (port, browser, hook) = (env_var::PORT, env_var::BROWSER_TOKEN, env_var::TOKEN);
+    let (posix, windows) = (dir.path().join("read.sh"), dir.path().join("read.ps1"));
+    std::fs::write(&posix, shim_script(port, browser, hook)).expect("sh");
+    let script = shim_script_powershell(port, browser, hook);
+    std::fs::write(&windows, format!("\u{feff}{script}")).expect("ps1");
+    let forms = if cfg!(windows) {
+        vec![("powershell.exe", POLICY, windows)]
+    } else {
+        vec![("sh", &[][..], posix), ("pwsh", POLICY, windows)]
+    };
+    let mut ran = 0;
+    for (shell, flags, script) in forms {
+        let output = tokio::task::spawn_blocking(move || {
+            Command::new(shell)
+                .args(flags)
+                .arg(script)
+                .args(["read", "browser-1"])
+                .env(port, addr.port().to_string())
+                .env(browser, "browser-secret")
+                .env(hook, "secret")
+                .output_alone()
+        });
+        // A Mac or a Linux without PowerShell runs the first form alone.
+        let Ok(output) = output.await.expect("join") else {
+            continue;
+        };
+        ran += 1;
+        let said = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        assert_eq!(
+            (
+                output.status.code(),
+                said(&output.stdout),
+                said(&output.stderr)
+            ),
+            (Some(0), WORDS.to_string(), NOTE.to_string()),
+            "{shell}"
+        );
+    }
+    assert!(ran > 0, "no shell ran the shim");
+}
+
 /// The shim's patience must outlast the window's deadline.
 ///
 /// The window answers a request it cannot serve with a sentence an agent can

@@ -11028,6 +11028,15 @@ pub(super) fn read_words(report: cmd::browser::BrowserReadReport, fields: &str) 
     )
 }
 
+/// What a read says of a check that asks for a person. On stderr, beside the
+/// page's words: an agent cuts those with filters (`read … | grep`), and the
+/// sentence would go with them.
+pub(super) fn person_asked(maker: &str) -> String {
+    format!(
+        "zerocode-browser: 이 페이지에 사람인지 묻는 확인({maker})이 떠 있습니다. 그 안은 읽히지 않고, 에이전트는 풀지 않습니다. 필요한 글이 이미 나왔으면 그대로 쓰고, 이것을 지나야 하면 사람에게 말하세요.\n"
+    )
+}
+
 /// A typing's answer, on either road.
 fn typed_answer(
     typed: Result<cmd::browser::BrowserInputReport, cmd::browser::BrowserRefusal>,
@@ -11115,14 +11124,20 @@ pub(super) fn opened_and_read(
     label: &str,
     read: Option<zerocode_hookd::TeamAnswer>,
 ) -> zerocode_hookd::TeamAnswer {
-    let shown = match read {
-        Some(read) if read.exit_code == 0 => read.stdout,
-        unread => format!(
-            "{}아직 읽지 못했습니다 — zerocode-browser read {label}\n",
-            unread.map_or_else(String::new, |refused| refused.stderr)
+    let (shown, stderr) = match read {
+        Some(read) if read.exit_code == 0 => (read.stdout, read.stderr),
+        unread => (
+            format!(
+                "{}아직 읽지 못했습니다 — zerocode-browser read {label}\n",
+                unread.map_or_else(String::new, |refused| refused.stderr)
+            ),
+            String::new(),
         ),
     };
-    browser_said(cmd::browser::open_answer(label, true) + &shown)
+    zerocode_hookd::TeamAnswer {
+        stderr,
+        ..browser_said(cmd::browser::open_answer(label, true) + &shown)
+    }
 }
 
 /// The line between a stopped chain's refusal and the page it stopped at.
@@ -11137,7 +11152,10 @@ pub(super) fn stopped_and_read(
 ) -> zerocode_hookd::TeamAnswer {
     if let Some(read) = read.filter(|read| read.exit_code == 0) {
         let words = refused.stderr.trim_end();
-        refused.stderr = format!("{words}\n{CHAIN_STOPPED_SAID}\n{}", read.stdout);
+        refused.stderr = format!(
+            "{words}\n{CHAIN_STOPPED_SAID}\n{}{}",
+            read.stdout, read.stderr
+        );
     }
     refused
 }
@@ -11921,7 +11939,10 @@ async fn dispatch_browser_command(
                                 .await;
                     }
                     cmd::browser::note_given(&read.label, &report.seen);
-                    page_said(&read.label, read_words(report, &fields) + &aside)
+                    zerocode_hookd::TeamAnswer {
+                        stderr: report.asks.map(person_asked).unwrap_or_default(),
+                        ..page_said(&read.label, read_words(report, &fields) + &aside)
+                    }
                 }
                 Err(refusal) => executor_refused(dispatched, refusal),
             }

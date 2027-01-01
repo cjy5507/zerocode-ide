@@ -58,7 +58,29 @@ pub(crate) struct BrowserReadReport {
     /// for: a reading with the same one found the page as it was. Nothing where
     /// the page keeps its clock to itself.
     pub(crate) seen: String,
+    /// Whose check asks for a person here ([`PERSON_CHECKS`]), when one does.
+    pub(crate) asks: Option<&'static str>,
 }
+
+/// Where a check that asks "are you a person?" stands in a page, and whose it
+/// is. Its words are in a frame of its maker's, or behind a shadow root it
+/// keeps shut, so a read shows none of them and says that one stands. One that
+/// only watches (`size=invisible`) asks nobody.
+pub(crate) const PERSON_CHECKS: &[(&str, &str)] = &[
+    (
+        "iframe:is([src^='https://www.google.com/recaptcha/'], [src^='https://www.recaptcha.net/recaptcha/']):is([src*='/bframe?'], [src*='/anchor?']):not([src*='size=invisible'])",
+        "reCAPTCHA",
+    ),
+    (
+        "iframe[src^='https://newassets.hcaptcha.com/captcha/']",
+        "hCaptcha",
+    ),
+    (
+        "iframe[src^='https://geo.captcha-delivery.com/captcha/']",
+        "DataDome",
+    ),
+    (":has(> [name='cf-turnstile-response'])", "Cloudflare"),
+];
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -4362,7 +4384,7 @@ async fn read_pane_with_cap(
         checked_selector(selector).map_err(BrowserRefusal::Unsent)?;
     }
     let script = automation_script(
-        &serde_json::json!({ "selector": selector }),
+        &serde_json::json!({ "selector": selector, "checks": PERSON_CHECKS }),
         &format!(
             r#"
 {BROWSER_OBSERVE_HELPERS}
@@ -4375,12 +4397,21 @@ const whole = zcShown(element).join("\n\n");
 // and all its words.
 let seen = "";
 try {{ seen = zcEpoch() + " " + zcDigest(element === page ? whole : zcShown(page).join("\n\n")); }} catch (_) {{}}
+// A check asks while it is drawn and the field it answers into, which stands
+// in its own box, is empty.
+const asking = (el) => {{
+  const answers = [el, el.parentElement, el.parentElement?.parentElement].map((box) => box?.querySelector("[name$='-response']"));
+  return zcVisible(el) && !answers.find(Boolean)?.value;
+}};
+let asks = null;
+try {{ asks = (request.checks.find(([css]) => [...document.querySelectorAll(css)].some(asking)) || [])[1] || null; }} catch (_) {{}}
 const value = {{
   title: String(document.title || "").slice(0, {BROWSER_TITLE_CAP}),
   url: zcSafeUrl(location.href).slice(0, {BROWSER_URL_CAP}),
   text: "",
   dom: request.selector === null ? null : zcDom(element).slice(0, {BROWSER_DOM_CAP}),
   seen,
+  asks,
   truncated: false
 }};
 // The text is cut to what the encoder sends beside the rest (t-158182): a
@@ -4446,6 +4477,11 @@ fn parse_read_value(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
         seen: field("seen", BROWSER_TITLE_CAP),
+        // A name of the table's own, never a word the page put there.
+        asks: PERSON_CHECKS
+            .iter()
+            .map(|(_, maker)| *maker)
+            .find(|maker| value.get("asks").and_then(serde_json::Value::as_str) == Some(*maker)),
     })
 }
 
