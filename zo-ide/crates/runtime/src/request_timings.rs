@@ -56,7 +56,7 @@ pub struct StreamStamps {
     /// ended — the turn's first request only.
     pub preflight: Option<Range<Instant>>,
     /// When the runtime began assembling this request (before recall,
-    /// reminders and the wire build).
+    /// reminders and the wire build), later by as long as `judge_wait` lasted.
     pub assemble_started: Option<Instant>,
     /// When the LAST attempt left — a retry re-opens the attempt, so the
     /// waits below describe the attempt that produced the answer.
@@ -144,13 +144,16 @@ impl StreamStamps {
     /// `assemble_started` after the compaction `preflight`, when one ran in
     /// front of it. The judgments' wait goes with the first request that
     /// takes it off the clock: only the turn's first request waited for them.
+    /// It waited during its assembly, whose time is told without that wait.
     #[must_use]
     pub fn in_turn(assemble_started: Instant, clock: &mut TurnClock, preflight: Option<Range<Instant>>) -> Self {
+        let judge_wait = clock.judge_wait.take();
+        let held = judge_wait.as_ref().map_or(std::time::Duration::ZERO, |wait| wait.end - wait.start);
         Self {
             turn_started: clock.started,
-            judge_wait: clock.judge_wait.take(),
+            judge_wait,
             preflight,
-            ..Self::begun(assemble_started)
+            ..Self::begun(assemble_started + held)
         }
     }
 
@@ -212,10 +215,8 @@ impl StreamStamps {
     }
 }
 
-/// What a turn stamps before any of its requests is assembled: when it
-/// began, and how long its turn-start judgments held it — the waits in front
-/// of its first request that the request's own stamps begin too late to see
-/// (t-78938).
+/// What a turn stamps before any of its requests leaves: when it began, and
+/// how long its turn-start judgments held its first one (t-78938).
 #[derive(Debug, Clone, Default)]
 pub struct TurnClock {
     /// When the runtime took the person's words.
@@ -247,11 +248,11 @@ pub struct RequestTimingRecord {
     pub request_messages: usize,
     /// Times the request was sent.
     pub attempts: u32,
-    /// Assembly began → last attempt left. Takes in the recall seat's wait
-    /// when the seat is waited for; a project whose last waited judgment
-    /// missed the wall takes the record-only road with no wait until a
-    /// recorded judgment answers inside it, a chance about once per turn
-    /// since t-78938 rather than once per request (t-80327).
+    /// Assembly began → last attempt left, without `judge_wait_ms`. Takes in
+    /// the recall seat's wait when the seat is waited for; a project whose
+    /// last waited judgment missed the wall takes the record-only road with no
+    /// wait until a recorded judgment answers inside it, a chance about once
+    /// per turn since t-78938 rather than once per request (t-80327).
     pub assemble_ms: Option<u64>,
     /// Last attempt left → first block.
     pub ttfb_ms: Option<u64>,
@@ -277,7 +278,8 @@ pub struct RequestTimingRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_start_ms: Option<u64>,
     /// How long the turn-start judgments held this request — the turn's
-    /// first request only, and only when one was asked.
+    /// first request only, and only when one was asked. They run beside the
+    /// preflight and the recall: what is left of them behind both is this wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub judge_wait_ms: Option<u64>,
     /// How long the compaction preflight in front of this request took —
@@ -619,6 +621,21 @@ mod tests {
         assert_eq!(second.judge_wait, None);
         assert_eq!((first.turn_started, second.turn_started), (Some(t0), Some(t0)));
         assert_eq!(second.preflight, None);
+    }
+
+    /// The judgments' wait lies inside the first request's assembly, and each
+    /// is told without the other: the parts never add up to more than the whole.
+    #[test]
+    fn an_assembly_is_told_without_the_judgments_wait_in_it() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut clock = TurnClock::began(t0);
+        clock.judge_wait = Some(t0 + ms(30)..t0 + ms(430));
+        let mut stamps = StreamStamps::in_turn(t0 + ms(20), &mut clock, Some(t0 + ms(9)..t0 + ms(20)));
+        stamps.observe_at(&sent(1), t0 + ms(440));
+        let row = timing_record(&context("completed"), &stamps);
+        assert_eq!((row.preflight_ms, row.judge_wait_ms, row.assemble_ms), (Some(11), Some(400), Some(20)));
+        assert_eq!(row.turn_start_ms, Some(440));
     }
 
     /// The three waits are read off the probe channel in order: the phase

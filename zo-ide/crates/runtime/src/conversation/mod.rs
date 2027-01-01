@@ -684,12 +684,13 @@ fn user_prompt_submit_denial_message(reason: Option<&str>) -> String {
 }
 
 /// The longest a turn's first request waits for its turn-start judgment (the
-/// skill suggestion). The window's hook holds a turn-start brief to the same
-/// 800 ms of its 1.5 s reply. The judgment's own wall is ten seconds, and on
-/// 2026-10-27 a remote judge answered in 6.6–6.8 s while the first request
-/// sat unsent. A judgment that lands later rides the turn's next request
-/// instead ([`PendingTurnNote`]), and a judgment that keeps landing later is
-/// not waited for at all ([`ConversationRuntime::slow_turn_notes`]).
+/// skill suggestion), counted from its asking. The window's hook holds a
+/// turn-start brief to the same 800 ms of its 1.5 s reply. The judgment's own
+/// wall is ten seconds, and on 2026-10-27 a remote judge answered in
+/// 6.6–6.8 s while the first request sat unsent. A judgment that lands later
+/// rides the turn's next request instead ([`PendingTurnNote`]), and a judgment
+/// that keeps landing later is not waited for at all
+/// ([`ConversationRuntime::slow_turn_notes`]).
 const TURN_START_JUDGMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
 
 /// A turn-start judgment not yet installed. Every one is asked before the
@@ -700,6 +701,7 @@ const TURN_START_JUDGMENT_WAIT: std::time::Duration = std::time::Duration::from_
 #[derive(Debug)]
 struct PendingTurnNote {
     prefix: &'static str,
+    asked: std::time::Instant,
     judged: tokio::task::JoinHandle<TurnNote>,
 }
 
@@ -1784,9 +1786,9 @@ where
     /// Ask about skills at the public turn boundary, including turns whose
     /// prompt index fits. Recording mode keeps the existing hint unchanged.
     ///
-    /// The turn waits [`TURN_START_JUDGMENT_WAIT`] at most; a judgment still
-    /// out then is left running and rides a later request of this turn.
-    fn inject_skill_suggestion(&mut self, user_input: &str) {
+    /// Asked and not waited for: the turn folds and recalls meanwhile, and its
+    /// first request waits for the rest ([`Self::wait_for_turn_start_notes`]).
+    fn ask_skill_suggestion(&mut self, user_input: &str) {
         self.finish_skill_suggestion_turn();
         let prefix = crate::skills::SKILL_RECOMMENDATION_REMINDER_PREFIX;
         self.replace_transient_system_reminder_by_prefix(prefix, None);
@@ -1796,7 +1798,6 @@ where
         self.skill_suggestion_turn_start = Some(self.session.messages.len());
         let request = user_input.to_string();
         self.ask_turn_start_note(prefix, async move { seat.suggest(request).await });
-        self.wait_for_turn_start_notes();
     }
 
     /// Start a turn-start judgment without waiting for it. It is timed from
@@ -1810,49 +1811,49 @@ where
             let text = judgment.await;
             TurnNote { text, in_time: asked.elapsed() <= TURN_START_JUDGMENT_WAIT }
         });
-        self.pending_turn_notes.push(PendingTurnNote { prefix, judged });
+        self.pending_turn_notes.push(PendingTurnNote { prefix, asked, judged });
     }
 
-    /// Hold the turn's first request until every judgment asked so far has
-    /// landed or [`TURN_START_JUDGMENT_WAIT`] has passed, and install the
-    /// notes that landed. The judgments were all asked before this, so two
-    /// of them hold the request one wait, not one each. One in
-    /// [`Self::slow_turn_notes`] is not waited for, only taken if it has
-    /// already landed; one that misses the wait joins that set.
-    fn wait_for_turn_start_notes(&mut self) {
-        // Nothing asked, nothing to wait for — and no runtime to block on: a
-        // turn with no seats must stay callable from inside a runtime.
+    /// Hold the turn's first request until every judgment asked has landed or
+    /// [`TURN_START_JUDGMENT_WAIT`] has passed since its asking, and install
+    /// the notes that landed. Each is timed from its asking, so what the turn
+    /// did meanwhile is off the wait, and two of them hold the request one
+    /// wait, not one each. One in [`Self::slow_turn_notes`] is not waited for,
+    /// only taken if it has already landed; one that misses the wait joins
+    /// that set. Dropped while it waits, it has taken no judgment unread.
+    async fn wait_for_turn_start_notes(&mut self) {
         if self.pending_turn_notes.is_empty() {
             return;
         }
         let waited_from = std::time::Instant::now();
-        let until = waited_from + TURN_START_JUDGMENT_WAIT;
-        let slow = &self.slow_turn_notes;
-        let pending = &mut self.pending_turn_notes;
-        // The timers are made inside the async block: `timeout_at` binds its
-        // timer when it is built, and a caller with no runtime has none to bind.
-        let landed: Vec<Option<Option<TurnNote>>> = ::api::sync_bridge::run_blocking(async {
-            let mut landed = Vec::with_capacity(pending.len());
-            for note in pending.iter_mut() {
-                let deadline = if slow.contains(note.prefix) { std::time::Instant::now() } else { until };
-                // `Timeout` polls the judgment before its timer, so one that
-                // has already landed is taken even past the deadline.
-                let waited = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut note.judged).await;
-                landed.push(waited.ok().map(Result::ok));
-            }
-            landed
-        });
-        // The wait the turn's first request carries on its timing row.
-        self.turn_clock.judge_wait = Some(waited_from..std::time::Instant::now());
-        let mut landed = landed.into_iter();
-        for note in std::mem::take(&mut self.pending_turn_notes) {
-            if let Some(joined) = landed.next().flatten() {
-                self.install_turn_note(note.prefix, joined);
+        let mut at = 0;
+        while let Some(note) = self.pending_turn_notes.get_mut(at) {
+            let prefix = note.prefix;
+            let until = if self.slow_turn_notes.contains(prefix) {
+                waited_from
             } else {
-                self.slow_turn_notes.insert(note.prefix);
-                self.pending_turn_notes.push(note);
+                note.asked + TURN_START_JUDGMENT_WAIT
+            };
+            // The timer runs where the judgment does: a helper's turn is driven
+            // by its own thread, and no runtime is there to make one.
+            let over = ::api::sync_bridge::spawn_detached(async move { tokio::time::sleep_until(until.into()).await });
+            let landed = tokio::select! {
+                // In this order, one that has already landed is taken even past
+                // its time.
+                biased;
+                joined = &mut note.judged => Some(joined.ok()),
+                _ = over => None,
+            };
+            if let Some(joined) = landed {
+                self.pending_turn_notes.remove(at);
+                self.install_turn_note(prefix, joined);
+            } else {
+                self.slow_turn_notes.insert(prefix);
+                at += 1;
             }
         }
+        // The wait the turn's first request carries on its timing row.
+        self.turn_clock.judge_wait = Some(waited_from..std::time::Instant::now());
     }
 
     /// Put each turn-start note that has landed since the last request into
@@ -1931,7 +1932,7 @@ where
             PromptSubmitDecision::Proceed => {
                 self.install_turn_budget_continuation_reminder();
                 if !self.follow_up_leg {
-                    self.inject_skill_suggestion(user_input);
+                    self.ask_skill_suggestion(user_input);
                 }
                 Ok(())
             }

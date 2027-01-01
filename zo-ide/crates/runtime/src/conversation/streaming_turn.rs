@@ -1540,8 +1540,6 @@ where
             }
 
             let __req_t = std::time::Instant::now();
-            let mut stream_stamps =
-                crate::request_timings::StreamStamps::in_turn(__req_t, &mut self.turn_clock, preflight);
             // A stop ends a session's turn at every wait from here to its client. A
             // helper's goes on to its client, which hears the stop by itself: so what
             // this request has to tell, such as of the fold above, stands in the
@@ -1562,9 +1560,18 @@ where
                 self.attempt().to_string(),
                 self.user_preference_source.clone(),
             );
+            // The judgments asked when the turn began are waited for behind the
+            // recall, beside which they ran.
+            let waits = async {
+                let recall_section = recall_future.await;
+                if iterations == 1 {
+                    self.wait_for_turn_start_notes().await;
+                }
+                recall_section
+            };
             let recalled = match &request_abort {
-                Some(stop) => until_answered_or_aborted(recall_future, stop).await,
-                None => Some(recall_future.await),
+                Some(stop) => until_answered_or_aborted(waits, stop).await,
+                None => Some(waits.await),
             };
             let Some(recall_section) = recalled else {
                 self.clear_empty_retry_reminder(empty_retries);
@@ -1573,6 +1580,8 @@ where
                     "turn cancelled during memory recall",
                 ));
             };
+            let mut stream_stamps =
+                crate::request_timings::StreamStamps::in_turn(__req_t, &mut self.turn_clock, preflight);
             let recall_attached = !recall_section.is_empty();
             self.collect_turn_start_notes();
             let mut wire_reminders = self.transient_reminders.clone();

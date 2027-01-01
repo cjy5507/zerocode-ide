@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::tests::{wait_until_landed, HeldSkillSuggestionSeat};
 use super::{
     ApiClient, ApiRequest, AssistantEvent, AsyncApiClient, ConcurrentDispatchFn,
-    ConversationRuntime, RuntimeError, StaticToolExecutor, SteeringQueue,
+    ConversationRuntime, RuntimeError, StaticToolExecutor, SteeringQueue, StreamingTurnError,
+    TurnSummary,
 };
 use crate::message_stream::types::{BlockId, RenderBlock, StreamPhase};
 use crate::permission::{PermissionDecision, PermissionError, PermissionPrompter, PermissionRequest};
@@ -217,15 +219,17 @@ fn run_turn(runtime: &mut ConversationRuntime<UnusedSyncClient, StaticToolExecut
         .enable_all()
         .build()
         .expect("tokio runtime");
-    tokio_runtime.block_on(async {
-        let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
-        tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
-        let prompter: Arc<dyn PermissionPrompter> = Arc::new(AllowAll);
-        runtime
-            .run_turn_streaming_with_images(input, Vec::new(), render_tx, prompter)
-            .await
-            .expect("the turn ends");
-    });
+    tokio_runtime.block_on(turn(runtime, input)).expect("the turn ends");
+}
+
+async fn turn(
+    runtime: &mut ConversationRuntime<UnusedSyncClient, StaticToolExecutor>,
+    input: &str,
+) -> Result<TurnSummary, StreamingTurnError> {
+    let (render_tx, mut render_rx) = tokio::sync::mpsc::channel(64);
+    tokio::spawn(async move { while render_rx.recv().await.is_some() {} });
+    let prompter: Arc<dyn PermissionPrompter> = Arc::new(AllowAll);
+    runtime.run_turn_streaming_with_images(input, Vec::new(), render_tx, prompter).await
 }
 
 /// Z5: a turn puts its recall to the judgment once, however many requests
@@ -486,13 +490,137 @@ fn the_turns_clock_takes_the_judgments_wait_only_when_one_was_asked() {
     let mut runtime =
         runtime_with(Arc::new(Scripted::new(Vec::new())), Arc::new(Store::default()), Arc::new(CountingSeat::default()), SteeringQueue::default());
     runtime.run_user_prompt_submit_for_streaming_user_entry("read a.rs").expect("the turn proceeds");
+    ::api::sync_bridge::run_blocking(runtime.wait_for_turn_start_notes());
     assert!(runtime.turn_clock.started.is_some(), "the turn's start is stamped");
     assert_eq!(runtime.turn_clock.judge_wait, None, "nothing was asked, so nothing held the turn");
 
     runtime.set_skill_suggestion_seat(Some(Arc::new(AnswersAtOnce)));
     runtime.run_user_prompt_submit_for_streaming_user_entry("read a.rs").expect("the turn proceeds");
+    ::api::sync_bridge::run_blocking(runtime.wait_for_turn_start_notes());
     let held = runtime.turn_clock.judge_wait.clone().expect("a judgment was asked and waited for");
     assert!(held.end - held.start < super::TURN_START_JUDGMENT_WAIT, "an answer at once is no wall: {held:?}");
+}
+
+/// A recall judgment that lets `beside` go once it is asked, takes `takes`, and
+/// keeps when it was done.
+#[derive(Default)]
+struct SlowRecall {
+    takes: Duration,
+    beside: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    done: Mutex<Option<Instant>>,
+}
+
+impl crate::RecallSeat for SlowRecall {
+    fn settle(&self, _attempt: &str, _query: &str, hits: Vec<MemoryHit>) -> Vec<MemoryHit> {
+        if let Some(beside) = self.beside.lock().expect("beside").take() {
+            let _ = beside.send(());
+        }
+        std::thread::sleep(self.takes);
+        *self.done.lock().expect("done") = Some(Instant::now());
+        hits
+    }
+}
+
+/// A runtime whose skill judgment lands when the sender lets it, and whose
+/// recall goes through `recall`.
+fn runtime_waiting_for_a_skill(
+    api: &Arc<Scripted>,
+    recall: &Arc<SlowRecall>,
+) -> (
+    ConversationRuntime<UnusedSyncClient, StaticToolExecutor>,
+    tokio::sync::oneshot::Sender<()>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let seat = Arc::new(CountingSeat::default());
+    let mut runtime = runtime_with(api.clone(), Arc::new(Store::default()), seat, SteeringQueue::default());
+    let (skill, release, landed) = HeldSkillSuggestionSeat::held();
+    runtime.set_skill_suggestion_seat(Some(Arc::new(skill)));
+    runtime.set_recall_seat(Some(recall.clone()));
+    (runtime, release, landed)
+}
+
+fn holds_a_skill_note(runtime: &ConversationRuntime<UnusedSyncClient, StaticToolExecutor>) -> bool {
+    runtime.session.messages.iter().flat_map(|message| message.blocks.iter()).any(|block| {
+        matches!(block, ContentBlock::Text { text }
+            if text.contains(crate::skills::SKILL_RECOMMENDATION_REMINDER_PREFIX))
+    })
+}
+
+/// The skill judgment and the recall run side by side: one that lands only once
+/// the recall was asked, and a moment behind its answer, is in time, and the
+/// turn's one request carries its note.
+#[test]
+fn a_turns_skill_judgment_runs_beside_its_recall() {
+    let api = Arc::new(Scripted::new(vec![None]));
+    let recall = Arc::new(SlowRecall::default());
+    let (mut runtime, release, _landed) = runtime_waiting_for_a_skill(&api, &recall);
+    let (asked, recalling) = tokio::sync::oneshot::channel();
+    *recall.beside.lock().expect("beside") = Some(asked);
+    std::thread::spawn(move || {
+        let _ = recalling.blocking_recv();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = release.send(());
+    });
+
+    run_turn(&mut runtime, "parser bugs: write them up");
+
+    assert_eq!(api.carried().len(), 1);
+    assert!(holds_a_skill_note(&runtime), "the request left without the note");
+    assert!(runtime.slow_turn_notes.is_empty(), "the judgment was called late");
+}
+
+/// The wait is counted from the asking: a judgment that never lands adds
+/// nothing to a recall that takes longer, and no first request leaves later
+/// than behind the two waits one after the other.
+#[test]
+fn a_judgment_that_never_lands_adds_nothing_to_a_longer_recall() {
+    let wait = super::TURN_START_JUDGMENT_WAIT;
+    let api = Arc::new(Scripted::new(vec![None]));
+    let recall = Arc::new(SlowRecall { takes: wait + Duration::from_millis(100), ..SlowRecall::default() });
+    let (mut runtime, _release, _landed) = runtime_waiting_for_a_skill(&api, &recall);
+    take_recorded();
+
+    run_turn(&mut runtime, "parser bugs: write them up");
+
+    let rows = take_recorded();
+    let (began, sent) = (rows[0].turn_started.expect("its start"), rows[0].sent.expect("its request"));
+    let recalled = recall.done.lock().expect("done").expect("the recall was asked");
+    assert!(sent - recalled < wait, "it was waited for anew behind the recall: {:?}", sent - recalled);
+    assert!(sent - began < wait + recall.takes, "the two waits stood one behind the other: {:?}", sent - began);
+    assert!(!holds_a_skill_note(&runtime));
+}
+
+/// A stop is heard while the first request waits for a judgment. It is raised
+/// on the turn's own task, where a session draws its screen: the wait does not
+/// hold that task. The judgment left behind is none of the next turn's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_is_heard_while_the_first_request_waits_for_a_judgment() {
+    let api = Arc::new(Scripted::new(vec![None]));
+    let recall = Arc::new(SlowRecall::default());
+    let (mut runtime, release, landed) = runtime_waiting_for_a_skill(&api, &recall);
+    let (asked, recalling) = tokio::sync::oneshot::channel();
+    *recall.beside.lock().expect("beside") = Some(asked);
+    let stop = crate::HookAbortSignal::new();
+    runtime.set_hook_abort_signal(stop.clone());
+    let began = Instant::now();
+
+    let (ended, ()) = tokio::join!(turn(&mut runtime, "parser bugs: write them up"), async move {
+        let _ = recalling.await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stop.abort();
+    });
+
+    assert!(ended.is_err(), "the turn went on over the stop");
+    assert!(began.elapsed() < super::TURN_START_JUDGMENT_WAIT, "the stop waited for the judgment");
+    assert!(api.carried().is_empty(), "a request left after the stop");
+
+    release.send(()).expect("the judgment still runs");
+    wait_until_landed(&landed);
+    runtime.set_skill_suggestion_seat(None);
+    runtime.set_hook_abort_signal(crate::HookAbortSignal::new());
+    turn(&mut runtime, "parser bugs: read a.rs").await.expect("the next turn ends");
+    assert_eq!(api.carried().len(), 1);
+    assert!(!holds_a_skill_note(&runtime), "the next turn carries the stopped turn's note");
 }
 
 /// The names on a row's tool marks, in order.

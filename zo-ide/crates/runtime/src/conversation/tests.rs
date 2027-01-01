@@ -370,6 +370,15 @@ fn recall_hint_runtime(session: Session) -> ConversationRuntime<StopApiClient, S
     )
 }
 
+impl ConversationRuntime<StopApiClient, StaticToolExecutor> {
+    /// A turn's start as its first request finds it: the suggestion asked for,
+    /// and waited for.
+    fn inject_skill_suggestion(&mut self, user_input: &str) {
+        self.ask_skill_suggestion(user_input);
+        ::api::sync_bridge::run_blocking(self.wait_for_turn_start_notes());
+    }
+}
+
 struct FixedSkillSuggestionSeat {
     asked: Arc<Mutex<Vec<String>>>,
     finished: Arc<Mutex<usize>>,
@@ -491,13 +500,13 @@ fn an_unseated_turn_clears_a_note_the_seat_left() {
 
 /// A suggestion seat whose judgment lands only when the test releases it,
 /// and says when it has.
-struct HeldSkillSuggestionSeat {
+pub(super) struct HeldSkillSuggestionSeat {
     release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     landed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl HeldSkillSuggestionSeat {
-    fn held() -> (Self, tokio::sync::oneshot::Sender<()>, Arc<std::sync::atomic::AtomicBool>) {
+    pub(super) fn held() -> (Self, tokio::sync::oneshot::Sender<()>, Arc<std::sync::atomic::AtomicBool>) {
         let (release, released) = tokio::sync::oneshot::channel();
         let landed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seat = Self { release: Mutex::new(Some(released)), landed: Arc::clone(&landed) };
@@ -521,7 +530,7 @@ impl crate::skill_rank::SkillSuggestionSeat for HeldSkillSuggestionSeat {
     fn finish(&self, _turn: &[crate::session::ConversationMessage]) {}
 }
 
-fn wait_until_landed(landed: &std::sync::atomic::AtomicBool) {
+pub(super) fn wait_until_landed(landed: &std::sync::atomic::AtomicBool) {
     let started = std::time::Instant::now();
     while !landed.load(Ordering::SeqCst) {
         assert!(started.elapsed() < Duration::from_secs(5), "the released judgment never landed");
