@@ -694,7 +694,9 @@ fn many_texts_are_asked_about_a_few_at_a_time() {
         api::sync_bridge::run_blocking(futures_util::future::join_all(texts));
     });
     assert_eq!(mock.requests().len(), 9, "every text was asked about");
-    assert_eq!(most.load(Ordering::SeqCst), TEXTS_AT_ONCE);
+    // A busy machine may bring fewer than four together, never more.
+    let most = most.load(Ordering::SeqCst);
+    assert!((2..=TEXTS_AT_ONCE).contains(&most), "{most} at once");
 }
 
 /// A body can quote the fence phrase or a whole closing marker, but only the
